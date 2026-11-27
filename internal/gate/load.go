@@ -10,14 +10,16 @@ import (
 	"time"
 )
 
-// Load decides whether the relay is strained. Strangers are served only while
-// it is not. Two signals, either one strains:
+// Load decides whether the relay is strained. While it is, non-members that
+// hold no stranger slot are refused on their first message, unknown-key AUTHs
+// are dropped, and T2 queries queue behind T1. (How many strangers are served
+// is the allotment's job: Gate.Step.) Two signals, either one strains:
 //   - CPU: the process's CPU time over the last interval, as a share of
 //     GOMAXPROCS. This is the main one: a flood saturates the cores long
 //     before goroutines queue for them.
 //   - Go scheduler latency p99: how long runnable goroutines wait for a CPU,
 //     which catches saturation from outside the process (a TLS proxy on the
-//     same cores).
+//     same cores). Off when On is 0, the default: it never fired in testing.
 //
 // Strain turns on at once when a signal crosses its On level, and turns off
 // only after both have stayed below their Off levels for the cooldown, so
@@ -83,10 +85,12 @@ func (l *Load) Observe(p99 time.Duration, cpu float64, now time.Time) {
 	}
 	cpuOn := l.CPUOn > 0 && cpu >= l.CPUOn
 	cpuCalm := l.CPUOn <= 0 || cpu < l.CPUOff
+	latOn := l.On > 0 && p99 >= l.On
+	latCalm := l.On <= 0 || p99 < l.Off
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if p99 >= l.On || cpuOn {
+	if latOn || cpuOn {
 		l.calmSince = time.Time{}
 		if !l.strained.Swap(true) {
 			switch {
@@ -106,7 +110,7 @@ func (l *Load) Observe(p99 time.Duration, cpu float64, now time.Time) {
 	if !l.strained.Load() {
 		return
 	}
-	if p99 >= l.Off || !cpuCalm {
+	if !latCalm || !cpuCalm {
 		l.calmSince = time.Time{}
 		return
 	}
@@ -141,6 +145,18 @@ func (l *Load) Run(interval time.Duration, stop <-chan struct{}) {
 			l.Observe(quantile(h, prev, 0.99), share, now)
 			prev, prevCPU, prevAt = cloneCounts(h), cpu, now
 		}
+	}
+}
+
+// CPUShare returns a function giving this process's CPU time as a share of
+// GOMAXPROCS since its previous call (the first call measures from now).
+func CPUShare() func() float64 {
+	prev, at := processCPU(), time.Now()
+	return func() float64 {
+		cpu, now := processCPU(), time.Now()
+		share := (cpu - prev).Seconds() / now.Sub(at).Seconds() / float64(runtime.GOMAXPROCS(0))
+		prev, at = cpu, now
+		return share
 	}
 }
 

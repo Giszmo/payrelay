@@ -10,27 +10,42 @@ import (
 	"fiatjaf.com/nostr"
 )
 
-// Members answers "may this pubkey use the relay fully". Paying users and
-// the follows they sponsor are members; everyone else is a stranger.
-// Phase 2 (trust job) and phase 4 (payments) produce the set.
+// Tier is what a pubkey may do here.
+type Tier int32
+
+const (
+	// T3 strangers: read-only, inside the allotment. The zero value, so an
+	// unknown key and a member whose funding ran out are both strangers.
+	T3 Tier = iota
+	// T2 follows of paying users, funded from their sponsor pools: full
+	// access, but behind T1 for stored queries while the relay is strained.
+	T2
+	// T1 paying users.
+	T1
+)
+
+func (t Tier) String() string { return [...]string{"t3", "t2", "t1"}[t] }
+
+// Members gives each pubkey its tier. Phase 2 (trust job) and phase 4
+// (payments) produce the set; a key drops to T3 when its funding runs out.
 type Members interface {
-	IsMember(pk nostr.PubKey) bool
+	Tier(pk nostr.PubKey) Tier
 }
 
-// FileMembers is a member set read from a file of hex pubkeys, one per line.
+// FileMembers is a member set read from a file of hex pubkeys, one per line,
+// each optionally followed by its tier ("t1" or "t2"; t1 when omitted).
 // Lookups are a map read through an atomic pointer, so Reload never blocks them.
 type FileMembers struct {
 	Path string
-	set  atomic.Pointer[map[nostr.PubKey]struct{}]
+	set  atomic.Pointer[map[nostr.PubKey]Tier]
 }
 
-func (m *FileMembers) IsMember(pk nostr.PubKey) bool {
+func (m *FileMembers) Tier(pk nostr.PubKey) Tier {
 	s := m.set.Load()
 	if s == nil {
-		return false
+		return T3
 	}
-	_, ok := (*s)[pk]
-	return ok
+	return (*s)[pk]
 }
 
 // Reload replaces the set with the file's contents. Writers must replace the
@@ -42,12 +57,22 @@ func (m *FileMembers) Reload() (int, error) {
 		return m.Len(), err
 	}
 	defer f.Close()
-	s := map[nostr.PubKey]struct{}{}
+	s := map[nostr.PubKey]Tier{}
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		if pk, err := nostr.PubKeyFromHex(strings.TrimSpace(sc.Text())); err == nil {
-			s[pk] = struct{}{}
+		fields := strings.Fields(sc.Text())
+		if len(fields) == 0 {
+			continue
 		}
+		pk, err := nostr.PubKeyFromHex(fields[0])
+		if err != nil {
+			continue
+		}
+		t := T1
+		if len(fields) > 1 && fields[1] == "t2" {
+			t = T2
+		}
+		s[pk] = t
 	}
 	if err := sc.Err(); err != nil {
 		return m.Len(), err
@@ -67,6 +92,6 @@ func (m *FileMembers) Len() int {
 }
 
 // StaticMembers is a fixed set, for tests.
-type StaticMembers map[nostr.PubKey]struct{}
+type StaticMembers map[nostr.PubKey]Tier
 
-func (s StaticMembers) IsMember(pk nostr.PubKey) bool { _, ok := s[pk]; return ok }
+func (s StaticMembers) Tier(pk nostr.PubKey) Tier { return s[pk] }

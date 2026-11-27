@@ -1,11 +1,13 @@
 // Package gate is the pay-first admission layer for a khatru relay.
 //
-// Every connection gets a NIP-42 challenge on connect. A connection that
-// authenticates as a member (a paying user or a follow they sponsor) gets
-// full access. Everyone else is a stranger: read-only, inside a small global
-// budget, and only while the relay is not strained. When strain starts, every
-// stranger connection is closed and new stranger requests are dropped on the
-// first message, which is the phase 0 gate.
+// Every connection gets a NIP-42 challenge on connect. There are three tiers:
+// paying users (T1) and the follows they sponsor (T2) get full access after
+// AUTH, with T2 queued behind T1 for stored queries while the relay is
+// strained. Everyone else is a stranger (T3): read-only, inside an allotment
+// that Step re-sets from CPU load every tick, so under lasting strain
+// strangers are shed a half at a time down to none. A non-member that finds
+// no room hears auth-required and is closed shortly after, which is the
+// phase 0 gate.
 package gate
 
 import (
@@ -14,6 +16,8 @@ import (
 	"iter"
 	"net"
 	"net/http"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,10 +31,16 @@ type Config struct {
 	// AuthWait closes a connection that has neither authenticated as a member
 	// nor started reading as a stranger within this time.
 	AuthWait time.Duration
-	// StrangerConns caps connections reading as strangers, relay-wide.
+	// StrangerConns is the starting stranger allotment: connections reading
+	// as strangers, relay-wide. Step moves it between 0 and StrangerMax.
 	StrangerConns int
-	// StrangerQueries caps stored-event queries running for strangers at once.
+	StrangerMax   int
+	// StrangerQueries caps stored-event queries running for strangers at
+	// once, per StrangerConns of allotment; it scales with the allotment.
 	StrangerQueries int
+	// T2Queries caps stored-event queries running for T2 at once while the
+	// relay is strained, so T2 waits behind T1. Unlimited when calm.
+	T2Queries int
 	// StrangerLimit caps the events one stranger filter returns.
 	StrangerLimit int
 	// StrangerSubs caps live subscriptions per stranger connection.
@@ -51,7 +61,9 @@ func DefaultConfig() Config {
 	return Config{
 		AuthWait:        3 * time.Second,
 		StrangerConns:   1000,
+		StrangerMax:     20000,
 		StrangerQueries: 8,
+		T2Queries:       runtime.GOMAXPROCS(0),
 		StrangerLimit:   100,
 		StrangerSubs:    10,
 		StrikesMax:      20,
@@ -63,7 +75,9 @@ type conn struct {
 	net      net.Conn
 	ip       string
 	admitted atomic.Bool
+	tier     atomic.Int32 // the admitted member's Tier
 	stranger atomic.Bool  // counted in strangerConns
+	since    atomic.Int64 // order the stranger slot was taken in; the newest are shed first
 	subs     atomic.Int32 // live listeners
 	pending  atomic.Int32 // filters accepted by onRead whose listener is not added yet
 	timer    *time.Timer
@@ -79,7 +93,11 @@ type Gate struct {
 	proxies  map[string]bool
 
 	strangerConns atomic.Int64
-	strangerSem   chan struct{}
+	strangerLimit atomic.Int64 // the allotment
+	strangerSeq   atomic.Int64
+	strangerQ     *slots
+	t2Q           *slots
+	stepMu        sync.Mutex
 
 	strikeMu sync.Mutex
 	strikes  map[string]int
@@ -93,17 +111,18 @@ type Stats struct {
 
 func New(cfg Config, members Members, load *Load) *Gate {
 	g := &Gate{
-		cfg:         cfg,
-		members:     members,
-		load:        load,
-		strangerSem: make(chan struct{}, max(cfg.StrangerQueries, 1)),
-		strikes:     map[string]int{},
-		proxies:     map[string]bool{},
+		cfg:     cfg,
+		members: members,
+		load:    load,
+		t2Q:     newSlots(max(cfg.T2Queries, 1)),
+		strikes: map[string]int{},
+		proxies: map[string]bool{},
 	}
+	g.strangerQ = newSlots(0)
+	g.setLimit(cfg.StrangerConns)
 	for _, p := range cfg.TrustedProxies {
 		g.proxies[p] = true
 	}
-	load.OnStrain = g.Shed
 	return g
 }
 
@@ -159,18 +178,46 @@ func (g *Gate) ResetStrikes() {
 	})
 }
 
-// Shed closes every connection that is not an admitted member.
-func (g *Gate) Shed() {
+// Step applies one tick of the allotment rule, given the CPU share since the
+// last tick, and closes the newest strangers above the new limit.
+func (g *Gate) Step(cpu float64) {
+	g.stepMu.Lock()
+	defer g.stepMu.Unlock()
+	a := Allotment{CPUOn: g.load.CPUOn, Max: g.cfg.StrangerMax}
+	if a.CPUOn <= 0 {
+		a.CPUOn = 0.8
+	}
+	limit := a.Next(int(g.strangerLimit.Load()), int(g.strangerConns.Load()), cpu)
+	g.setLimit(limit)
+	var strangers []*conn
 	g.conns.Range(func(_, v any) bool {
-		if c := v.(*conn); !c.admitted.Load() {
-			g.Stats.Shed.Add(1)
-			g.close(c)
+		if c := v.(*conn); c.stranger.Load() {
+			strangers = append(strangers, c)
 		}
 		return true
 	})
+	if len(strangers) <= limit {
+		return
+	}
+	slices.SortFunc(strangers, func(a, b *conn) int { return int(b.since.Load() - a.since.Load()) })
+	for _, c := range strangers[:len(strangers)-limit] {
+		g.Stats.Shed.Add(1)
+		g.close(c)
+	}
+}
+
+func (g *Gate) setLimit(n int) {
+	g.strangerLimit.Store(int64(n))
+	q := 0
+	if n > 0 {
+		per := max(g.cfg.StrangerConns, 1)
+		q = max(1, (n*g.cfg.StrangerQueries+per-1)/per)
+	}
+	g.strangerQ.setCap(q)
 }
 
 func (g *Gate) StrangerConns() int64 { return g.strangerConns.Load() }
+func (g *Gate) StrangerLimit() int64 { return g.strangerLimit.Load() }
 
 func (g *Gate) rejectConnection(r *http.Request) bool {
 	if g.cfg.StrikesMax == 0 {
@@ -291,7 +338,8 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 	if c == nil {
 		return
 	}
-	if g.members.IsMember(pk) {
+	if t := g.members.Tier(pk); t != T3 {
+		c.tier.Store(int32(t))
 		if !c.admitted.Swap(true) {
 			g.Stats.Admitted.Add(1)
 		}
@@ -302,8 +350,9 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 		return
 	}
 	// a valid signature from a non-member is an ordinary stranger, unless
-	// the relay is strained: then it is the throwaway-key flood
-	if g.load.Strained() && !c.admitted.Load() {
+	// the relay is strained and it holds no stranger slot: then it is the
+	// throwaway-key flood
+	if g.load.Strained() && !c.admitted.Load() && !c.stranger.Load() {
 		g.drop(c)
 	}
 }
@@ -316,20 +365,22 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 	if c.admitted.Load() {
 		return false, ""
 	}
-	if g.load.Strained() {
-		return g.askAuth(c)
-	}
 	if f.Search != "" {
 		return true, "restricted: search is for members"
 	}
 	// khatru handles each message in its own goroutine, so a client's opening
 	// burst of REQs races here: only the CAS winner counts the connection
 	if c.stranger.CompareAndSwap(false, true) {
-		if g.strangerConns.Add(1) > int64(g.cfg.StrangerConns) {
+		if g.strangerConns.Add(1) > g.strangerLimit.Load() {
+			g.strangerConns.Add(-1)
+			c.stranger.Store(false)
 			g.Stats.StrangerFull.Add(1)
-			g.close(c) // onDisconnect gives the slot back
-			return true, "rate-limited: relay is full for non-members"
+			// auth-required, not a flat refusal: a member's client may
+			// authenticate only on hearing it
+			c.timer.Reset(min(g.cfg.AuthWait, strainedAuthWait))
+			return true, "auth-required: relay is full for non-members"
 		}
+		c.since.Store(g.strangerSeq.Add(1))
 		c.timer.Stop()
 	}
 	// reserve the filter's listener slot now; OnListenerAdded fires only after
@@ -396,25 +447,32 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 			return func(func(nostr.Event) bool) {} // already disconnected
 		}
 		if c.admitted.Load() {
+			if Tier(c.tier.Load()) == T2 && g.load.Strained() {
+				return func(yield func(nostr.Event) bool) {
+					if !g.t2Q.acquire(ctx, 30*time.Second) {
+						return
+					}
+					defer g.t2Q.release()
+					for evt := range q(ctx, f) {
+						if !yield(evt) {
+							return
+						}
+					}
+				}
+			}
 			return q(ctx, f)
 		}
 		if f.Limit <= 0 || f.Limit > g.cfg.StrangerLimit {
 			f.Limit = g.cfg.StrangerLimit
 		}
 		return func(yield func(nostr.Event) bool) {
-			t := time.NewTimer(2 * time.Second)
-			defer t.Stop()
-			select {
-			case g.strangerSem <- struct{}{}:
-			case <-t.C:
+			if !g.strangerQ.acquire(ctx, 2*time.Second) {
 				return // busy: the stranger gets EOSE with nothing
-			case <-ctx.Done():
-				return
 			}
-			defer func() { <-g.strangerSem }()
+			defer g.strangerQ.release()
 			for evt := range q(ctx, f) {
-				if g.load.Strained() || !yield(evt) {
-					return
+				if !c.stranger.Load() || !yield(evt) {
+					return // shed mid-query
 				}
 			}
 		}

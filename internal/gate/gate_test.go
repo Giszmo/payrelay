@@ -48,7 +48,7 @@ func newEnv(t *testing.T, cfg Config, seed int) *env {
 		}
 	}
 	load := &Load{On: time.Hour, Off: time.Hour, Cooldown: time.Hour} // never strains by itself
-	g := New(cfg, StaticMembers{nostr.GetPublicKey(member): {}}, load)
+	g := New(cfg, StaticMembers{nostr.GetPublicKey(member): T1}, load)
 	g.Install(rl)
 	srv := httptest.NewServer(g.Handler(rl))
 	t.Cleanup(srv.Close)
@@ -259,30 +259,154 @@ func TestSilentConnectionTimesOut(t *testing.T) {
 	}
 }
 
-func TestStrainShedsStrangersKeepsMembers(t *testing.T) {
-	e := newEnv(t, testConfig(), 10)
-	stranger := e.dial()
-	stranger.req("live", map[string]any{"kinds": []int{1}})
+// strain halves the stranger allotment each tick, newest first, down to
+// none; members are untouched; calm reopens it max(10, 10%) per tick
+func TestStrainShedsStrangersGraduallyKeepsMembers(t *testing.T) {
+	cfg := testConfig()
+	cfg.StrangerConns = 8
+	e := newEnv(t, cfg, 10)
+	var strangers []*client
+	for i := range 8 {
+		cl := e.dial()
+		cl.req(fmt.Sprint("live", i), map[string]any{"kinds": []int{1}})
+		strangers = append(strangers, cl)
+	}
 	member := e.dial()
 	member.auth(e.member)
 
-	e.load.Force(1)
-	stranger.closed(time.Second)
+	e.strain() // limit 8 -> 4: the 4 newest go
+	for _, cl := range strangers[4:] {
+		cl.closed(time.Second)
+	}
+	for _, cl := range strangers[:4] {
+		cl.open()
+	}
+	for _, want := range []int{2, 1, 0} {
+		e.gate.Step(1)
+		if got := e.gate.StrangerLimit(); got != int64(want) {
+			t.Fatalf("limit %d, want %d", got, want)
+		}
+		for _, cl := range strangers[want:4] {
+			cl.closed(time.Second)
+		}
+	}
 	member.open()
 	if ok, msg := member.publish(e.member, "still here"); !ok {
 		t.Fatalf("member write under strain: %s", msg)
 	}
 
-	// a new stranger is dropped on its first REQ
+	// no room: a new stranger hears auth-required and is closed
 	late := e.dial()
-	late.send("REQ", "x", map[string]any{"kinds": []int{1}})
+	if _, reason := late.req("x", map[string]any{"kinds": []int{1}}); !strings.HasPrefix(reason, "auth-required:") {
+		t.Fatalf("stranger with no room: %q", reason)
+	}
 	late.closed(time.Second)
 
-	// calm again: strangers are back
+	// calm again: the allotment reopens from 0
 	e.load.Force(0)
+	e.gate.Step(0)
+	if got := e.gate.StrangerLimit(); got != 10 {
+		t.Fatalf("limit after calm tick %d, want 10", got)
+	}
 	again := e.dial()
 	if n, _ := again.req("a", map[string]any{"kinds": []int{1}}); n != 11 {
 		t.Fatalf("after strain got %d", n)
+	}
+}
+
+func TestAllotmentRule(t *testing.T) {
+	a := Allotment{CPUOn: 0.8, Max: 2000}
+	for _, c := range []struct {
+		limit, used int
+		cpu         float64
+		want        int
+	}{
+		{1000, 901, 0.5, 1100}, // over 90%: +10%
+		{1000, 900, 0.5, 1000}, // exactly 90%: hold
+		{1000, 100, 0.5, 1000},
+		{50, 50, 0.5, 60}, // +10 beats +10% below 100
+		{0, 0, 0.5, 10},   // zero reopens
+		{1900, 1900, 0.1, 2000},
+		{1000, 901, 0.8, 450}, // strain: half the strangers connected
+		{1000, 7, 0.95, 3},
+		{1, 1, 0.9, 0},
+		{0, 0, 0.9, 0},
+	} {
+		if got := a.Next(c.limit, c.used, c.cpu); got != c.want {
+			t.Errorf("Next(%d, %d, %.2f) = %d, want %d", c.limit, c.used, c.cpu, got, c.want)
+		}
+	}
+}
+
+func TestStrangerQuerySlotsScale(t *testing.T) {
+	e := newEnv(t, testConfig(), 0) // 8 queries per 1000
+	for _, c := range []struct{ limit, want int }{{1000, 8}, {2000, 16}, {10, 1}, {0, 0}, {1100, 9}} {
+		e.gate.setLimit(c.limit)
+		if got := e.gate.strangerQ.cap; got != c.want {
+			t.Errorf("limit %d: %d query slots, want %d", c.limit, got, c.want)
+		}
+	}
+}
+
+// under strain T2 queries wait for a T2 slot, T1 queries do not
+func TestT2QueuesBehindT1UnderStrain(t *testing.T) {
+	cfg := testConfig()
+	cfg.T2Queries = 1
+	e := newEnv(t, cfg, 3)
+	t2 := nostr.Generate()
+	e.gate.members.(StaticMembers)[nostr.GetPublicKey(t2)] = T2
+	e.load.Force(1)
+	if !e.gate.t2Q.acquire(t.Context(), time.Second) {
+		t.Fatal("no T2 slot")
+	}
+	c2 := e.dial()
+	c2.auth(t2)
+	c2.send("REQ", "q", map[string]any{"kinds": []int{1}})
+	got := make(chan int, 1)
+	go func() { // a timed-out read breaks a gorilla conn, so read in the background
+		n := 0
+		for {
+			m, err := c2.tryRead(5 * time.Second)
+			if err != nil || m[0] == "EOSE" {
+				got <- n
+				return
+			}
+			n++
+		}
+	}()
+	c1 := e.dial()
+	c1.auth(e.member)
+	if n, _ := c1.req("q", map[string]any{"kinds": []int{1}}); n != 3 {
+		t.Fatalf("T1 got %d", n)
+	}
+	select {
+	case n := <-got:
+		t.Fatalf("T2 served (%d events) with its slots full", n)
+	case <-time.After(300 * time.Millisecond):
+	}
+	e.gate.t2Q.release()
+	if n := <-got; n != 3 {
+		t.Fatalf("T2 got %d after the slot freed", n)
+	}
+	// calm: T2 is not queued
+	e.load.Force(0)
+	e.gate.t2Q.acquire(t.Context(), time.Second)
+	defer e.gate.t2Q.release()
+	if n, _ := c2.req("r", map[string]any{"kinds": []int{1}}); n != 3 {
+		t.Fatalf("calm T2 got %d", n)
+	}
+}
+
+func TestFileMembersTiers(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "allow.txt")
+	a, b, c := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	os.WriteFile(p, []byte(a.Hex()+"\n"+b.Hex()+" t2\n"+c.Hex()+" t1\n\n"), 0o644)
+	m := &FileMembers{Path: p}
+	if n, err := m.Reload(); n != 3 || err != nil {
+		t.Fatalf("reload: %d %v", n, err)
+	}
+	if m.Tier(a) != T1 || m.Tier(b) != T2 || m.Tier(c) != T1 || m.Tier(nostr.GetPublicKey(nostr.Generate())) != T3 {
+		t.Fatal("wrong tiers")
 	}
 }
 
@@ -338,7 +462,7 @@ func TestDropsUnderStrainBanTheIP(t *testing.T) {
 	cfg := testConfig()
 	cfg.StrikesMax = 3
 	e := newEnv(t, cfg, 0)
-	e.load.Force(1)
+	e.strain()
 	for range 3 {
 		cl := e.dial()
 		cl.send("REQ", "x", map[string]any{})
@@ -437,9 +561,15 @@ func TestFileMembersKeepsSetOnError(t *testing.T) {
 		t.Fatalf("reload: %d %v", n, err)
 	}
 	os.Remove(p)
-	if _, err := m.Reload(); err == nil || !m.IsMember(pk) {
+	if _, err := m.Reload(); err == nil || m.Tier(pk) != T1 {
 		t.Fatal("missing file dropped the set")
 	}
+}
+
+// strain is what a flood does: strained, and one allotment tick at full CPU
+func (e *env) strain() {
+	e.load.Force(1)
+	e.gate.Step(1)
 }
 
 func (e *env) dialHeader(h http.Header) (*websocket.Conn, *http.Response, error) {
@@ -489,7 +619,7 @@ func TestForwardedForIgnoredUnlessTrusted(t *testing.T) {
 	cfg := testConfig()
 	cfg.StrikesMax = 2
 	e := newEnv(t, cfg, 0)
-	e.load.Force(1)
+	e.strain()
 	for i := range 2 { // each strike claims a different spoofed IP
 		c, _, err := e.dialHeader(http.Header{"X-Forwarded-For": {fmt.Sprintf("8.8.8.%d", i)}})
 		if err != nil {
@@ -504,7 +634,7 @@ func TestForwardedForIgnoredUnlessTrusted(t *testing.T) {
 
 	cfg.TrustedProxies = []string{"127.0.0.1"}
 	e = newEnv(t, cfg, 0)
-	e.load.Force(1)
+	e.strain()
 	for range 2 {
 		c, _, err := e.dialHeader(http.Header{"X-Forwarded-For": {"9.9.9.9, 1.2.3.4"}})
 		if err != nil {
@@ -524,7 +654,7 @@ func TestForwardedForIgnoredUnlessTrusted(t *testing.T) {
 // still get in while the relay is strained
 func TestLazyAuthMemberUnderStrain(t *testing.T) {
 	e := newEnv(t, testConfig(), 3)
-	e.load.Force(1)
+	e.strain()
 	cl := e.dial()
 	if _, reason := cl.req("a", map[string]any{"kinds": []int{1}}); !strings.HasPrefix(reason, "auth-required:") {
 		t.Fatalf("unauthed REQ under strain: %q", reason)
@@ -553,7 +683,7 @@ func TestEmptyMemberFileKeepsSet(t *testing.T) {
 	m := &FileMembers{Path: p}
 	m.Reload()
 	os.WriteFile(p, nil, 0o644)
-	if _, err := m.Reload(); err == nil || !m.IsMember(pk) {
+	if _, err := m.Reload(); err == nil || m.Tier(pk) != T1 {
 		t.Fatal("empty file dropped the set")
 	}
 }

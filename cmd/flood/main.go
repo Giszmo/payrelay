@@ -41,10 +41,10 @@ func dialer(i int) *websocket.Dialer {
 	src := &net.TCPAddr{IP: net.IPv4(127, 0, byte(1+i/250%250), byte(1+i%250))}
 	d := &net.Dialer{LocalAddr: src, Timeout: 10 * time.Second}
 	return &websocket.Dialer{
-		NetDial:          func(_, _ string) (net.Conn, error) { return d.Dial("tcp", *dial) },
+		NetDial:           func(_, _ string) (net.Conn, error) { return d.Dial("tcp", *dial) },
 		NetDialTLSContext: nil,
-		TLSClientConfig:  &tls.Config{InsecureSkipVerify: true, ServerName: "localhost"},
-		HandshakeTimeout: 10 * time.Second,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true, ServerName: "localhost"},
+		HandshakeTimeout:  10 * time.Second,
 	}
 }
 

@@ -1,6 +1,6 @@
 // Pay-first relay: khatru with the gate from internal/gate. Members (paying
-// users and the follows they sponsor) get full access after NIP-42 AUTH;
-// strangers may read while the relay is not strained.
+// users, T1, and the follows they sponsor, T2) get full access after NIP-42
+// AUTH; strangers (T3) read inside an allotment re-set every 5 s from CPU load.
 package main
 
 import (
@@ -32,11 +32,11 @@ func main() {
 	var (
 		addr      = flag.String("addr", ":7447", "listen address")
 		dbPath    = flag.String("db", "/work/carol/payrelay/data", "lmdb path")
-		allowFile = flag.String("allow", "/work/carol/payrelay/allow.txt", "member hex pubkeys, one per line; reloaded every minute and on SIGHUP")
+		allowFile = flag.String("allow", "/work/carol/payrelay/allow.txt", "member hex pubkeys, one per line, optionally followed by t1 or t2 (default t1); reloaded every minute and on SIGHUP")
 		useTLS    = flag.Bool("tls", false, "serve wss with a self-signed ECDSA P-256 cert (benchmarks only; production terminates TLS at the edge)")
 		noGate    = flag.Bool("nogate", false, "baseline: plain khatru, no gate")
 		strangers = flag.String("strangers", "auto", "auto | on | off: serve strangers by measured load, always, or never")
-		strainOn  = flag.Duration("strain-on", 5*time.Millisecond, "scheduler latency p99 that turns strain on")
+		strainOn  = flag.Duration("strain-on", 0, "scheduler latency p99 that turns strain on (0 disables)")
 		strainOff = flag.Duration("strain-off", 1*time.Millisecond, "p99 that must hold for -cooldown to turn strain off")
 		cpuOn     = flag.Float64("cpu-on", 0.8, "CPU share of GOMAXPROCS that turns strain on (0 disables)")
 		cpuOff    = flag.Float64("cpu-off", 0.6, "CPU share that must hold for -cooldown to turn strain off")
@@ -45,8 +45,10 @@ func main() {
 		cfg       = def
 	)
 	flag.DurationVar(&cfg.AuthWait, "auth-wait", def.AuthWait, "close connections that neither authenticate nor read within this time")
-	flag.IntVar(&cfg.StrangerConns, "stranger-conns", def.StrangerConns, "max connections reading as strangers")
-	flag.IntVar(&cfg.StrangerQueries, "stranger-queries", def.StrangerQueries, "max concurrent stored queries for strangers")
+	flag.IntVar(&cfg.StrangerConns, "stranger-conns", def.StrangerConns, "starting stranger allotment (connections), re-set every 5 s from CPU load")
+	flag.IntVar(&cfg.StrangerMax, "stranger-max", def.StrangerMax, "ceiling for the stranger allotment")
+	flag.IntVar(&cfg.StrangerQueries, "stranger-queries", def.StrangerQueries, "concurrent stored queries for strangers per -stranger-conns of allotment")
+	flag.IntVar(&cfg.T2Queries, "t2-queries", def.T2Queries, "concurrent stored queries for T2 while strained")
 	flag.IntVar(&cfg.StrangerLimit, "stranger-limit", def.StrangerLimit, "max events per stranger filter")
 	flag.IntVar(&cfg.StrangerSubs, "stranger-subs", def.StrangerSubs, "max live subscriptions per stranger connection")
 	flag.IntVar(&cfg.StrikesMax, "strikes", def.StrikesMax, "ban an IP after this many drops under strain per minute (0 = never)")
@@ -93,6 +95,23 @@ func main() {
 		g.Install(relay)
 		handler = g.Handler(relay)
 		go load.Run(250*time.Millisecond, nil)
+		go func() {
+			share := gate.CPUShare()
+			for range time.Tick(5 * time.Second) {
+				cpu := share()
+				switch *strangers {
+				case "on":
+					cpu = 0
+				case "off":
+					cpu = 1
+				}
+				was, used := g.StrangerLimit(), g.StrangerConns()
+				g.Step(cpu)
+				if now := g.StrangerLimit(); now != was {
+					log.Printf("allotment %d -> %d (cpu %.0f%%, strangers %d)", was, now, 100*cpu, used)
+				}
+			}
+		}()
 
 		hup := make(chan os.Signal, 1)
 		signal.Notify(hup, syscall.SIGHUP)
@@ -111,8 +130,8 @@ func main() {
 			for range time.Tick(5 * time.Second) {
 				s := &g.Stats
 				pp, pc := load.Peaks()
-				log.Printf("strained=%v peak-p99=%v peak-cpu=%.0f%% strangers=%d admitted=%d reads=%d full=%d shed=%d dropped=%d timeout=%d banned=%d writes-refused=%d",
-					load.Strained(), pp, 100*pc, g.StrangerConns(), s.Admitted.Load(), s.StrangerReads.Load(), s.StrangerFull.Load(),
+				log.Printf("strained=%v peak-p99=%v peak-cpu=%.0f%% strangers=%d/%d admitted=%d reads=%d full=%d shed=%d dropped=%d timeout=%d banned=%d writes-refused=%d",
+					load.Strained(), pp, 100*pc, g.StrangerConns(), g.StrangerLimit(), s.Admitted.Load(), s.StrangerReads.Load(), s.StrangerFull.Load(),
 					s.Shed.Load(), s.Dropped.Load(), s.Timeout.Load(), s.Banned.Load(), s.WriteRefused.Load())
 			}
 		}()
