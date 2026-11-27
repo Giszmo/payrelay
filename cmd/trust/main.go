@@ -22,7 +22,7 @@ import (
 func main() {
 	def := trust.DefaultParams()
 	var (
-		ledgerPath = flag.String("ledger", "/work/carol/payrelay/ledger.json", `{hex pubkey: {"balance": sats, "paid": sats in the period}}`)
+		ledgerPath = flag.String("ledger", "/work/carol/payrelay/ledger.json", "the relay's ledger (billing), read only")
 		dbPath     = flag.String("db", "/work/carol/payrelay/data", "the relay's lmdb, searched first for follow lists ('' to skip)")
 		relays     = flag.String("relays", "wss://purplepag.es,wss://relay.damus.io,wss://relay.primal.net,wss://nos.lol", "public relays to fetch follow lists from ('' to skip)")
 		allowPath  = flag.String("allow", "/work/carol/payrelay/allow.txt", "member file to write")

@@ -20,10 +20,13 @@ import (
 	"syscall"
 	"time"
 
+	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/lmdb"
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/nip11"
 
+	"payrelay/internal/billing"
+	"payrelay/internal/capacity"
 	"payrelay/internal/gate"
 )
 
@@ -53,6 +56,27 @@ func main() {
 	flag.IntVar(&cfg.StrangerSubs, "stranger-subs", def.StrangerSubs, "max live subscriptions per stranger connection")
 	flag.IntVar(&cfg.StrikesMax, "strikes", def.StrikesMax, "ban an IP after this many drops under strain per minute (0 = never)")
 	flag.StringVar(&cfg.JoinURL, "join-url", "", "where non-members can pay or sign up")
+	var (
+		billingOn   = flag.Bool("billing", true, "tiers from the ledger and metered use; false: the member file alone decides, nothing is billed (benchmarks)")
+		ledgerPath  = flag.String("ledger", "/work/carol/payrelay/ledger.json", "the ledger, owned by this process: saved every flush and on exit")
+		sponsorPath = flag.String("sponsors", "/work/carol/payrelay/sponsors.json", "t2 sponsor shares from the trust job, reloaded with the member file")
+		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
+		prices      = billing.DefaultPrices()
+		inviteEvery = flag.Duration("invite-every", 6*time.Hour, "a non-member key hears the NOTIFY pay invitation at most this often")
+		relayName   = flag.String("name", "this relay", "relay name in NOTIFY texts and the admin alert")
+		capState    = flag.String("capacity-state", "/work/carol/payrelay/capacity.json", "keeps closed signups across restarts")
+		capCfg      = capacity.DefaultConfig()
+		adminNpub   = flag.String("admin-npub", "", "gets a NIP-17 DM when members alone keep the relay at capacity")
+		relayKey    = flag.String("relay-key", "", "file holding the relay's hex secret key, which signs the admin DM")
+		lookup      = flag.String("dm-lookup", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol", "relays to find the admin's DM relay list on")
+		dmFallback  = flag.String("dm-fallback", "wss://relay.damus.io,wss://nos.lol", "DM relays to use when the admin has no list")
+	)
+	flag.Int64Var(&prices.StoredPerMB, "price-stored", prices.StoredPerMB, "msat per MB of events a member stores")
+	flag.Int64Var(&prices.ServedPerMB, "price-served", prices.ServedPerMB, "msat per MB of events sent to a member")
+	flag.Int64Var(&prices.PerQuery, "price-query", prices.PerQuery, "msat per filter a member runs against storage")
+	flag.Float64Var(&capCfg.Level, "capacity-cpu", capCfg.Level, "CPU share that counts as capacity when strangers are already shed")
+	flag.DurationVar(&capCfg.Window, "capacity-window", capCfg.Window, "how long members must hold the relay at -capacity-cpu")
+	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
 	proxies := flag.String("trusted-proxies", "", "comma-separated peer IPs whose X-Forwarded-For is trusted (the edge proxy)")
 	flag.Parse()
 	if *proxies != "" {
@@ -70,14 +94,31 @@ func main() {
 
 	handler := http.Handler(relay)
 	if !*noGate {
-		members := &gate.FileMembers{Path: *allowFile}
+		file := &gate.FileMembers{Path: *allowFile}
+		var members gate.Members = file
+		var ledger *billing.Ledger
+		if *billingOn {
+			ledger = billing.NewLedger(prices)
+			if err := ledger.Load(*ledgerPath); err != nil {
+				log.Fatalf("ledger: %v", err) // never start over an unreadable ledger: it would be overwritten
+			}
+			members = ledger
+		}
 		reload := func() {
-			n, err := members.Reload()
+			n, err := file.Reload()
 			if err != nil {
 				log.Printf("members: %v (keeping %d)", err, n)
-				return
+			} else {
+				log.Printf("members: %d", n)
 			}
-			log.Printf("members: %d", n)
+			if ledger != nil {
+				sp, err := billing.LoadSponsors(*sponsorPath)
+				if err != nil && !os.IsNotExist(err) {
+					log.Printf("sponsors: %v (keeping the old shares)", err)
+					return
+				}
+				ledger.SetMembers(file.Keys(gate.T2), sp)
+			}
 		}
 		reload()
 
@@ -93,6 +134,65 @@ func main() {
 			log.Fatalf("-strangers must be auto, on or off")
 		}
 		g := gate.New(cfg, members, load)
+		capDet, err := capacity.New(capCfg, *capState, g.MemberConns)
+		if err != nil {
+			log.Fatal(err)
+		}
+		var admin *nostr.PubKey
+		var relaySK nostr.SecretKey
+		if *adminNpub != "" {
+			pk, err := parseNpub(*adminNpub)
+			if err != nil {
+				log.Fatalf("-admin-npub: %v", err)
+			}
+			b, err := os.ReadFile(*relayKey)
+			if err != nil {
+				log.Fatalf("-relay-key is needed with -admin-npub: %v", err)
+			}
+			if relaySK, err = nostr.SecretKeyFromHex(strings.TrimSpace(string(b))); err != nil {
+				log.Fatalf("-relay-key: %v", err)
+			}
+			admin = &pk
+		}
+		capDet.Alert = func(s capacity.Snapshot) {
+			msg := s.Message(*relayName)
+			log.Printf("capacity: %s", msg)
+			if admin != nil {
+				dmAdmin(relaySK, *admin, strings.Split(*lookup, ","), strings.Split(*dmFallback, ","), msg)
+			}
+		}
+		if ledger != nil {
+			g.Meter = ledger
+			iv := &billing.Inviter{Ledger: ledger, Relay: *relayName, JoinURL: cfg.JoinURL, Every: *inviteEvery, Closed: capDet.SignupsClosed}
+			g.Invite = iv.Text
+			flush := func() {
+				var msat, unpaid int64
+				charges := ledger.Flush()
+				for _, c := range charges {
+					msat += c.Msat
+					unpaid += c.Unpaid
+				}
+				if len(charges) > 0 {
+					log.Printf("billing: %d keys charged %d msat (%d unpaid)", len(charges), msat, unpaid)
+				}
+				if err := ledger.Save(*ledgerPath); err != nil {
+					log.Printf("billing: save ledger: %v", err)
+				}
+			}
+			go func() {
+				for range time.Tick(*flushEvery) {
+					flush()
+				}
+			}()
+			term := make(chan os.Signal, 1)
+			signal.Notify(term, syscall.SIGTERM, os.Interrupt)
+			go func() {
+				<-term
+				flush()
+				log.Printf("billing: ledger saved, exiting")
+				os.Exit(0)
+			}()
+		}
 		g.Install(relay)
 		handler = g.Handler(relay)
 		go load.Run(250*time.Millisecond, nil)
@@ -100,6 +200,7 @@ func main() {
 			share := gate.CPUShare()
 			for range time.Tick(5 * time.Second) {
 				cpu := share()
+				capDet.Sample(time.Now(), cpu, g.StrangerLimit())
 				switch *strangers {
 				case "on":
 					cpu = 0

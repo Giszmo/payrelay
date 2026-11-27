@@ -145,6 +145,19 @@ func (cl *client) auth(sk nostr.SecretKey) {
 	}
 }
 
+// refusedAuth sends AUTH as a non-member and expects OK false with a
+// restricted: reason, the cue for a client to show the relay's NOTIFY.
+func (cl *client) refusedAuth(sk nostr.SecretKey) {
+	cl.t.Helper()
+	e := nip42.CreateUnsignedAuthEvent(cl.challenge, nostr.GetPublicKey(sk), cl.url)
+	e.Sign(sk)
+	cl.send("AUTH", e)
+	m := cl.read()
+	if m[0] != "OK" || m[1] != e.ID.Hex() || m[2] != false || !strings.HasPrefix(m[3].(string), "restricted:") {
+		cl.t.Fatalf("non-member auth: %v", m)
+	}
+}
+
 // req sends a REQ and returns the number of events before EOSE, or the CLOSED reason.
 func (cl *client) req(id string, filter map[string]any) (int, string) {
 	cl.t.Helper()
@@ -211,7 +224,7 @@ func TestStrangerReadsWhenCalm(t *testing.T) {
 		t.Fatalf("unauthed write: ok=%v %q", ok, msg)
 	}
 	sk := nostr.Generate()
-	cl.auth(sk)
+	cl.refusedAuth(sk)
 	ok, msg = cl.publish(sk, "spam")
 	if ok || !strings.HasPrefix(msg, "restricted:") {
 		t.Fatalf("stranger write: ok=%v %q", ok, msg)
@@ -227,7 +240,7 @@ func TestNonMemberAuthIsAStranger(t *testing.T) {
 	e := newEnv(t, testConfig(), 10)
 	cl := e.dial()
 	sk := nostr.Generate()
-	cl.auth(sk)
+	cl.refusedAuth(sk)
 	if n, _ := cl.req("a", map[string]any{"kinds": []int{1}}); n != 10 {
 		t.Fatalf("got %d", n)
 	}
@@ -790,3 +803,97 @@ func TestSlotTakenAfterAuthIsGivenBack(t *testing.T) {
 		t.Fatalf("admitted conn holds a stranger slot (stranger=%v count=%d)", c.stranger.Load(), e.gate.StrangerConns())
 	}
 }
+
+type testMeter struct {
+	stored, served, queries atomic.Int64
+	who                     atomic.Pointer[nostr.PubKey]
+}
+
+func (m *testMeter) Stored(pk nostr.PubKey, n int) { m.who.Store(&pk); m.stored.Add(int64(n)) }
+func (m *testMeter) Served(pk nostr.PubKey, n int) { m.who.Store(&pk); m.served.Add(int64(n)) }
+func (m *testMeter) Queried(pk nostr.PubKey)       { m.who.Store(&pk); m.queries.Add(1) }
+
+func TestRefusedAuthGetsOneNotify(t *testing.T) {
+	e := newEnv(t, testConfig(), 5)
+	var asked atomic.Int32
+	e.gate.Invite = func(pk nostr.PubKey) string {
+		asked.Add(1)
+		return "pay here\nlnbc1fake"
+	}
+	cl := e.dial()
+	sk := nostr.Generate()
+	cl.refusedAuth(sk)
+	// the NOTIFY follows the OK false, which is what Amethyst correlates
+	if m := cl.read(); m[0] != "NOTIFY" || m[1] != "pay here\nlnbc1fake" {
+		t.Fatalf("after refused AUTH: %v", m)
+	}
+	// the refused key still reads as a stranger (a refused AUTH alone does
+	// not hold the connection past AuthWait), and its write hears
+	// restricted:, not auth-required: (which would make the client AUTH again)
+	if n, _ := cl.req("a", map[string]any{"kinds": []int{1}}); n != 5 {
+		t.Fatalf("refused key read %d", n)
+	}
+	if ok, msg := cl.publish(sk, "x"); ok || !strings.HasPrefix(msg, "restricted:") {
+		t.Fatalf("refused key write: ok=%v %q", ok, msg)
+	}
+	// a second refused AUTH on the same connection asks no more (last: a
+	// read timeout ends the client connection)
+	cl.refusedAuth(sk)
+	if m, err := cl.tryRead(200 * time.Millisecond); err == nil {
+		t.Fatalf("second NOTIFY on one connection: %v", m)
+	}
+	if asked.Load() != 1 {
+		t.Fatalf("Invite called %d times", asked.Load())
+	}
+}
+
+func TestEmptyInviteSendsNoNotify(t *testing.T) {
+	e := newEnv(t, testConfig(), 0)
+	e.gate.Invite = func(nostr.PubKey) string { return "" }
+	cl := e.dial()
+	cl.refusedAuth(nostr.Generate())
+	if m, err := cl.tryRead(300 * time.Millisecond); err == nil {
+		t.Fatalf("NOTIFY with an empty invitation: %v", m)
+	}
+}
+
+func TestMemberUseIsMetered(t *testing.T) {
+	e := newEnv(t, testConfig(), 20)
+	m := &testMeter{}
+	e.gate.Meter = m
+	// a stranger's reads are not metered
+	st := e.dial()
+	st.req("s", map[string]any{"kinds": []int{1}})
+	if m.queries.Load() != 0 || m.served.Load() != 0 {
+		t.Fatal("stranger read metered")
+	}
+	cl := e.dial()
+	cl.auth(e.member)
+	if n, _ := cl.req("a", map[string]any{"kinds": []int{1}}); n != 20 {
+		t.Fatalf("got %d", n)
+	}
+	served := m.served.Load()
+	// 20 notes of ~ 330 + len("note NN") bytes
+	if m.queries.Load() != 1 || served < 20*330 || served > 20*400 {
+		t.Fatalf("queries %d served %d", m.queries.Load(), served)
+	}
+	if ok, msg := cl.publish(e.member, "hello"); !ok {
+		t.Fatal(msg)
+	}
+	waitFor(t, "stored bytes", func() bool { return m.stored.Load() > 0 })
+	if got := *m.who.Load(); got != nostr.GetPublicKey(e.member) {
+		t.Fatal("metered the wrong key")
+	}
+	// a live event sent to the member's open subscription counts as served
+	before := m.served.Load()
+	other := e.dial()
+	other.auth(e.member)
+	if ok, msg := other.publish(e.member, "live"); !ok {
+		t.Fatal(msg)
+	}
+	if ev := cl.read(); ev[0] != "EVENT" {
+		t.Fatalf("live: %v", ev)
+	}
+	waitFor(t, "live served bytes", func() bool { return m.served.Load() > before })
+}
+

@@ -72,6 +72,8 @@ func DefaultConfig() Config {
 
 type conn struct {
 	ws       *khatru.WebSocket
+	pk       atomic.Pointer[nostr.PubKey] // the admitted member, billed for its use
+	refused  atomic.Bool                  // its AUTH was refused: a non-member key
 	net      net.Conn
 	ip       string
 	admitted atomic.Bool
@@ -105,11 +107,37 @@ type Gate struct {
 	strikeMu sync.Mutex
 	strikes  map[string]int
 
+	// Meter, when set, is told what each admitted member uses.
+	Meter Meter
+	// Invite, when set, gives the NOTIFY text sent after a non-member's
+	// AUTH is refused ("" sends none).
+	Invite func(pk nostr.PubKey) string
+
 	Stats Stats
 }
 
+// Meter records members' use for billing.
+type Meter interface {
+	Stored(pk nostr.PubKey, bytes int)
+	Served(pk nostr.PubKey, bytes int)
+	Queried(pk nostr.PubKey)
+}
+
+// EventSize approximates an event's JSON size without encoding it: the hex
+// id, pubkey and sig plus field names come to about 330 bytes.
+func EventSize(e nostr.Event) int {
+	n := 330 + len(e.Content)
+	for _, t := range e.Tags {
+		for _, v := range t {
+			n += len(v) + 3
+		}
+		n += 2
+	}
+	return n
+}
+
 type Stats struct {
-	Banned, Timeout, Admitted, StrangerReads, StrangerFull, Shed, Dropped, WriteRefused atomic.Int64
+	Banned, Timeout, Admitted, StrangerReads, StrangerFull, Shed, Dropped, WriteRefused, AuthRefused, Notified atomic.Int64
 }
 
 func New(cfg Config, members Members, load *Load) *Gate {
@@ -136,6 +164,28 @@ func (g *Gate) Install(rl *khatru.Relay) {
 	rl.OnConnect = g.onConnect
 	rl.OnDisconnect = g.onDisconnect
 	rl.OnAuth = g.onAuth
+	rl.RejectAuth = g.rejectAuth
+	rl.OnAuthRejected = g.onAuthRejected
+	rl.OnEventSaved = func(ctx context.Context, e nostr.Event) {
+		if g.Meter == nil {
+			return
+		}
+		if c := g.get(ctx); c != nil && c.admitted.Load() {
+			if pk := c.pk.Load(); pk != nil {
+				g.Meter.Stored(*pk, EventSize(e))
+			}
+		}
+	}
+	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, e nostr.Event) bool {
+		if g.Meter != nil {
+			if c := g.byWS(ws); c != nil && c.admitted.Load() {
+				if pk := c.pk.Load(); pk != nil {
+					g.Meter.Served(*pk, EventSize(e))
+				}
+			}
+		}
+		return false
+	}
 	rl.OnRequest = g.onRead
 	rl.OnCount = g.onCount
 	rl.OnEvent = g.onEvent
@@ -220,6 +270,21 @@ func (g *Gate) setLimit(n int) {
 }
 
 func (g *Gate) StrangerConns() int64 { return g.strangerConns.Load() }
+
+// MemberConns counts open connections admitted as T1 and as T2.
+func (g *Gate) MemberConns() (t1, t2 int) {
+	g.conns.Range(func(_, v any) bool {
+		if c := v.(*conn); c.admitted.Load() && !c.closed.Load() {
+			if Tier(c.tier.Load()) == T2 {
+				t2++
+			} else {
+				t1++
+			}
+		}
+		return true
+	})
+	return t1, t2
+}
 func (g *Gate) StrangerLimit() int64 { return g.strangerLimit.Load() }
 
 func (g *Gate) rejectConnection(r *http.Request) bool {
@@ -352,6 +417,7 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 		return
 	}
 	if t := g.members.Tier(pk); t != T3 {
+		c.pk.Store(&pk)
 		c.tier.Store(int32(t))
 		if !c.admitted.Swap(true) {
 			g.Stats.Admitted.Add(1)
@@ -360,13 +426,43 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 		if c.stranger.Swap(false) {
 			g.strangerConns.Add(-1)
 		}
+	}
+}
+
+// rejectAuth refuses a non-member's AUTH with OK false, the way paid relays
+// do: clients such as Amethyst only show a relay's NOTIFY payment prompt
+// right after their AUTH was refused. The connection carries on as a
+// stranger. A member's AUTH is accepted and onAuth admits it.
+func (g *Gate) rejectAuth(ctx context.Context, pk nostr.PubKey) (bool, string) {
+	if g.members.Tier(pk) != T3 {
+		return false, ""
+	}
+	return true, "restricted: not a member of this relay"
+}
+
+// onAuthRejected follows a refused AUTH. A valid signature from a non-member
+// is an ordinary stranger, unless the relay is strained and it holds no
+// stranger slot: then it is the throwaway-key flood, and it is dropped.
+// Otherwise the key gets its pay invitation, once per connection.
+func (g *Gate) onAuthRejected(ctx context.Context, pk nostr.PubKey) {
+	c := g.get(ctx)
+	if c == nil {
 		return
 	}
-	// a valid signature from a non-member is an ordinary stranger, unless
-	// the relay is strained and it holds no stranger slot: then it is the
-	// throwaway-key flood
-	if g.load.Strained() && !c.admitted.Load() && !c.stranger.Load() {
+	g.Stats.AuthRefused.Add(1)
+	if c.admitted.Load() {
+		return // an earlier AUTH on this connection was a member's
+	}
+	if g.load.Strained() && !c.stranger.Load() {
 		g.drop(c)
+		return
+	}
+	if c.refused.Swap(true) || g.Invite == nil {
+		return
+	}
+	if msg := g.Invite(pk); msg != "" {
+		g.Stats.Notified.Add(1)
+		c.ws.WriteJSON([]string{"NOTIFY", msg})
 	}
 }
 
@@ -457,7 +553,7 @@ func (g *Gate) onEvent(ctx context.Context, _ nostr.Event) (bool, string) {
 	}
 	// clients authenticate only when told auth-required, so a member whose
 	// client writes before AUTH must hear that, not a flat refusal
-	if _, authed := khatru.GetAuthed(ctx); !authed {
+	if _, authed := khatru.GetAuthed(ctx); !authed && !c.refused.Load() {
 		return true, "auth-required: members must authenticate to write"
 	}
 	// no strike: outbox-model clients deliver strangers' replies to our users
@@ -481,20 +577,34 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 			return func(func(nostr.Event) bool) {} // already disconnected
 		}
 		if c.admitted.Load() {
-			if Tier(c.tier.Load()) == T2 && g.load.Strained() {
-				return func(yield func(nostr.Event) bool) {
+			pk := c.pk.Load()
+			t2wait := Tier(c.tier.Load()) == T2 && g.load.Strained()
+			if g.Meter == nil && !t2wait {
+				return q(ctx, f)
+			}
+			return func(yield func(nostr.Event) bool) {
+				if t2wait {
 					if !g.t2Q.acquire(ctx, 30*time.Second) {
 						return
 					}
 					defer g.t2Q.release()
-					for evt := range q(ctx, f) {
-						if !yield(evt) {
-							return
-						}
+				}
+				if g.Meter != nil && pk != nil {
+					g.Meter.Queried(*pk)
+				}
+				served := 0
+				defer func() {
+					if g.Meter != nil && pk != nil && served > 0 {
+						g.Meter.Served(*pk, served)
 					}
+				}()
+				for evt := range q(ctx, f) {
+					if !yield(evt) {
+						return
+					}
+					served += EventSize(evt)
 				}
 			}
-			return q(ctx, f)
 		}
 		if f.Limit <= 0 || f.Limit > g.cfg.StrangerLimit {
 			f.Limit = g.cfg.StrangerLimit

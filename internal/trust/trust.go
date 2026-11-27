@@ -21,12 +21,12 @@ import (
 	"payrelay/internal/gate"
 )
 
-// Payer is one key's ledger entry, in sats. Phase 4 (payments) and phase 3
-// (metering) keep it; Balance is what is left, Paid what came in during the
+// Payer is one key's ledger entry, in millisats, as the relay's billing
+// saves it: Balance is what is left, Paid what came in during the trailing
 // period the pools are sized on.
 type Payer struct {
-	Balance int64 `json:"balance"`
-	Paid    int64 `json:"paid"`
+	Balance int64 `json:"balance_msat"`
+	Paid    int64 `json:"paid_msat"`
 }
 
 type Ledger map[nostr.PubKey]Payer
@@ -67,7 +67,7 @@ func Compute(l Ledger, follows map[nostr.PubKey][]nostr.PubKey, p Params) Result
 	shares := map[nostr.PubKey]map[nostr.PubKey]float64{}
 	// sorted so float sums, and so the output, do not depend on map order
 	for _, payer := range slices.SortedFunc(maps.Keys(r.Tiers), comparePK) {
-		pool := p.Share * float64(max(l[payer].Paid, 0))
+		pool := p.Share * float64(max(l[payer].Paid, 0)) / 1000 // sats
 		fs := distinct(follows[payer], payer)
 		if pool <= 0 || len(fs) == 0 {
 			continue
@@ -144,7 +144,7 @@ func (r Result) SponsorsJSON() ([]byte, error) {
 	return json.MarshalIndent(m, "", " ")
 }
 
-// LoadLedger reads {hex pubkey: {"balance": sats, "paid": sats}}.
+// LoadLedger reads the relay's ledger, {hex pubkey: {"balance_msat": n, "paid_msat": n, ...}}.
 func LoadLedger(path string) (Ledger, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {

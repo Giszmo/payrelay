@@ -28,9 +28,9 @@ func TestPoolsAddUpAndSplit(t *testing.T) {
 	k := keys(6)
 	alice, bob, broke, f1, f2, f3 := k[0], k[1], k[2], k[3], k[4], k[5]
 	l := Ledger{
-		alice: {Balance: 500, Paid: 1000}, // pool 200
-		bob:   {Balance: 10, Paid: 100},   // pool 20
-		broke: {Balance: 0, Paid: 5000},   // empty balance: T3, sponsors nobody
+		alice: {Balance: 500_000, Paid: 1_000_000}, // pool 200 sats
+		bob:   {Balance: 10_000, Paid: 100_000},    // pool 20
+		broke: {Balance: 0, Paid: 5_000_000},       // empty balance: T3, sponsors nobody
 	}
 	follows := map[nostr.PubKey][]nostr.PubKey{
 		alice: {f1, f2, bob, alice, f1}, // dup and self dropped: 3 follows, 66.7 each
@@ -58,7 +58,7 @@ func TestPoolsAddUpAndSplit(t *testing.T) {
 // one payer following 10k throwaway keys sponsors none of them
 func TestSybilFollowsSplitThePool(t *testing.T) {
 	payer := nostr.GetPublicKey(nostr.Generate())
-	l := Ledger{payer: {Balance: 1000, Paid: 10000}}
+	l := Ledger{payer: {Balance: 1_000_000, Paid: 10_000_000}}
 	r := Compute(l, map[nostr.PubKey][]nostr.PubKey{payer: keys(10000)}, DefaultParams())
 	if len(r.Tiers) != 1 {
 		t.Fatalf("%d tiers, want only the payer", len(r.Tiers))

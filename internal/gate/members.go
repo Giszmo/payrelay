@@ -84,6 +84,19 @@ func (m *FileMembers) Reload() (int, error) {
 	return len(s), nil
 }
 
+// Keys lists the keys of tier t.
+func (m *FileMembers) Keys(t Tier) []nostr.PubKey {
+	var out []nostr.PubKey
+	if s := m.set.Load(); s != nil {
+		for pk, tt := range *s {
+			if tt == t {
+				out = append(out, pk)
+			}
+		}
+	}
+	return out
+}
+
 func (m *FileMembers) Len() int {
 	if s := m.set.Load(); s != nil {
 		return len(*s)

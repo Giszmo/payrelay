@@ -1,0 +1,47 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/keyer"
+	"fiatjaf.com/nostr/nip17"
+	"fiatjaf.com/nostr/nip19"
+)
+
+func parseNpub(s string) (nostr.PubKey, error) {
+	prefix, v, err := nip19.Decode(s)
+	if err != nil {
+		return nostr.PubKey{}, err
+	}
+	pk, ok := v.(nostr.PubKey)
+	if prefix != "npub" || !ok {
+		return nostr.PubKey{}, fmt.Errorf("%q is not an npub", s)
+	}
+	return pk, nil
+}
+
+// dmAdmin sends text to admin as a NIP-17 DM signed by the relay's key, to
+// the admin's DM relays (kind 10050) looked up on lookup, or to fallback when
+// they have none.
+func dmAdmin(sk nostr.SecretKey, admin nostr.PubKey, lookup, fallback []string, text string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := nostr.NewPool()
+	defer pool.Close("done")
+	relays := nip17.GetDMRelays(ctx, admin, pool, lookup)
+	if len(relays) == 0 {
+		relays = fallback
+	}
+	kr := keyer.NewPlainKeySigner(sk)
+	// "ourRelays" too: the relay keeps no inbox of its own, and nip17 wants
+	// the sender's copy delivered somewhere first
+	if err := nip17.PublishMessage(ctx, text, nil, pool, relays, relays, kr, admin, nil); err != nil {
+		log.Printf("capacity: admin DM failed: %v", err)
+		return
+	}
+	log.Printf("capacity: admin DM sent via %v", relays)
+}

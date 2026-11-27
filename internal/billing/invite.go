@@ -1,0 +1,92 @@
+package billing
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
+)
+
+// Inviter writes the NOTIFY text a non-member gets after its AUTH is
+// refused: the relay's pay invitation, worded for why the key is not a
+// member. Amethyst shows it as a dialog, renders a lightning invoice in it as
+// payable and drops a repeat of a text the user dismissed, so the wording of
+// each case stays fixed. A key hears it at most once per Every.
+type Inviter struct {
+	Ledger  *Ledger
+	Relay   string // display name, e.g. the host
+	JoinURL string
+	Every   time.Duration
+	// Closed reports whether new T1 signups are refused (capacity), and
+	// until when. Keys with an account may still top up.
+	Closed func(now time.Time) (bool, time.Time)
+	// Invoice, when set, returns a bolt11 invoice for pk's first payment or
+	// top-up (phase 4). Its text goes on a line of its own.
+	Invoice func(pk nostr.PubKey) (string, error)
+
+	mu   sync.Mutex
+	last map[nostr.PubKey]time.Time
+}
+
+// Text returns the invitation for pk, or "" if pk heard one recently.
+func (iv *Inviter) Text(pk nostr.PubKey) string {
+	now := iv.Ledger.Now()
+	iv.mu.Lock()
+	if iv.last == nil || len(iv.last) > 100_000 {
+		iv.last = map[nostr.PubKey]time.Time{} // a key flood must not grow it forever
+	}
+	if t, ok := iv.last[pk]; ok && now.Sub(t) < iv.Every {
+		iv.mu.Unlock()
+		return ""
+	}
+	iv.last[pk] = now
+	iv.mu.Unlock()
+
+	acct, known := iv.Ledger.Account(pk)
+	sponsored := iv.Ledger.wasSponsored(pk)
+	var lines []string
+	who := "nostr:" + nip19.EncodeNpub(pk)
+	switch {
+	case known && (acct.Spent > 0 || len(acct.Payments) > 0 || acct.Balance != 0) && !sponsored:
+		lines = append(lines, fmt.Sprintf("The prepaid balance of %s on %s has run out, so this relay now treats it as a guest: reading only, and only while the relay is not busy.", who, iv.Relay),
+			"Top up to keep publishing here.")
+	case sponsored:
+		lines = append(lines, fmt.Sprintf("The access people you follow sponsor for %s on %s is used up for this month, so this relay now treats it as a guest: reading only, and only while the relay is not busy.", who, iv.Relay),
+			"Pay for your own access to keep publishing here.")
+	default:
+		if closed, until := iv.closed(now); closed {
+			return fmt.Sprintf("%s is full and takes no new members until %s UTC. You can still read here while it is not busy.",
+				iv.Relay, until.UTC().Format("2006-01-02 15:04"))
+		}
+		lines = append(lines, fmt.Sprintf("%s is a pay-first relay: members pay for what they use, and the people they follow get sponsored access. %s is not a member, so it can only read here while the relay is not busy.", iv.Relay, who),
+			"Prepay to publish here and keep access when the relay is busy.")
+	}
+	if iv.Invoice != nil {
+		if inv, err := iv.Invoice(pk); err == nil && inv != "" {
+			lines = append(lines, inv)
+		}
+	}
+	if iv.JoinURL != "" {
+		lines = append(lines, "Prices and plans: "+iv.JoinURL)
+	}
+	lines = append(lines, "If you do not use this relay, remove it from your relay list.")
+	return strings.Join(lines, "\n")
+}
+
+func (iv *Inviter) closed(now time.Time) (bool, time.Time) {
+	if iv.Closed == nil {
+		return false, time.Time{}
+	}
+	return iv.Closed(now)
+}
+
+// wasSponsored reports whether the trust job lists pk as T2, so a T3 answer
+// for it means its allowance or its sponsors' balances ran out.
+func (l *Ledger) wasSponsored(pk nostr.PubKey) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.t2[pk]
+}
