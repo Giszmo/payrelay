@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"mime"
 	"net/mail"
 	"net/smtp"
 	"os"
@@ -226,7 +227,11 @@ func (n *Notifier) email(to, subject, text string) error {
 	if m.User != "" {
 		auth = smtp.PlainAuth("", m.User, m.Password, host)
 	}
-	msg := "From: " + m.From + "\r\nTo: " + to + "\r\nSubject: " + subject +
+	msg := "From: " + m.From + "\r\nTo: " + to + "\r\nSubject: " + mime.QEncoding.Encode("utf-8", subject) +
 		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + strings.ReplaceAll(text, "\n", "\r\n") + "\r\n"
-	return smtp.SendMail(m.Addr, auth, m.From, []string{to}, []byte(msg))
+	from := m.From
+	if a, err := mail.ParseAddress(m.From); err == nil {
+		from = a.Address // "Relay <relay@example>" in the header, the bare address in MAIL FROM
+	}
+	return smtp.SendMail(m.Addr, auth, from, []string{to}, []byte(msg))
 }

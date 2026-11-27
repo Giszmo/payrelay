@@ -18,6 +18,8 @@ import (
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/nip42"
 	"github.com/fasthttp/websocket"
+
+	"github.com/Giszmo/payrelay/internal/payers"
 )
 
 type env struct {
@@ -53,6 +55,12 @@ func newEnv(t *testing.T, cfg Config, seed int) *env {
 	load := &Load{On: time.Hour, Off: time.Hour, Cooldown: time.Hour} // never strains by itself
 	g := New(cfg, StaticMembers{nostr.GetPublicKey(member): T1}, load)
 	g.Store = db
+	px, err := payers.Open(filepath.Join(t.TempDir(), "payers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(px.Close)
+	g.Payers = px
 	g.Install(rl)
 	srv := httptest.NewServer(g.Handler(rl))
 	t.Cleanup(srv.Close)
@@ -1017,6 +1025,16 @@ func TestStorageLeavesTheMeter(t *testing.T) {
 	if m.stored.Load() != int64(EventSize(p1)+EventSize(p2)) {
 		t.Fatalf("stored %d", m.stored.Load())
 	}
+	// an older version and a repeat are not stored, so not billed as stored
+	if ok, msg := cl.publishEvent(p1); !ok {
+		t.Fatalf("older replaceable: %s", msg)
+	}
+	if ok, msg := cl.publishEvent(p2); !ok {
+		t.Fatalf("repeat: %s", msg)
+	}
+	if m.stored.Load() != int64(EventSize(p1)+EventSize(p2)) {
+		t.Fatalf("older or repeated replaceable billed as stored: %d", m.stored.Load())
+	}
 	// a kind-5 deletion stops the note's cost
 	note := nostr.Event{Kind: 1, CreatedAt: nostr.Now(), Content: "bye"}
 	note.Sign(e.member)
@@ -1027,4 +1045,61 @@ func TestStorageLeavesTheMeter(t *testing.T) {
 		t.Fatal(msg)
 	}
 	waitFor(t, "deleted note unstored", func() bool { return m.unstored.Load() == int64(EventSize(p1)+EventSize(note)) })
+}
+
+// review fix: a page ending on created_at 0 restarted from the newest event
+// with the seen set cleared, so limit -1 never ended
+func TestPagingEndsAtTimestampZero(t *testing.T) {
+	cfg := testConfig()
+	cfg.PageSize = 50
+	e := newEnv(t, cfg, 0)
+	for i := range 60 {
+		ts := nostr.Timestamp(0)
+		if i >= 30 {
+			ts = nostr.Timestamp(1700000000 + i)
+		}
+		ev := nostr.Event{Kind: 1, CreatedAt: ts, Content: fmt.Sprint("z", i)}
+		ev.Sign(e.member)
+		e.db.SaveEvent(ev)
+	}
+	cl := e.dial()
+	cl.auth(e.member)
+	cl.send("REQ", "z", map[string]any{"kinds": []int{1}, "limit": -1})
+	ids := map[string]bool{}
+	for n := 0; ; n++ {
+		m, err := cl.tryRead(2 * time.Second)
+		if err != nil || n > 200 {
+			t.Fatalf("no EOSE after %d messages (%d distinct): %v", n, len(ids), err)
+		}
+		if m[0] == "EOSE" {
+			break
+		}
+		ids[m[2].(map[string]any)["id"].(string)] = true
+	}
+	if len(ids) < 50 {
+		t.Fatalf("got %d distinct", len(ids))
+	}
+}
+
+// review fix: the key billed when an event was stored is the one relieved,
+// whoever removes it; events stored before billing relieve nobody
+func TestStorageRelievesThePayer(t *testing.T) {
+	e := newEnv(t, testConfig(), 0)
+	m := &testMeter{}
+	e.gate.Meter = m
+	// stored before billing: no payer
+	old := nostr.Event{Kind: 1, CreatedAt: nostr.Now() - 100, Content: "history"}
+	old.Sign(e.member)
+	e.db.SaveEvent(old)
+	cl := e.dial()
+	cl.auth(e.member)
+	del := nostr.Event{Kind: 5, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"e", old.ID.Hex()}}}
+	del.Sign(e.member)
+	if ok, msg := cl.publishEvent(del); !ok {
+		t.Fatal(msg)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if m.unstored.Load() != 0 {
+		t.Fatalf("deleting pre-billing history relieved %d bytes", m.unstored.Load())
+	}
 }

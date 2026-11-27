@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/khatru"
 )
 
@@ -123,6 +124,9 @@ type Gate struct {
 	// Store, when set, replaces replaceable events itself so the meter
 	// learns the size of the versions it drops.
 	Store Replacer
+	// Payers, when set, remembers who pays for each stored event, so the
+	// same key is relieved when it goes.
+	Payers Payers
 	// Invite, when set, gives the NOTIFY text sent after a non-member's
 	// AUTH is refused ("" sends none).
 	Invite func(pk nostr.PubKey) string
@@ -130,9 +134,17 @@ type Gate struct {
 	Stats Stats
 }
 
-// Replacer is the eventstore's replace, which returns what it dropped.
+// Replacer is the eventstore's replace, which returns what it dropped, and
+// its query, to tell whether the new version was kept.
 type Replacer interface {
 	ReplaceEvent(nostr.Event) ([]nostr.Event, error)
+	QueryEvents(f nostr.Filter, maxLimit int) iter.Seq[nostr.Event]
+}
+
+// Payers maps stored events to the key billed for them.
+type Payers interface {
+	Set(id nostr.ID, pk nostr.PubKey) error
+	Take(id nostr.ID) (nostr.PubKey, bool)
 }
 
 // Meter records members' use for billing.
@@ -194,6 +206,11 @@ func (g *Gate) Install(rl *khatru.Relay) {
 		}
 		if c := g.get(ctx); c != nil && c.admitted.Load() {
 			if pk := c.pk.Load(); pk != nil {
+				if g.Payers != nil {
+					if err := g.Payers.Set(e.ID, *pk); err != nil {
+						return // not recorded, so not billed: it could never be relieved
+					}
+				}
 				g.Meter.Stored(*pk, EventSize(e))
 			}
 		}
@@ -707,7 +724,8 @@ func pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx cont
 	return func(yield func(nostr.Event) bool) {
 		want := f.Limit
 		sent := 0
-		var edge nostr.Timestamp
+		var edge nostr.Timestamp    // the oldest second sent so far
+		paging := false             // edge is set (it may be 0)
 		seen := map[nostr.ID]bool{} // ids sent at the edge second
 		for {
 			p := f
@@ -715,7 +733,10 @@ func pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx cont
 			if want > 0 {
 				p.Limit = min(size, want-sent+len(seen))
 			}
-			if edge != 0 {
+			if paging {
+				if edge == 0 {
+					return // until 0 means no bound to the store: nothing older than 0 is left anyway
+				}
 				p.Until = edge
 			}
 			got, fresh := 0, 0
@@ -724,8 +745,8 @@ func pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx cont
 				if seen[evt.ID] {
 					continue
 				}
-				if evt.CreatedAt != edge {
-					edge = evt.CreatedAt
+				if !paging || evt.CreatedAt != edge {
+					edge, paging = evt.CreatedAt, true
 					clear(seen)
 				}
 				seen[evt.ID] = true
@@ -744,32 +765,45 @@ func pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx cont
 
 // meterDeletes tells the meter when stored events stop costing their payer:
 // replaced by a newer version, deleted with kind 5, or expired. The payer is
-// the member whose connection caused it, else the event's author.
+// the key billed when the event was stored, whoever removes it.
 func (g *Gate) meterDeletes(rl *khatru.Relay) {
-	payer := func(ctx context.Context, e nostr.Event) nostr.PubKey {
-		if c := g.get(ctx); c != nil && c.admitted.Load() {
-			if pk := c.pk.Load(); pk != nil {
-				return *pk
-			}
+	relieve := func(e nostr.Event) {
+		if g.Meter == nil || g.Payers == nil {
+			return
 		}
-		return e.PubKey
+		if pk, ok := g.Payers.Take(e.ID); ok {
+			g.Meter.Unstored(pk, EventSize(e))
+		}
 	}
 	if g.Store != nil {
-		rl.ReplaceEvent = func(ctx context.Context, e nostr.Event) error {
-			old, err := g.Store.ReplaceEvent(e)
-			if g.Meter != nil {
-				for _, o := range old {
-					g.Meter.Unstored(payer(ctx, e), EventSize(o))
-				}
+		has := func(id nostr.ID) bool {
+			for range g.Store.QueryEvents(nostr.Filter{IDs: []nostr.ID{id}}, 1) {
+				return true
 			}
-			return err
+			return false
+		}
+		rl.ReplaceEvent = func(ctx context.Context, e nostr.Event) error {
+			// the store keeps quiet when it already has the event or holds a
+			// newer version, and khatru would then bill it as stored
+			if has(e.ID) {
+				return eventstore.ErrDupEvent
+			}
+			old, err := g.Store.ReplaceEvent(e)
+			if err != nil {
+				return err
+			}
+			for _, o := range old {
+				relieve(o)
+			}
+			if !has(e.ID) {
+				return eventstore.ErrDupEvent // older than the version kept
+			}
+			return nil
 		}
 	}
 	prev := rl.OnEventDeleted
 	rl.OnEventDeleted = func(ctx context.Context, e nostr.Event) {
-		if g.Meter != nil {
-			g.Meter.Unstored(payer(ctx, e), EventSize(e))
-		}
+		relieve(e)
 		if prev != nil {
 			prev(ctx, e)
 		}

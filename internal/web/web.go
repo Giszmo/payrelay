@@ -37,8 +37,54 @@ type Server struct {
 	Default  int64     // suggested top-up, sats
 	Fake     *pay.Fake // set only with the fake backend: enables /api/fake/settle
 	Email    bool      // email notifications are offered
+	// PublicURL, when set, is the only host NIP-98 tokens may name, so a
+	// token made for another service cannot be replayed here.
+	PublicURL string
 
-	polled sync.Map // hash -> time of the last lookup a page caused
+	mu     sync.Mutex
+	polled map[string]time.Time   // hash -> the last lookup a page caused
+	used   map[nostr.ID]time.Time // NIP-98 events already accepted
+}
+
+// auth checks a NIP-98 header and accepts each signed event once.
+func (s *Server) auth(r *http.Request, body []byte) (nostr.PubKey, error) {
+	pk, id, err := nip98(r, body, s.PublicURL)
+	if err != nil {
+		return pk, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if s.used == nil {
+		s.used = map[nostr.ID]time.Time{}
+	}
+	if len(s.used) > 1000 {
+		for k, t := range s.used {
+			if now.Sub(t) > 2*time.Minute {
+				delete(s.used, k)
+			}
+		}
+	}
+	if _, ok := s.used[id]; ok {
+		return pk, errors.New("NIP-98 event already used")
+	}
+	s.used[id] = now
+	return pk, nil
+}
+
+// mayLookup spaces the node lookups pages cause to one per hash per 2 s.
+func (s *Server) mayLookup(hash string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if s.polled == nil || len(s.polled) > 10_000 {
+		s.polled = map[string]time.Time{}
+	}
+	if t, ok := s.polled[hash]; ok && now.Sub(t) < 2*time.Second {
+		return false
+	}
+	s.polled[hash] = now
+	return true
 }
 
 func (s *Server) Register(mux *http.ServeMux) {
@@ -169,9 +215,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, err)
 		return
 	}
-	last, _ := s.polled.Load(hash)
-	if t, ok := last.(time.Time); !paid && (!ok || time.Since(t) > 2*time.Second) && time.Now().Before(inv.Expires.Add(time.Minute)) {
-		s.polled.Store(hash, time.Now())
+	if !paid && time.Now().Before(inv.Expires.Add(time.Minute)) && s.mayLookup(hash) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		paid, _ = s.Book.Settle(ctx, hash) // a page polling is the quickest path to a credit
 		cancel()
@@ -197,7 +241,7 @@ func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) account(w http.ResponseWriter, r *http.Request) {
-	pk, err := nip98(r, nil)
+	pk, err := s.auth(r, nil)
 	if err != nil {
 		fail(w, http.StatusUnauthorized, err)
 		return
@@ -226,7 +270,7 @@ func (s *Server) setNotify(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
-	pk, err := nip98(r, body)
+	pk, err := s.auth(r, body)
 	if err != nil {
 		fail(w, http.StatusUnauthorized, err)
 		return

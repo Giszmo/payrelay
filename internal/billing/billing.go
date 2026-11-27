@@ -150,7 +150,12 @@ type Account struct {
 	// Warned is the last balance warning sent ("low" or "out"); a payment
 	// clears it, so each warning goes out once per crossing.
 	Warned string `json:"warned,omitempty"`
+	// Invoices are the payment hashes credited lately, so a payment is
+	// never credited twice, whatever the invoice book remembers.
+	Invoices []string `json:"invoices,omitempty"`
 }
+
+const keepInvoices = 200
 
 // DaysLeft is how long the balance lasts at the last week's spend; +Inf with
 // no spend.
@@ -308,6 +313,28 @@ func (l *Ledger) Credit(pk nostr.PubKey, msat int64) {
 		a.Warned = ""
 	}
 	l.dirty = true
+}
+
+// CreditInvoice credits a paid invoice once: false if hash was credited
+// before.
+func (l *Ledger) CreditInvoice(pk nostr.PubKey, msat int64, hash string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.accountLocked(pk)
+	if slices.Contains(a.Invoices, hash) {
+		return false
+	}
+	a.Invoices = append(a.Invoices, hash)
+	if len(a.Invoices) > keepInvoices {
+		a.Invoices = a.Invoices[len(a.Invoices)-keepInvoices:]
+	}
+	a.Balance += msat
+	a.Payments.Add(l.Now(), msat)
+	if msat > 0 {
+		a.Warned = ""
+	}
+	l.dirty = true
+	return true
 }
 
 func (l *Ledger) accountLocked(pk nostr.PubKey) *Account {
@@ -484,6 +511,7 @@ func (l *Ledger) Account(pk nostr.PubKey) (Account, bool) {
 func (l *Ledger) copyLocked(a *Account) Account {
 	c := *a
 	c.Payments, c.Drawn, c.Used = maps.Clone(a.Payments), maps.Clone(a.Drawn), maps.Clone(a.Used)
+	c.Invoices = slices.Clone(a.Invoices)
 	return c
 }
 

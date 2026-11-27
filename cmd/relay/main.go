@@ -32,6 +32,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/gate"
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/pay"
+	"github.com/Giszmo/payrelay/internal/payers"
 	"github.com/Giszmo/payrelay/internal/web"
 )
 
@@ -72,9 +73,9 @@ func main() {
 		capState    = flag.String("capacity-state", "capacity.json", "keeps closed signups across restarts")
 		capCfg      = capacity.DefaultConfig()
 		adminNpub   = flag.String("admin-npub", "", "gets a NIP-17 DM when members alone keep the relay at capacity")
-		relayKey    = flag.String("relay-key", "", "file holding the relay's hex secret key, which signs the admin DM")
-		lookup      = flag.String("dm-lookup", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol", "relays to find the admin's DM relay list on")
-		dmFallback  = flag.String("dm-fallback", "wss://relay.damus.io,wss://nos.lol", "DM relays to use when the admin has no list")
+		relayKey    = flag.String("relay-key", "", "file holding the relay's hex secret key, which signs DMs to members and the admin")
+		lookup      = flag.String("dm-lookup", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol", "relays to look up DM relay lists (kind 10050) and inbox relays (kind 10002) on")
+		dmFallback  = flag.String("dm-fallback", "wss://relay.damus.io,wss://nos.lol", "relays for DMs to keys that publish no list")
 	)
 	flag.Float64Var(&prices.StoredMBMonth, "cost-stored", prices.StoredMBMonth, "USD per MB stored for 30 days (your storage cost, indexes included)")
 	flag.Float64Var(&prices.ServedGB, "cost-served", prices.ServedGB, "USD per GB sent (your traffic cost)")
@@ -93,8 +94,10 @@ func main() {
 		minSats     = flag.Int64("min-sats", 100, "smallest top-up")
 		maxSats     = flag.Int64("max-sats", 1_000_000, "largest top-up")
 		invExpiry   = flag.Duration("invoice-expiry", time.Hour, "invoice lifetime")
-		invRate     = flag.Int("invoices-per-minute", 30, "cap on invoices issued per minute (NOTIFY goes to any key that AUTHs)")
+		invRate     = flag.Int("invoices-per-minute", 30, "cap on invoices the pay page issues per minute")
+		inviteRate  = flag.Int("invite-invoices-per-minute", 10, "cap on invoices in NOTIFY invitations per minute (they go to any key that AUTHs); past it the invitation carries only the pay link")
 		publicURL   = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/pay")
+		payersPath  = flag.String("payers", "payers", "lmdb directory remembering which key pays for each stored event")
 		prefsPath   = flag.String("notify-prefs", "notify.json", "how each member wants to be notified")
 		lowDays     = flag.Float64("low-days", 7, "warn a member whose balance lasts less than this many days at last week's use")
 		smtpAddr    = flag.String("smtp-addr", "", "SMTP server host:port for email notifications (empty: email is not offered)")
@@ -206,6 +209,11 @@ func main() {
 		if ledger != nil {
 			g.Meter = ledger
 			g.Store = db
+			px, err := payers.Open(*payersPath)
+			if err != nil {
+				log.Fatalf("payers: %v", err)
+			}
+			g.Payers = px
 			iv := &billing.Inviter{Ledger: ledger, Relay: *relayName, JoinURL: cfg.JoinURL, Every: *inviteEvery, Closed: capDet.SignupsClosed}
 			g.Invite = iv.Text
 
@@ -256,8 +264,9 @@ func main() {
 			}
 			if backend != nil {
 				book := &pay.Book{Backend: backend, Ledger: ledger, Path: *invoices, Relay: *relayName,
-					MinSats: *minSats, MaxSats: *maxSats, Expiry: *invExpiry, PerMinute: *invRate,
+					MinSats: *minSats, MaxSats: *maxSats, Expiry: *invExpiry, PerMinute: *invRate, InvitePerMinute: *inviteRate,
 					Closed: capDet.SignupsClosed}
+				book.Commit = func() error { return ledger.Save(*ledgerPath) }
 				book.Paid = func(pk nostr.PubKey, sats int64) {
 					nt.Send(pk, *relayName+": payment received", fmt.Sprintf("%s received your payment of %d sats. Thank you.", *relayName, sats))
 				}
@@ -268,11 +277,11 @@ func main() {
 				iv.Invoice = func(pk nostr.PubKey) (string, error) {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
-					inv, err := book.Invoice(ctx, pk, *topup)
+					inv, err := book.InviteInvoice(ctx, pk, *topup)
 					return inv.Bolt11, err
 				}
 				srv := &web.Server{Book: book, Ledger: ledger, Notifier: nt, BTCUSD: rate.USD, Name: *relayName,
-					Default: *topup, Fake: fake, Email: nt.Mail != nil}
+					Default: *topup, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL}
 				srv.Register(relay.Router())
 			}
 			flush := func() {

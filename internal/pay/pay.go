@@ -5,6 +5,8 @@
 package pay
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,7 +41,8 @@ type Backend interface {
 
 // Crediter is the ledger's side of a payment.
 type Crediter interface {
-	Credit(pk nostr.PubKey, msat int64)
+	// CreditInvoice credits once per hash; false if it was before.
+	CreditInvoice(pk nostr.PubKey, msat int64, hash string) bool
 	Known(pk nostr.PubKey) bool
 }
 
@@ -51,15 +54,17 @@ var (
 )
 
 type entry struct {
+	Hash     string    `json:"hash"`
 	Key      string    `json:"key"` // hex pubkey credited
 	Invoice  Invoice   `json:"invoice"`
 	Created  time.Time `json:"created"`
 	Credited bool      `json:"credited,omitempty"`
 }
 
-// Book issues invoices and credits the ledger when they are paid. State is
-// saved to Path after every change, so a restart neither forgets an open
-// invoice nor credits a paid one twice.
+// Book issues invoices and credits the ledger when they are paid. Every
+// change is appended to Path (one JSON line per invoice state), so a restart
+// neither forgets an open invoice nor credits a paid one twice; the file is
+// compacted on load and when old invoices are pruned.
 type Book struct {
 	Backend Backend
 	Ledger  Crediter
@@ -68,19 +73,28 @@ type Book struct {
 	MinSats int64
 	MaxSats int64
 	Expiry  time.Duration
-	// PerMinute caps the invoices issued per minute (NOTIFY invitations are
-	// sent to any key that AUTHs, so a key flood must not flood the node).
-	PerMinute int
+	// PerMinute caps the invoices the pay page gets per minute, and
+	// InvitePerMinute those for NOTIFY invitations, which go to any key that
+	// AUTHs: separate budgets, so a flood of throwaway keys cannot take the
+	// invoices real payers ask for.
+	PerMinute       int
+	InvitePerMinute int
 	// Closed reports whether new members are refused (capacity).
 	Closed func(now time.Time) (bool, time.Time)
 	// Paid, when set, is told about each credited payment.
 	Paid func(pk nostr.PubKey, sats int64)
-	Now  func() time.Time
+	// Commit, when set, makes a credit durable (saves the ledger) before
+	// the book records the invoice as credited, so a crash in between
+	// loses nothing and the ledger's own record stops a second credit.
+	Commit func() error
+	Now    func() time.Time
 
 	mu      sync.Mutex
 	entries map[string]*entry // by payment hash
 	window  time.Time
-	issued  int
+	issued  [2]int // page, invite
+	// compacted is when the file was last rewritten
+	compacted time.Time
 }
 
 func (b *Book) now() time.Time {
@@ -90,37 +104,85 @@ func (b *Book) now() time.Time {
 	return time.Now()
 }
 
-// Load reads the saved book; a missing file is an empty one.
+// Load reads the saved book (the last line per invoice wins) and compacts
+// it; a missing file is an empty book.
 func (b *Book) Load() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.entries = map[string]*entry{}
-	data, err := os.ReadFile(b.Path)
+	f, err := os.Open(b.Path)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(data, &b.entries)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		var e entry
+		if err := json.Unmarshal(sc.Bytes(), &e); err != nil || e.Hash == "" {
+			continue // a line torn by a crash mid-append
+		}
+		if old := b.entries[e.Hash]; old != nil && old.Credited {
+			continue // never un-credit
+		}
+		b.entries[e.Hash] = &e
+	}
+	f.Close()
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	return b.compactLocked()
 }
 
-func (b *Book) saveLocked() {
+// appendLocked records e's current state.
+func (b *Book) appendLocked(e *entry) {
 	if b.Path == "" {
 		return
 	}
-	data, err := json.MarshalIndent(b.entries, "", " ")
+	line, _ := json.Marshal(e)
+	f, err := os.OpenFile(b.Path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err == nil {
-		err = billing.WriteAtomic(b.Path, data)
+		if _, err = f.Write(append(line, '\n')); err == nil {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
 	}
 	if err != nil {
-		log.Printf("pay: save %s: %v", b.Path, err)
+		log.Printf("pay: append %s: %v", b.Path, err)
 	}
 }
 
-// Invoice returns an invoice for sats to credit pk. An open invoice for the
-// same key and amount with at least half its time left is handed out again.
+// compactLocked rewrites the file with one line per invoice.
+func (b *Book) compactLocked() error {
+	if b.Path == "" {
+		return nil
+	}
+	var buf bytes.Buffer
+	for _, e := range b.entries {
+		line, _ := json.Marshal(e)
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	return billing.WriteAtomic(b.Path, buf.Bytes())
+}
+
+// Invoice returns an invoice for sats to credit pk, for the pay page. An
+// open invoice for the same key and amount with at least half its time left
+// is handed out again.
 func (b *Book) Invoice(ctx context.Context, pk nostr.PubKey, sats int64) (Invoice, error) {
+	return b.invoice(ctx, pk, sats, 0, b.PerMinute)
+}
+
+// InviteInvoice is Invoice for a NOTIFY invitation, on its own budget.
+func (b *Book) InviteInvoice(ctx context.Context, pk nostr.PubKey, sats int64) (Invoice, error) {
+	return b.invoice(ctx, pk, sats, 1, b.InvitePerMinute)
+}
+
+func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget, perMinute int) (Invoice, error) {
 	if sats < b.MinSats || (b.MaxSats > 0 && sats > b.MaxSats) {
 		return Invoice{}, fmt.Errorf("%w: %d to %d sats", ErrAmount, b.MinSats, b.MaxSats)
 	}
@@ -141,13 +203,13 @@ func (b *Book) Invoice(ctx context.Context, pk nostr.PubKey, sats int64) (Invoic
 		}
 	}
 	if now.Sub(b.window) >= time.Minute {
-		b.window, b.issued = now, 0
+		b.window, b.issued = now, [2]int{}
 	}
-	if b.PerMinute > 0 && b.issued >= b.PerMinute {
+	if perMinute > 0 && b.issued[budget] >= perMinute {
 		b.mu.Unlock()
 		return Invoice{}, ErrBusy
 	}
-	b.issued++
+	b.issued[budget]++
 	b.mu.Unlock()
 
 	desc := fmt.Sprintf("%s: %d sats prepaid for %s", b.Relay, sats, pk.Hex()[:16])
@@ -156,8 +218,9 @@ func (b *Book) Invoice(ctx context.Context, pk nostr.PubKey, sats int64) (Invoic
 		return Invoice{}, err
 	}
 	b.mu.Lock()
-	b.entries[inv.Hash] = &entry{Key: pk.Hex(), Invoice: inv, Created: now}
-	b.saveLocked()
+	e := &entry{Hash: inv.Hash, Key: pk.Hex(), Invoice: inv, Created: now}
+	b.entries[inv.Hash] = e
+	b.appendLocked(e)
 	b.mu.Unlock()
 	return inv, nil
 }
@@ -201,21 +264,29 @@ func (b *Book) Settle(ctx context.Context, hash string) (bool, error) {
 		b.mu.Unlock()
 		return true, nil
 	}
-	e.Credited = true
 	// the invoiced amount: the node's receive fees are the operator's cost
-	b.Ledger.Credit(pk, e.Invoice.Sats*1000)
-	b.saveLocked()
+	fresh := b.Ledger.CreditInvoice(pk, e.Invoice.Sats*1000, hash)
+	if b.Commit != nil {
+		if err := b.Commit(); err != nil {
+			b.mu.Unlock()
+			return false, fmt.Errorf("saving the credit: %w", err) // retried by the next poll; the ledger will not credit twice
+		}
+	}
+	e.Credited = true
+	b.appendLocked(e)
 	b.mu.Unlock()
-	log.Printf("pay: credited %d sats to %s (%s)", e.Invoice.Sats, e.Key, hash)
-	if b.Paid != nil {
-		b.Paid(pk, e.Invoice.Sats)
+	if fresh {
+		log.Printf("pay: credited %d sats to %s (%s)", e.Invoice.Sats, e.Key, hash)
+		if b.Paid != nil {
+			b.Paid(pk, e.Invoice.Sats)
+		}
 	}
 	return true, nil
 }
 
 // Run settles invoices as the backend reports them and polls the open ones
 // every poll, which catches payments a dropped websocket missed. Invoices
-// that expired unpaid are checked once more and dropped after a day.
+// that expired unpaid are dropped an hour later.
 func (b *Book) Run(ctx context.Context, poll time.Duration) {
 	go func() {
 		for ctx.Err() == nil {
@@ -247,14 +318,21 @@ func (b *Book) Run(ctx context.Context, poll time.Duration) {
 		now := b.now()
 		var open []string
 		b.mu.Lock()
+		n := len(b.entries)
 		for h, e := range b.entries {
 			switch {
 			case e.Credited && now.Sub(e.Created) > 30*24*time.Hour:
 				delete(b.entries, h) // kept a while so a late duplicate push is still recognized
-			case !e.Credited && now.Sub(e.Invoice.Expires) > 24*time.Hour:
+			case !e.Credited && now.Sub(e.Invoice.Expires) > time.Hour:
 				delete(b.entries, h)
-			case !e.Credited:
-				open = append(open, h)
+			case !e.Credited && now.Before(e.Invoice.Expires.Add(5*time.Minute)):
+				open = append(open, h) // an expired invoice cannot be paid any more
+			}
+		}
+		if len(b.entries) < n && now.Sub(b.compacted) > 10*time.Minute {
+			b.compacted = now
+			if err := b.compactLocked(); err != nil {
+				log.Printf("pay: compact %s: %v", b.Path, err)
 			}
 		}
 		b.mu.Unlock()

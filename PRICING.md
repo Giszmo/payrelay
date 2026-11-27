@@ -1,0 +1,84 @@
+# Pricing
+
+Members pay for what they use, priced at what it costs to provide times one
+markup. Prices are kept in USD, because the costs are, and converted to sats
+at the current BTC price whenever use is debited (every minute).
+
+```
+price = markup x ( stored MB x months x cost-stored
+                 + GB sent x cost-served
+                 + CPU hours x cost-core-hour )
+CPU   = measured store time of each query
+      + cost-query-cpu per query      (parsing, matching, framing)
+      + cost-conn-cpu per connection  (TLS handshake, AUTH)
+```
+
+- **Storage** is billed by the month for the bytes a member's uploads keep
+  stored. Replaced versions, kind-5 deletions and expired events stop
+  costing at once. Size is the event's JSON size.
+- **Traffic** counts every event sent: query results and live events.
+- **Queries** cost the time the store spent on them, excluding the time spent
+  waiting for the client to read. `limit: 1` costs less than `limit: 1000`, and
+  `limit: -1` (everything) costs what it scanned and sent. A filter without a
+  limit gets 500 events, like other relays.
+
+## Default costs (2026-11-27, Hetzner, EUR 1 = $1.093)
+
+| | default | source |
+|---|---|---|
+| `-cost-core-hour` | $0.032 | CCX13, 2 dedicated vCPU, EUR 43.49/month in Nuremberg: EUR 21.75 per core per 730 h. https://www.hetzner.com/cloud/general-purpose |
+| `-cost-stored` | $0.0002 per MB-month | volume storage EUR 0.0572/GB-month (https://cloudtally.eu/hetzner-cloud-prices), times 3 for LMDB's indexes and free space |
+| `-cost-served` | $0.0011 per GB | traffic beyond the included 20 TB, EUR 1/TB |
+| `-cost-query-cpu` | 200 us | parsing and framing a filter, besides the measured store time |
+| `-cost-conn-cpu` | 600 us | phase 0 flood test: a TLS handshake plus AUTH took 530 us of relay CPU |
+| `-markup` | 50 | see below |
+
+Marginal costs this low make the markup the real price lever: it pays for
+the headroom a relay needs at peak, the fixed cost of an idle server, and
+the operator's time and profit.
+
+## Calibration against nostr.wine
+
+nostr.wine charges a one-time 18,888 sats and publishes no fair-use limits
+(https://nostr.wine/terms). To see what its members use, `cmd/usage`
+sampled 200 of the 1,462 keys whose relay list on nostr.wine names
+nostr.wine. 36 had published there in the last 30 days; those are the
+active members below. Stored bytes are their public events on nostr.wine
+(DMs are not readable, so they are missing). Inflow is the bytes their
+follows published in 30 days plus the events mentioning them, measured on
+relay.primal.net.
+
+| active nostr.wine members | median | 90th pct | 99th pct |
+|---|---|---|---|
+| stored | 2.8 MB | 16 MB | 33 MB |
+| follows | 401 | 1,048 | 1,452 |
+| inflow, 30 days (unique) | 29 MB | 171 MB | 266 MB |
+
+What a member downloads is more than the unique inflow: several devices,
+and clients that fetch the same events again. `billing.Profiles` assumes 3x,
+plus 5k / 20k / 60k queries and 600 / 1.5k / 3k connections a month. Those are
+assumptions to replace with a week of real metering.
+
+At $59,809 per BTC and the defaults, a month costs:
+
+| | median | 90th pct | 99th pct |
+|---|---|---|---|
+| sats per month | 60 | 333 | 680 |
+| of which storage | 47 | 268 | 552 |
+
+A 90th-percentile member pays about 12,000 sats over three years, about 64%
+of nostr.wine's one-time fee. `TestDefaultPricesUndercutWine` holds the
+defaults to that. Since nostr.wine's fee is in sats and ours follows USD, a
+falling BTC price narrows the gap.
+
+## Recalibrating
+
+```sh
+go run ./cmd/usage -members -public-kinds -relay wss://nostr.wine \
+  -inflow-relay wss://relay.primal.net -n 200 > usage.tsv
+```
+
+prints one line per sampled member and the percentiles. Large samples get
+rate-limited by nostr.wine; 200 works. Better still, once the relay has
+members, read their real use from the ledger (`spent_msat`, `stored_bytes`,
+and the per-flush `billing:` log lines).

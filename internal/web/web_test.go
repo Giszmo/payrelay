@@ -119,7 +119,6 @@ func TestNIP98Rejections(t *testing.T) {
 	// a body that does not match the signed payload hash
 	body := []byte(`{"method":"nip17"}`)
 	req = signed(t, sk, "PUT", srv.URL+"/api/notify", body, nil)
-	req.Body = http.NoBody
 	req.Body = nopCloser{bytes.NewReader([]byte(`{"method":"nip04"}`))}
 	req.ContentLength = 18
 	if code, _ := do(t, req); code != 401 {
@@ -167,5 +166,24 @@ func TestPricesSheet(t *testing.T) {
 	ex := p["examples"].([]any)
 	if len(ex) != 3 || ex[1].(map[string]any)["month_sats"].(float64) <= 0 {
 		t.Fatalf("prices: %v", p)
+	}
+}
+
+func TestNIP98ReplayAndHost(t *testing.T) {
+	srv, _, _ := newServer(t)
+	sk := nostr.Generate()
+	req := signed(t, sk, "GET", srv.URL+"/api/account", nil, nil)
+	again := req.Clone(req.Context())
+	if code, _ := do(t, req); code != 200 {
+		t.Fatalf("first use: %d", code)
+	}
+	if code, _ := do(t, again); code != 401 {
+		t.Fatalf("replayed token: %d", code)
+	}
+	// with a public URL set, a token naming another host is refused
+	req = signed(t, sk, "GET", srv.URL+"/api/account", nil, nil)
+	pk, _, err := nip98(req, nil, "https://relay.example")
+	if err == nil {
+		t.Fatalf("token for %s accepted as relay.example's (%v)", srv.URL, pk)
 	}
 }

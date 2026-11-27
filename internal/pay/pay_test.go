@@ -3,6 +3,7 @@ package pay
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -14,15 +15,23 @@ import (
 type ledger struct {
 	mu      sync.Mutex
 	credits map[nostr.PubKey]int64
+	hashes  map[string]bool
 }
 
-func (l *ledger) Credit(pk nostr.PubKey, msat int64) {
+func (l *ledger) Credit(pk nostr.PubKey, msat int64) { l.CreditInvoice(pk, msat, "") }
+
+func (l *ledger) CreditInvoice(pk nostr.PubKey, msat int64, hash string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.credits == nil {
-		l.credits = map[nostr.PubKey]int64{}
+		l.credits, l.hashes = map[nostr.PubKey]int64{}, map[string]bool{}
 	}
+	if hash != "" && l.hashes[hash] {
+		return false
+	}
+	l.hashes[hash] = true
 	l.credits[pk] += msat
+	return true
 }
 
 func (l *ledger) Known(pk nostr.PubKey) bool {
@@ -156,5 +165,91 @@ func TestInvoiceLimits(t *testing.T) {
 	}
 	if _, err := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100); !errors.Is(err, ErrBusy) {
 		t.Fatalf("over the per-minute cap: %v", err)
+	}
+}
+
+func TestBookFileSurvivesATornLine(t *testing.T) {
+	b, f, l := newBook(t)
+	ctx := context.Background()
+	pk := nostr.GetPublicKey(nostr.Generate())
+	inv, _ := b.Invoice(ctx, pk, 300)
+	open2, _ := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 400)
+	f.Settle(inv.Hash)
+	b.Settle(ctx, inv.Hash)
+	// a crash mid-append leaves half a line
+	fh, _ := os.OpenFile(b.Path, os.O_WRONLY|os.O_APPEND, 0)
+	fh.WriteString(`{"hash":"` + open2.Hash + `","key":"`)
+	fh.Close()
+	b2 := &Book{Backend: f, Ledger: l, Path: b.Path}
+	if err := b2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if _, paid, err := b2.Status(inv.Hash); err != nil || !paid {
+		t.Fatalf("credited invoice after reload: paid=%v err=%v", paid, err)
+	}
+	if _, paid, err := b2.Status(open2.Hash); err != nil || paid {
+		t.Fatalf("open invoice after reload: paid=%v err=%v", paid, err)
+	}
+	b2.Settle(ctx, inv.Hash)
+	if l.get(pk) != 300_000 {
+		t.Fatalf("credited %d", l.get(pk))
+	}
+}
+
+// review fix: the book's "credited" mark and the ledger were saved at
+// different times. Now the ledger records the hash itself, so a book that
+// forgot the credit (crash before its append) does not credit again.
+func TestBookThatForgotACreditDoesNotCreditTwice(t *testing.T) {
+	b, f, l := newBook(t)
+	ctx := context.Background()
+	pk := nostr.GetPublicKey(nostr.Generate())
+	inv, _ := b.Invoice(ctx, pk, 700)
+	f.Settle(inv.Hash)
+	b.Settle(ctx, inv.Hash)
+	// the book file as it was before the credited line reached it
+	b2, _, _ := newBook(t)
+	b2.Backend, b2.Ledger = f, l
+	b2.entries[inv.Hash] = &entry{Hash: inv.Hash, Key: pk.Hex(), Invoice: inv}
+	if ok, err := b2.Settle(ctx, inv.Hash); !ok || err != nil {
+		t.Fatalf("%v %v", ok, err)
+	}
+	if l.get(pk) != 700_000 {
+		t.Fatalf("credited %d", l.get(pk))
+	}
+}
+
+func TestCommitFailureLeavesItOpen(t *testing.T) {
+	b, f, l := newBook(t)
+	ctx := context.Background()
+	pk := nostr.GetPublicKey(nostr.Generate())
+	inv, _ := b.Invoice(ctx, pk, 100)
+	f.Settle(inv.Hash)
+	fail := true
+	b.Commit = func() error {
+		if fail {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	if ok, _ := b.Settle(ctx, inv.Hash); ok {
+		t.Fatal("reported credited without a durable ledger")
+	}
+	fail = false
+	if ok, _ := b.Settle(ctx, inv.Hash); !ok || l.get(pk) != 100_000 {
+		t.Fatalf("retry: %v %d", ok, l.get(pk))
+	}
+}
+
+// review fix: throwaway keys getting NOTIFY invoices used up the budget the
+// pay page draws on
+func TestInviteFloodDoesNotStarveThePayPage(t *testing.T) {
+	b, _, _ := newBook(t)
+	b.PerMinute, b.InvitePerMinute = 5, 3
+	ctx := context.Background()
+	for range 10 {
+		b.InviteInvoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100)
+	}
+	if _, err := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100); err != nil {
+		t.Fatalf("pay page after an invite flood: %v", err)
 	}
 }

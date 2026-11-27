@@ -12,6 +12,96 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
 - When members alone keep the relay at capacity, new signups close for 24 h
   and the admin is notified, so the operator can scale up.
 
+- Members prepay over lightning on the relay's `/pay` page or straight from
+  the invitation, and pay for what they use: see [PRICING.md](PRICING.md).
+
+## Run it
+
+```sh
+go build -o relay ./cmd/relay
+go build -o trust ./cmd/trust
+echo "<64 hex chars>" > relay.sk   # the relay's own key: signs DMs to members and the admin
+./relay -addr 127.0.0.1:7447 -name relay.example -public-url https://relay.example \
+  -relay-key relay.sk -admin-npub npub1... \
+  -lightning phoenixd -phoenixd-password-file phoenixd.pw
+./trust -every 1h          # sponsor pools for payers' follows, in a second process
+```
+
+Put TLS in front (Caddy, nginx) and pass `-trusted-proxies <proxy IP>` so bans
+and limits see the client's address from `X-Forwarded-For`. The proxy must
+forward both the websocket and plain HTTP (`/pay`, `/api/...`) on the same host.
+
+Try it without a node: `-lightning fake -btc-usd 60000` issues unpayable
+invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<hash>`.
+
+## Configuration
+
+`./relay -h` lists every flag. The ones that matter in production:
+
+| flag | default | |
+|---|---|---|
+| `-name` | `this relay` | display name in invitations, invoices and DMs |
+| `-public-url` | | `https://` base of the relay; the pay link is `<url>/pay` |
+| `-relay-key` | | file with the relay's hex secret key; signs member DMs and the admin alert |
+| `-admin-npub` | | gets a NIP-17 DM when members alone keep the relay at capacity |
+| `-lightning` | `none` | `phoenixd`, `fake` or `none` (no invoices, no pay page) |
+| `-phoenixd-url`, `-phoenixd-password-file` | `http://127.0.0.1:9740` | use phoenixd's `http-password-limited-access`: it can create invoices and look them up but not send |
+| `-topup-sats`, `-min-sats`, `-max-sats` | 1000, 100, 1000000 | the invitation's invoice amount and the pay page's bounds |
+| `-invoices-per-minute`, `-invite-invoices-per-minute` | 30, 10 | separate caps for the pay page and for NOTIFY invitations, which any key can trigger |
+| `-cost-*`, `-markup` | Hetzner costs, 50 | prices, see PRICING.md |
+| `-btc-usd` / `-price-feed` | mempool.space | fixed BTC price, or a feed answering `{"USD": price}` every 10 min |
+| `-low-days` | 7 | warn members whose balance lasts less than this at last week's use |
+| `-smtp-addr`, `-smtp-user`, `-smtp-password-file`, `-smtp-from` | | offer email notifications |
+| `-stranger-max`, `-strangers` | 20000, `auto` | how many non-members may read, `on`/`off` to force |
+| `-capacity-cpu`, `-capacity-window`, `-capacity-cooldown` | 90%, 15 min, 24 h | when new signups close |
+| `-trusted-proxies` | | the edge proxy's IPs |
+
+Trust job (`./trust -h`): `-share` (0.2) is the part of each payer's payments
+that funds their follows, `-min-allowance` (10 sats per 30 days) the least a
+follow needs to become T2.
+
+## Operations
+
+State lives in the working directory (paths are flags):
+
+| file | written by | |
+|---|---|---|
+| `data/` | relay | LMDB event store |
+| `ledger.json` | relay | balances, payments, spend, stored bytes per key. Saved every flush and on SIGTERM. **Back it up: it is the money.** |
+| `invoices.json` | relay | open and recently paid invoices, one JSON line per change, compacted on start. The ledger also records each credited payment hash and is saved before an invoice counts as credited, so a crash never loses or doubles a payment |
+| `payers/` | relay | LMDB: which key pays for each stored event, so the same key stops paying when it goes |
+| `notify.json` | relay | how each member wants to be told (contains email addresses) |
+| `capacity.json` | relay | closed-signups state |
+| `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | T1/T2 member file and sponsor shares; the relay reloads them every minute and on SIGHUP |
+
+- **Stop** with SIGTERM: the relay prices the last minute of use and saves the
+  ledger before exiting. SIGKILL loses up to one flush of debits.
+- **Lightning**: phoenixd buys inbound liquidity automatically (1% plus the
+  mining fee, in 2M-sat chunks). Until the first purchase, small payments go
+  to its fee credit and never reach the node's balance, though members are
+  credited in full. Fund liquidity before opening the relay. Payments are
+  matched by the invoice's payment hash; the relay polls open invoices every
+  30 s besides listening on phoenixd's websocket.
+- **Members are notified** the way they chose on the pay page: NIP-17 or
+  NIP-04 DM (sent to their DM or inbox relays and stored on this relay too),
+  email, or not at all (the default). Nostr has no reliable DM, so the relay
+  asks instead of guessing. Messages: payment received, balance low, balance
+  ran out.
+- **Logs** worth watching: `billing:` per flush, `pay: credited`, `capacity:`,
+  `allotment`, and the 5-second `strained=` line with stranger counts.
+- **No BTC price**: until the feed answers, nothing is debited and the meter
+  keeps counting; a price older than 6 h is dropped. Use `-btc-usd` if the
+  relay cannot reach the feed.
+
+## Clients
+
+- Members must authenticate (NIP-42). Clients do so when told
+  `auth-required:`, which the relay says to unauthenticated writes.
+- A non-member's AUTH is answered `OK false` and followed by a `NOTIFY` with
+  an invoice and the pay link. Amethyst shows that as a payable dialog.
+- A filter without `limit` gets 500 events. Members may send any larger limit
+  or `-1` for everything; it is paged from the store and billed.
+
 Layout:
 
 | path | what |
@@ -23,6 +113,10 @@ Layout:
 | `internal/gate` | admission, tiers, stranger allotment, load shedding |
 | `internal/billing` | metering, prices, ledger, pay invitations |
 | `internal/capacity` | capacity detector |
+| `internal/pay` | invoices and crediting (phoenixd, fake) |
+| `internal/notify` | member notification preferences, DMs and email |
+| `internal/web` | `/pay` page and its API |
+| `cmd/usage` | measures what a relay's members store and pull (pricing calibration) |
 | `third_party/nostr` | vendored fiatjaf.com/nostr with two small khatru patches (refusing an AUTH, OnAuth before OK) |
 
 Build and test (Go 1.25):
