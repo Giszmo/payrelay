@@ -43,5 +43,5 @@ require (
 	golang.org/x/text v0.26.0 // indirect
 )
 
-// RejectAuth/OnAuthRejected hooks in khatru (handlers.go, relay.go); upstream PR candidate
+// khatru patches (handlers.go, relay.go): RejectAuth/OnAuthRejected hooks, OnAuth runs before the OK; upstream PR candidates
 replace fiatjaf.com/nostr => ./third_party/nostr

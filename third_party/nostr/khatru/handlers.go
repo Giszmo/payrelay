@@ -379,10 +379,12 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 							ws.AuthedPublicKeys[idx], ws.AuthedPublicKeys[total-1] = ws.AuthedPublicKeys[total-1], ws.AuthedPublicKeys[idx]
 						}
 						ws.authLock.Unlock()
-						ws.WriteJSON(nostr.OKEnvelope{EventID: env.Event.ID, OK: true})
+						// OnAuth before the OK: a client may send its next REQ as soon
+						// as it reads the OK, and must find the AUTH already applied
 						if rl.OnAuth != nil {
 							rl.OnAuth(ctx, pubkey)
 						}
+						ws.WriteJSON(nostr.OKEnvelope{EventID: env.Event.ID, OK: true})
 					} else {
 						ws.WriteJSON(nostr.OKEnvelope{EventID: env.Event.ID, OK: false, Reason: "error: failed to authenticate: " + err.Error()})
 					}

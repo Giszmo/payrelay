@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -24,6 +25,7 @@ type env struct {
 	srv    *httptest.Server
 	url    string
 	gate   *Gate
+	rl     *khatru.Relay
 	load   *Load
 	member nostr.SecretKey
 }
@@ -52,7 +54,7 @@ func newEnv(t *testing.T, cfg Config, seed int) *env {
 	g.Install(rl)
 	srv := httptest.NewServer(g.Handler(rl))
 	t.Cleanup(srv.Close)
-	return &env{t: t, srv: srv, url: "ws" + strings.TrimPrefix(srv.URL, "http"), gate: g, load: load, member: member}
+	return &env{t: t, srv: srv, url: "ws" + strings.TrimPrefix(srv.URL, "http"), gate: g, rl: rl, load: load, member: member}
 }
 
 type client struct {
@@ -909,4 +911,21 @@ func TestRefusedKeyWriteUnderStrain(t *testing.T) {
 	if ok, msg := cl.publish(sk, "x"); ok || !strings.HasPrefix(msg, "restricted:") {
 		t.Fatalf("strained refused write: ok=%v %q", ok, msg)
 	}
+}
+
+// a member's REQ sent the moment it reads OK must already be served as a
+// member: khatru used to send the OK before running OnAuth, so a REQ that
+// overtook a slow OnAuth was read as a stranger's
+func TestReqRightAfterAuthOKIsMember(t *testing.T) {
+	cfg := testConfig()
+	cfg.StrangerConns, cfg.StrangerMax = 0, 0 // a REQ read as a stranger is refused
+	e := newEnv(t, cfg, 1)
+	onAuth := e.rl.OnAuth
+	e.rl.OnAuth = func(ctx context.Context, pk nostr.PubKey) {
+		time.Sleep(100 * time.Millisecond)
+		onAuth(ctx, pk)
+	}
+	cl := e.dial()
+	cl.auth(e.member)
+	cl.open()
 }
