@@ -13,14 +13,14 @@ import (
 func main() {
 	sk := nostr.Generate()
 	pk := nostr.GetPublicKey(sk)
-	f, _ := os.Create("/work/carol/payrelay/allow.txt")
+	f, _ := os.Create("allow.txt")
 	fmt.Fprintln(f, pk.Hex())
 	for i := 0; i < 100000; i++ {
 		fmt.Fprintln(f, nostr.GetPublicKey(nostr.Generate()).Hex())
 	}
 	f.Close()
 
-	db := &lmdb.LMDBBackend{Path: "/work/carol/payrelay/data"}
+	db := &lmdb.LMDBBackend{Path: "data"}
 	os.MkdirAll(db.Path, 0o755)
 	if err := db.Init(); err != nil {
 		panic(err)

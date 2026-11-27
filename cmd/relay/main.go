@@ -25,17 +25,17 @@ import (
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/nip11"
 
-	"payrelay/internal/billing"
-	"payrelay/internal/capacity"
-	"payrelay/internal/gate"
+	"github.com/Giszmo/payrelay/internal/billing"
+	"github.com/Giszmo/payrelay/internal/capacity"
+	"github.com/Giszmo/payrelay/internal/gate"
 )
 
 func main() {
 	def := gate.DefaultConfig()
 	var (
 		addr      = flag.String("addr", ":7447", "listen address")
-		dbPath    = flag.String("db", "/work/carol/payrelay/data", "lmdb path")
-		allowFile = flag.String("allow", "/work/carol/payrelay/allow.txt", "member hex pubkeys, one per line, optionally followed by t1 or t2 (default t1); reloaded every minute and on SIGHUP")
+		dbPath    = flag.String("db", "data", "lmdb path")
+		allowFile = flag.String("allow", "allow.txt", "member hex pubkeys, one per line, optionally followed by t1 or t2 (default t1); reloaded every minute and on SIGHUP")
 		useTLS    = flag.Bool("tls", false, "serve wss with a self-signed ECDSA P-256 cert (benchmarks only; production terminates TLS at the edge)")
 		noGate    = flag.Bool("nogate", false, "baseline: plain khatru, no gate")
 		strangers = flag.String("strangers", "auto", "auto | on | off: serve strangers by measured load, always, or never")
@@ -58,13 +58,13 @@ func main() {
 	flag.StringVar(&cfg.JoinURL, "join-url", "", "where non-members can pay or sign up")
 	var (
 		billingOn   = flag.Bool("billing", true, "tiers from the ledger and metered use; false: the member file alone decides, nothing is billed (benchmarks)")
-		ledgerPath  = flag.String("ledger", "/work/carol/payrelay/ledger.json", "the ledger, owned by this process: saved every flush and on exit")
-		sponsorPath = flag.String("sponsors", "/work/carol/payrelay/sponsors.json", "t2 sponsor shares from the trust job, reloaded with the member file")
+		ledgerPath  = flag.String("ledger", "ledger.json", "the ledger, owned by this process: saved every flush and on exit")
+		sponsorPath = flag.String("sponsors", "sponsors.json", "t2 sponsor shares from the trust job, reloaded with the member file")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
 		prices      = billing.DefaultPrices()
 		inviteEvery = flag.Duration("invite-every", 6*time.Hour, "a non-member key hears the NOTIFY pay invitation at most this often")
 		relayName   = flag.String("name", "this relay", "relay name in NOTIFY texts and the admin alert")
-		capState    = flag.String("capacity-state", "/work/carol/payrelay/capacity.json", "keeps closed signups across restarts")
+		capState    = flag.String("capacity-state", "capacity.json", "keeps closed signups across restarts")
 		capCfg      = capacity.DefaultConfig()
 		adminNpub   = flag.String("admin-npub", "", "gets a NIP-17 DM when members alone keep the relay at capacity")
 		relayKey    = flag.String("relay-key", "", "file holding the relay's hex secret key, which signs the admin DM")

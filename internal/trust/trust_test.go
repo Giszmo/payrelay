@@ -13,7 +13,7 @@ import (
 	"fiatjaf.com/nostr/eventstore/slicestore"
 	"fiatjaf.com/nostr/khatru"
 
-	"payrelay/internal/gate"
+	"github.com/Giszmo/payrelay/internal/gate"
 )
 
 func keys(n int) []nostr.PubKey {

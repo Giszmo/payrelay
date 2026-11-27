@@ -15,19 +15,19 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/lmdb"
 
-	"payrelay/internal/gate"
-	"payrelay/internal/trust"
+	"github.com/Giszmo/payrelay/internal/gate"
+	"github.com/Giszmo/payrelay/internal/trust"
 )
 
 func main() {
 	def := trust.DefaultParams()
 	var (
-		ledgerPath = flag.String("ledger", "/work/carol/payrelay/ledger.json", "the relay's ledger (billing), read only")
-		dbPath     = flag.String("db", "/work/carol/payrelay/data", "the relay's lmdb, searched first for follow lists ('' to skip)")
+		ledgerPath = flag.String("ledger", "ledger.json", "the relay's ledger (billing), read only")
+		dbPath     = flag.String("db", "data", "the relay's lmdb, searched first for follow lists ('' to skip)")
 		relays     = flag.String("relays", "wss://purplepag.es,wss://relay.damus.io,wss://relay.primal.net,wss://nos.lol", "public relays to fetch follow lists from ('' to skip)")
-		allowPath  = flag.String("allow", "/work/carol/payrelay/allow.txt", "member file to write")
-		sponsors   = flag.String("sponsors", "/work/carol/payrelay/sponsors.json", "sponsor shares to write")
-		listsPath  = flag.String("lists", "/work/carol/payrelay/follow-lists.json", "follow lists kept between runs")
+		allowPath  = flag.String("allow", "allow.txt", "member file to write")
+		sponsors   = flag.String("sponsors", "sponsors.json", "sponsor shares to write")
+		listsPath  = flag.String("lists", "follow-lists.json", "follow lists kept between runs")
 		every      = flag.Duration("every", 0, "run again after this long (0: once)")
 		p          = def
 	)

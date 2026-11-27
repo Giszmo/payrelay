@@ -1,4 +1,4 @@
-module payrelay
+module github.com/Giszmo/payrelay
 
 go 1.25
 

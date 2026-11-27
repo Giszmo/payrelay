@@ -18,7 +18,7 @@ import (
 
 	"fiatjaf.com/nostr"
 
-	"payrelay/internal/gate"
+	"github.com/Giszmo/payrelay/internal/gate"
 )
 
 // Payer is one key's ledger entry, in millisats, as the relay's billing

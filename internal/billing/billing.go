@@ -22,7 +22,7 @@ import (
 
 	"fiatjaf.com/nostr"
 
-	"payrelay/internal/gate"
+	"github.com/Giszmo/payrelay/internal/gate"
 )
 
 // Period is the rolling window payments and T2 draws are summed over.

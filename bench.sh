@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: bench.sh <tls:0|1> <mode> <n> <c>
-cd /work/carol/payrelay
+cd "$(dirname "$0")"
 RP=$(pgrep -x relay)
 URL=ws://localhost:7447/; [ "$1" = 1 ] && URL=wss://localhost:7447/
 cpu() { awk '{print $14+$15}' /proc/$RP/stat; }

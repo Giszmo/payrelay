@@ -8,7 +8,7 @@ import (
 
 	"fiatjaf.com/nostr"
 
-	"payrelay/internal/gate"
+	"github.com/Giszmo/payrelay/internal/gate"
 )
 
 func key() nostr.PubKey { return nostr.GetPublicKey(nostr.Generate()) }
