@@ -16,3 +16,4 @@ invoices.json
 notify.json
 *.tmp
 .local/
+.live*/
