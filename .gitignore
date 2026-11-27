@@ -2,3 +2,6 @@ bin/
 data/
 *.log
 *.sk
+ledger.json
+sponsors.json
+follow-lists.json
