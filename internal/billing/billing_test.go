@@ -202,3 +202,63 @@ func TestInviterWording(t *testing.T) {
 		t.Fatalf("invoice line: %q", s)
 	}
 }
+
+// review fix: a sponsor pays at most its balance for another key's use
+func TestSponsorNotOverdrawn(t *testing.T) {
+	l, _ := newTestLedger()
+	alice, f := key(), key()
+	l.Credit(alice, 1)
+	l.SetMembers([]nostr.PubKey{f}, Sponsors{f: {alice: 200}})
+	l.Stored(f, 5_000_000) // 100000 msat
+	cs := l.Flush()
+	if cs[0].Paid[alice] != 1 || cs[0].Unpaid != 99_999 {
+		t.Fatalf("%+v", cs[0])
+	}
+	if a, _ := l.Account(alice); a.Balance != 0 {
+		t.Fatalf("sponsor balance %d", a.Balance)
+	}
+}
+
+// review fix: Save must not encode maps Flush and Credit are writing (-race)
+func TestSaveConcurrentWithFlush(t *testing.T) {
+	l, _ := newTestLedger()
+	alice, f := key(), key()
+	l.Credit(alice, 1e12)
+	l.SetMembers([]nostr.PubKey{f}, Sponsors{f: {alice: 1e9}})
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	done := make(chan struct{})
+	stop := time.Now().Add(300 * time.Millisecond)
+	go func() {
+		defer close(done)
+		for time.Now().Before(stop) {
+			l.Queried(f)
+			l.Flush()
+			l.Credit(alice, 1)
+		}
+	}()
+	for time.Now().Before(stop) {
+		l.Queried(f)
+		l.Flush() // keeps the ledger dirty so every Save encodes
+		if err := l.Save(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-done
+}
+
+// review fix: a save that finds the ledger clean waits for one in flight
+func TestSaveWaitsForSaveInFlight(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Credit(key(), 5)
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	l.saveMu.Lock() // a save "in flight"
+	got := make(chan struct{})
+	go func() { l.Save(path); close(got) }()
+	select {
+	case <-got:
+		t.Fatal("Save returned while another save held the disk")
+	case <-time.After(50 * time.Millisecond):
+	}
+	l.saveMu.Unlock()
+	<-got
+}

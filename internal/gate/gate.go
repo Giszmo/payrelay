@@ -73,6 +73,7 @@ func DefaultConfig() Config {
 type conn struct {
 	ws       *khatru.WebSocket
 	pk       atomic.Pointer[nostr.PubKey] // the admitted member, billed for its use
+	authTier atomic.Pointer[keyTier]      // what rejectAuth decided for the last AUTH, for onAuth
 	refused  atomic.Bool                  // its AUTH was refused: a non-member key
 	net      net.Conn
 	ip       string
@@ -86,6 +87,11 @@ type conn struct {
 	subs     atomic.Int32 // live listeners
 	pending  atomic.Int32 // filters accepted by onRead whose listener is not added yet
 	timer    *time.Timer
+}
+
+type keyTier struct {
+	pk   nostr.PubKey
+	tier Tier
 }
 
 type Gate struct {
@@ -416,7 +422,15 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 	if c == nil {
 		return
 	}
-	if t := g.members.Tier(pk); t != T3 {
+	// the tier rejectAuth decided on: looking it up again could find T3 after
+	// a flush in between, leaving an accepted AUTH never admitted
+	t := T3
+	if kt := c.authTier.Load(); kt != nil && kt.pk == pk {
+		t = kt.tier
+	} else {
+		t = g.members.Tier(pk) // another AUTH on this connection overtook ours
+	}
+	if t != T3 {
 		c.pk.Store(&pk)
 		c.tier.Store(int32(t))
 		if !c.admitted.Swap(true) {
@@ -434,7 +448,11 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 // right after their AUTH was refused. The connection carries on as a
 // stranger. A member's AUTH is accepted and onAuth admits it.
 func (g *Gate) rejectAuth(ctx context.Context, pk nostr.PubKey) (bool, string) {
-	if g.members.Tier(pk) != T3 {
+	t := g.members.Tier(pk)
+	if c := g.get(ctx); c != nil {
+		c.authTier.Store(&keyTier{pk, t})
+	}
+	if t != T3 {
 		return false, ""
 	}
 	return true, "restricted: not a member of this relay"
@@ -548,21 +566,30 @@ func (g *Gate) onEvent(ctx context.Context, _ nostr.Event) (bool, string) {
 		return false, ""
 	}
 	g.Stats.WriteRefused.Add(1)
+	if c.refused.Load() {
+		// its key was refused already: auth-required would only make the
+		// client AUTH with it again, in a loop
+		return true, g.restrictedMsg()
+	}
 	if g.load.Strained() {
 		return g.askAuth(c)
 	}
 	// clients authenticate only when told auth-required, so a member whose
 	// client writes before AUTH must hear that, not a flat refusal
-	if _, authed := khatru.GetAuthed(ctx); !authed && !c.refused.Load() {
+	if _, authed := khatru.GetAuthed(ctx); !authed {
 		return true, "auth-required: members must authenticate to write"
 	}
 	// no strike: outbox-model clients deliver strangers' replies to our users
 	// here as a matter of course
+	return true, g.restrictedMsg()
+}
+
+func (g *Gate) restrictedMsg() string {
 	msg := "restricted: only members can write here"
 	if g.cfg.JoinURL != "" {
 		msg += "; join at " + g.cfg.JoinURL
 	}
-	return true, msg
+	return msg
 }
 
 // wrapQuery bounds what strangers cost in stored-event queries: few at a time,

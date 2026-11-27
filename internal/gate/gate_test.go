@@ -897,3 +897,16 @@ func TestMemberUseIsMetered(t *testing.T) {
 	waitFor(t, "live served bytes", func() bool { return m.served.Load() > before })
 }
 
+// review fix: under strain a refused key's write still hears restricted:,
+// or the client AUTHs with the same key again, in a loop
+func TestRefusedKeyWriteUnderStrain(t *testing.T) {
+	e := newEnv(t, testConfig(), 3)
+	cl := e.dial()
+	sk := nostr.Generate()
+	cl.refusedAuth(sk)
+	cl.req("a", map[string]any{"kinds": []int{1}}) // takes a stranger slot
+	e.load.Force(1)
+	if ok, msg := cl.publish(sk, "x"); ok || !strings.HasPrefix(msg, "restricted:") {
+		t.Fatalf("strained refused write: ok=%v %q", ok, msg)
+	}
+}

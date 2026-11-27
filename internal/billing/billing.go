@@ -130,6 +130,7 @@ type Ledger struct {
 	Prices Prices
 	Now    func() time.Time
 
+	saveMu   sync.Mutex
 	mu       sync.Mutex
 	accounts map[nostr.PubKey]*Account
 	sponsors Sponsors
@@ -305,6 +306,7 @@ func (l *Ledger) drawLocked(pk nostr.PubKey, msat int64, now time.Time, paid map
 			part = msat - debited // the rounding remainder goes to the last
 		}
 		a := l.accounts[sp]
+		part = min(part, a.Balance) // a sponsor pays at most what it holds; the rest is unpaid
 		a.Balance -= part
 		paid[sp] = part
 		debited += part
@@ -334,8 +336,12 @@ type savedAccount struct {
 	Paid int64 `json:"paid_msat"` // trailing-period payments, for the trust job
 }
 
-// Save writes the ledger atomically, {hex: account}, if it changed.
+// Save writes the ledger atomically, {hex: account}, if it changed. Saves are
+// serialized, so a save on exit waits for one in flight instead of finding
+// the ledger clean and exiting before that one reached the disk.
 func (l *Ledger) Save(path string) error {
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
 	l.mu.Lock()
 	if !l.dirty {
 		l.mu.Unlock()
@@ -346,7 +352,9 @@ func (l *Ledger) Save(path string) error {
 	for pk, a := range l.accounts {
 		a.Payments.prune(now)
 		a.Drawn.prune(now)
-		m[pk.Hex()] = savedAccount{*a, a.Payments.Sum(now)}
+		c := *a
+		c.Payments, c.Drawn = maps.Clone(a.Payments), maps.Clone(a.Drawn) // encoded after unlock
+		m[pk.Hex()] = savedAccount{c, a.Payments.Sum(now)}
 	}
 	l.dirty = false
 	l.mu.Unlock()
