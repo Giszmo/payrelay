@@ -28,6 +28,7 @@ type env struct {
 	rl     *khatru.Relay
 	load   *Load
 	member nostr.SecretKey
+	db     *lmdb.LMDBBackend
 }
 
 // newEnv starts a gated relay with one member and `seed` stored kind-1 notes.
@@ -51,10 +52,11 @@ func newEnv(t *testing.T, cfg Config, seed int) *env {
 	}
 	load := &Load{On: time.Hour, Off: time.Hour, Cooldown: time.Hour} // never strains by itself
 	g := New(cfg, StaticMembers{nostr.GetPublicKey(member): T1}, load)
+	g.Store = db
 	g.Install(rl)
 	srv := httptest.NewServer(g.Handler(rl))
 	t.Cleanup(srv.Close)
-	return &env{t: t, srv: srv, url: "ws" + strings.TrimPrefix(srv.URL, "http"), gate: g, rl: rl, load: load, member: member}
+	return &env{t: t, srv: srv, url: "ws" + strings.TrimPrefix(srv.URL, "http"), gate: g, rl: rl, load: load, member: member, db: db}
 }
 
 type client struct {
@@ -182,6 +184,11 @@ func (cl *client) publish(sk nostr.SecretKey, content string) (bool, string) {
 	cl.t.Helper()
 	e := nostr.Event{Kind: 1, CreatedAt: nostr.Now(), Content: content}
 	e.Sign(sk)
+	return cl.publishEvent(e)
+}
+
+func (cl *client) publishEvent(e nostr.Event) (bool, string) {
+	cl.t.Helper()
 	cl.send("EVENT", e)
 	m := cl.read()
 	// khatru repeats the challenge with an auth-required refusal, and an open
@@ -807,13 +814,18 @@ func TestSlotTakenAfterAuthIsGivenBack(t *testing.T) {
 }
 
 type testMeter struct {
-	stored, served, queries atomic.Int64
-	who                     atomic.Pointer[nostr.PubKey]
+	stored, unstored, served, queries, conns atomic.Int64
+	who                                      atomic.Pointer[nostr.PubKey]
 }
 
-func (m *testMeter) Stored(pk nostr.PubKey, n int) { m.who.Store(&pk); m.stored.Add(int64(n)) }
-func (m *testMeter) Served(pk nostr.PubKey, n int) { m.who.Store(&pk); m.served.Add(int64(n)) }
-func (m *testMeter) Queried(pk nostr.PubKey)       { m.who.Store(&pk); m.queries.Add(1) }
+func (m *testMeter) Stored(pk nostr.PubKey, n int)   { m.who.Store(&pk); m.stored.Add(int64(n)) }
+func (m *testMeter) Unstored(pk nostr.PubKey, n int) { m.who.Store(&pk); m.unstored.Add(int64(n)) }
+func (m *testMeter) Served(pk nostr.PubKey, n int)   { m.who.Store(&pk); m.served.Add(int64(n)) }
+func (m *testMeter) Queried(pk nostr.PubKey, _ time.Duration) {
+	m.who.Store(&pk)
+	m.queries.Add(1)
+}
+func (m *testMeter) Connected(pk nostr.PubKey) { m.who.Store(&pk); m.conns.Add(1) }
 
 func TestRefusedAuthGetsOneNotify(t *testing.T) {
 	e := newEnv(t, testConfig(), 5)
@@ -928,4 +940,91 @@ func TestReqRightAfterAuthOKIsMember(t *testing.T) {
 	cl := e.dial()
 	cl.auth(e.member)
 	cl.open()
+}
+
+// members may ask for more than the store's cap per query, or limit -1 for
+// everything; they pay for what they pull. Strangers keep their cap.
+func TestMemberLimitBeyondPageSize(t *testing.T) {
+	cfg := testConfig()
+	cfg.PageSize = 50
+	e := newEnv(t, cfg, 0)
+	// three events per second, so pages end inside a second
+	for i := range 400 {
+		ev := nostr.Event{Kind: 1, CreatedAt: nostr.Timestamp(1700000000 + i/3), Content: fmt.Sprint("n", i)}
+		ev.Sign(e.member)
+		if err := e.db.SaveEvent(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := &testMeter{}
+	e.gate.Meter = m
+	cl := e.dial()
+	cl.auth(e.member)
+	for _, c := range []struct {
+		limit any
+		want  int
+	}{{-1, 400}, {int64(9223372036854775807), 400}, {120, 120}, {30, 30}, {nil, 400}} { // no limit: the store's own cap, 500 here, not paged
+		f := map[string]any{"kinds": []int{1}}
+		if c.limit != nil {
+			f["limit"] = c.limit
+		}
+		ids := map[string]bool{}
+		cl.send("REQ", "p", f)
+		for {
+			msg := cl.read()
+			if msg[0] == "EOSE" {
+				break
+			}
+			if msg[0] == "EVENT" {
+				ids[msg[2].(map[string]any)["id"].(string)] = true
+			}
+		}
+		cl.send("CLOSE", "p")
+		if len(ids) != c.want {
+			t.Errorf("limit %v: %d distinct events, want %d", c.limit, len(ids), c.want)
+		}
+	}
+	if m.queries.Load() != 5 {
+		t.Errorf("a paged query must be metered once, got %d", m.queries.Load())
+	}
+	st := e.dial()
+	if n, _ := st.req("s", map[string]any{"kinds": []int{1}, "limit": -1}); n != cfg.StrangerLimit {
+		t.Fatalf("stranger limit -1 got %d", n)
+	}
+}
+
+func TestStorageLeavesTheMeter(t *testing.T) {
+	e := newEnv(t, testConfig(), 0)
+	m := &testMeter{}
+	e.gate.Meter = m
+	cl := e.dial()
+	cl.auth(e.member)
+	if m.conns.Load() != 1 {
+		t.Fatalf("admitted connections %d", m.conns.Load())
+	}
+	// a replaced profile stops costing; the new one costs
+	p1 := nostr.Event{Kind: 0, CreatedAt: nostr.Now() - 10, Content: `{"name":"a"}`}
+	p1.Sign(e.member)
+	if ok, msg := cl.publishEvent(p1); !ok {
+		t.Fatal(msg)
+	}
+	p2 := nostr.Event{Kind: 0, CreatedAt: nostr.Now(), Content: `{"name":"bb"}`}
+	p2.Sign(e.member)
+	if ok, msg := cl.publishEvent(p2); !ok {
+		t.Fatal(msg)
+	}
+	waitFor(t, "replaced profile unstored", func() bool { return m.unstored.Load() == int64(EventSize(p1)) })
+	if m.stored.Load() != int64(EventSize(p1)+EventSize(p2)) {
+		t.Fatalf("stored %d", m.stored.Load())
+	}
+	// a kind-5 deletion stops the note's cost
+	note := nostr.Event{Kind: 1, CreatedAt: nostr.Now(), Content: "bye"}
+	note.Sign(e.member)
+	cl.publishEvent(note)
+	del := nostr.Event{Kind: 5, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"e", note.ID.Hex()}}}
+	del.Sign(e.member)
+	if ok, msg := cl.publishEvent(del); !ok {
+		t.Fatal(msg)
+	}
+	waitFor(t, "deleted note unstored", func() bool { return m.unstored.Load() == int64(EventSize(p1)+EventSize(note)) })
 }

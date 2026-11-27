@@ -43,6 +43,10 @@ type Config struct {
 	T2Queries int
 	// StrangerLimit caps the events one stranger filter returns.
 	StrangerLimit int
+	// PageSize is the store's own cap per query. A member filter with a
+	// larger limit, or limit -1 for no limit, is run in pages of this size
+	// (members pay for what they pull); 0 leaves the store's cap in place.
+	PageSize int
 	// StrangerSubs caps live subscriptions per stranger connection.
 	StrangerSubs int
 	// StrikesMax bans an IP from connecting after this many rejections in
@@ -65,6 +69,7 @@ func DefaultConfig() Config {
 		StrangerQueries: 8,
 		T2Queries:       runtime.GOMAXPROCS(0),
 		StrangerLimit:   100,
+		PageSize:        500,
 		StrangerSubs:    10,
 		StrikesMax:      20,
 	}
@@ -115,6 +120,9 @@ type Gate struct {
 
 	// Meter, when set, is told what each admitted member uses.
 	Meter Meter
+	// Store, when set, replaces replaceable events itself so the meter
+	// learns the size of the versions it drops.
+	Store Replacer
 	// Invite, when set, gives the NOTIFY text sent after a non-member's
 	// AUTH is refused ("" sends none).
 	Invite func(pk nostr.PubKey) string
@@ -122,11 +130,18 @@ type Gate struct {
 	Stats Stats
 }
 
+// Replacer is the eventstore's replace, which returns what it dropped.
+type Replacer interface {
+	ReplaceEvent(nostr.Event) ([]nostr.Event, error)
+}
+
 // Meter records members' use for billing.
 type Meter interface {
-	Stored(pk nostr.PubKey, bytes int)
+	Stored(pk nostr.PubKey, bytes int)   // its upload was stored
+	Unstored(pk nostr.PubKey, bytes int) // a stored event it pays for was deleted or replaced
 	Served(pk nostr.PubKey, bytes int)
-	Queried(pk nostr.PubKey)
+	Queried(pk nostr.PubKey, work time.Duration) // one filter, and the time the store spent on it
+	Connected(pk nostr.PubKey)                   // a connection was admitted
 }
 
 // EventSize approximates an event's JSON size without encoding it: the hex
@@ -166,6 +181,7 @@ func New(cfg Config, members Members, load *Load) *Gate {
 // Install sets the relay's admission hooks. Call after UseEventstore, since it
 // wraps QueryStored.
 func (g *Gate) Install(rl *khatru.Relay) {
+	g.meterDeletes(rl)
 	rl.RejectConnection = g.rejectConnection
 	rl.OnConnect = g.onConnect
 	rl.OnDisconnect = g.onDisconnect
@@ -435,6 +451,9 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 		c.tier.Store(int32(t))
 		if !c.admitted.Swap(true) {
 			g.Stats.Admitted.Add(1)
+			if g.Meter != nil {
+				g.Meter.Connected(pk)
+			}
 		}
 		c.timer.Stop()
 		if c.stranger.Swap(false) {
@@ -606,7 +625,8 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 		if c.admitted.Load() {
 			pk := c.pk.Load()
 			t2wait := Tier(c.tier.Load()) == T2 && g.load.Strained()
-			if g.Meter == nil && !t2wait {
+			paged := g.cfg.PageSize > 0 && f.IDs == nil && (f.Limit < 0 || f.Limit > g.cfg.PageSize)
+			if g.Meter == nil && !t2wait && !paged {
 				return q(ctx, f)
 			}
 			return func(yield func(nostr.Event) bool) {
@@ -616,17 +636,26 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 					}
 					defer g.t2Q.release()
 				}
-				if g.Meter != nil && pk != nil {
-					g.Meter.Queried(*pk)
-				}
-				served := 0
+				// the store's time without the time spent handing events to
+				// the client, which waits on the network
+				start, handed, served := time.Now(), time.Duration(0), 0
 				defer func() {
-					if g.Meter != nil && pk != nil && served > 0 {
-						g.Meter.Served(*pk, served)
+					if g.Meter != nil && pk != nil {
+						g.Meter.Queried(*pk, time.Since(start)-handed)
+						if served > 0 {
+							g.Meter.Served(*pk, served)
+						}
 					}
 				}()
-				for evt := range q(ctx, f) {
-					if !yield(evt) {
+				src := q(ctx, f)
+				if paged {
+					src = pages(q, ctx, f, g.cfg.PageSize)
+				}
+				for evt := range src {
+					t := time.Now()
+					ok := yield(evt)
+					handed += time.Since(t)
+					if !ok {
 						return
 					}
 					served += EventSize(evt)
@@ -667,4 +696,82 @@ func (h hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		h.m.Store(h.r, hijacked{nc, time.Now()})
 	}
 	return nc, rw, err
+}
+
+// pages runs f in pages of size against q, newest first, until f's limit or
+// the store runs out (f.Limit < 0: no limit). Each page ends where the last
+// one stopped: until is inclusive and the events already sent at that second
+// are skipped. A page that brings nothing new ends the query, which loses
+// the rest of a second holding more than size events.
+func pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx context.Context, f nostr.Filter, size int) iter.Seq[nostr.Event] {
+	return func(yield func(nostr.Event) bool) {
+		want := f.Limit
+		sent := 0
+		var edge nostr.Timestamp
+		seen := map[nostr.ID]bool{} // ids sent at the edge second
+		for {
+			p := f
+			p.Limit = size
+			if want > 0 {
+				p.Limit = min(size, want-sent+len(seen))
+			}
+			if edge != 0 {
+				p.Until = edge
+			}
+			got, fresh := 0, 0
+			for evt := range q(ctx, p) {
+				got++
+				if seen[evt.ID] {
+					continue
+				}
+				if evt.CreatedAt != edge {
+					edge = evt.CreatedAt
+					clear(seen)
+				}
+				seen[evt.ID] = true
+				fresh++
+				sent++
+				if !yield(evt) || (want > 0 && sent >= want) {
+					return
+				}
+			}
+			if got < p.Limit || fresh == 0 || ctx.Err() != nil {
+				return
+			}
+		}
+	}
+}
+
+// meterDeletes tells the meter when stored events stop costing their payer:
+// replaced by a newer version, deleted with kind 5, or expired. The payer is
+// the member whose connection caused it, else the event's author.
+func (g *Gate) meterDeletes(rl *khatru.Relay) {
+	payer := func(ctx context.Context, e nostr.Event) nostr.PubKey {
+		if c := g.get(ctx); c != nil && c.admitted.Load() {
+			if pk := c.pk.Load(); pk != nil {
+				return *pk
+			}
+		}
+		return e.PubKey
+	}
+	if g.Store != nil {
+		rl.ReplaceEvent = func(ctx context.Context, e nostr.Event) error {
+			old, err := g.Store.ReplaceEvent(e)
+			if g.Meter != nil {
+				for _, o := range old {
+					g.Meter.Unstored(payer(ctx, e), EventSize(o))
+				}
+			}
+			return err
+		}
+	}
+	prev := rl.OnEventDeleted
+	rl.OnEventDeleted = func(ctx context.Context, e nostr.Event) {
+		if g.Meter != nil {
+			g.Meter.Unstored(payer(ctx, e), EventSize(e))
+		}
+		if prev != nil {
+			prev(ctx, e)
+		}
+	}
 }

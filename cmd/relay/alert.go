@@ -10,6 +10,8 @@ import (
 	"fiatjaf.com/nostr/keyer"
 	"fiatjaf.com/nostr/nip17"
 	"fiatjaf.com/nostr/nip19"
+
+	"github.com/Giszmo/payrelay/internal/billing"
 )
 
 func parseNpub(s string) (nostr.PubKey, error) {
@@ -44,4 +46,24 @@ func dmAdmin(sk nostr.SecretKey, admin nostr.PubKey, lookup, fallback []string, 
 		return
 	}
 	log.Printf("capacity: admin DM sent via %v", relays)
+}
+
+func warnSubject(relay, state string) string {
+	if state == "out" {
+		return relay + ": your balance ran out"
+	}
+	return relay + ": your balance is running low"
+}
+
+func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Account) string {
+	var s string
+	if state == "out" {
+		s = fmt.Sprintf("Your prepaid balance on %s ran out, so from your next connection the relay treats you as a guest: reading only, and only while it is not busy.", relay)
+	} else {
+		s = fmt.Sprintf("Your prepaid balance on %s is %d sats, which lasts about %.0f more days at your use this week.", relay, a.Balance/1000, a.DaysLeft(time.Now()))
+	}
+	if joinURL != "" {
+		s += "\nTop up: " + joinURL + "?npub=" + nip19.EncodeNpub(pk)
+	}
+	return s
 }

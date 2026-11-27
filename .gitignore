@@ -8,3 +8,11 @@ follow-lists.json
 capacity.json
 allow.txt
 env.sh
+.live/
+.scratch/
+.scratch-usage*
+.usage-test.tsv
+invoices.json
+notify.json
+*.tmp
+.local/

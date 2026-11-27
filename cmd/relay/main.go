@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"flag"
+	"fmt"
 	"log"
 	"math/big"
 	"net/http"
@@ -28,6 +30,9 @@ import (
 	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/capacity"
 	"github.com/Giszmo/payrelay/internal/gate"
+	"github.com/Giszmo/payrelay/internal/notify"
+	"github.com/Giszmo/payrelay/internal/pay"
+	"github.com/Giszmo/payrelay/internal/web"
 )
 
 func main() {
@@ -71,14 +76,40 @@ func main() {
 		lookup      = flag.String("dm-lookup", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol", "relays to find the admin's DM relay list on")
 		dmFallback  = flag.String("dm-fallback", "wss://relay.damus.io,wss://nos.lol", "DM relays to use when the admin has no list")
 	)
-	flag.Int64Var(&prices.StoredPerMB, "price-stored", prices.StoredPerMB, "msat per MB of events a member stores")
-	flag.Int64Var(&prices.ServedPerMB, "price-served", prices.ServedPerMB, "msat per MB of events sent to a member")
-	flag.Int64Var(&prices.PerQuery, "price-query", prices.PerQuery, "msat per filter a member runs against storage")
+	flag.Float64Var(&prices.StoredMBMonth, "cost-stored", prices.StoredMBMonth, "USD per MB stored for 30 days (your storage cost, indexes included)")
+	flag.Float64Var(&prices.ServedGB, "cost-served", prices.ServedGB, "USD per GB sent (your traffic cost)")
+	flag.Float64Var(&prices.CoreHour, "cost-core-hour", prices.CoreHour, "USD per CPU core-hour (your server cost per core)")
+	flag.DurationVar(&prices.QueryCPU, "cost-query-cpu", prices.QueryCPU, "CPU charged per filter besides its measured store time")
+	flag.DurationVar(&prices.ConnCPU, "cost-conn-cpu", prices.ConnCPU, "CPU charged per admitted connection (TLS handshake and AUTH)")
+	flag.Float64Var(&prices.Markup, "markup", prices.Markup, "price = cost x markup")
+	var (
+		btcFixed    = flag.Float64("btc-usd", 0, "fixed BTC price in USD (0: fetch from -price-feed)")
+		priceFeed   = flag.String("price-feed", "https://mempool.space/api/v1/prices", "BTC price feed answering {\"USD\": price}")
+		lightning   = flag.String("lightning", "none", "none | fake | phoenixd: where invoices come from (fake: unpayable invoices, settled with POST /api/fake/settle/<hash>)")
+		phoenixURL  = flag.String("phoenixd-url", "http://127.0.0.1:9740", "phoenixd HTTP API")
+		phoenixPass = flag.String("phoenixd-password-file", "", "file holding phoenixd's http-password-limited-access")
+		invoices    = flag.String("invoices", "invoices.json", "open and recently paid invoices")
+		topup       = flag.Int64("topup-sats", 1000, "invoice amount in the NOTIFY invitation, and the pay page's suggestion")
+		minSats     = flag.Int64("min-sats", 100, "smallest top-up")
+		maxSats     = flag.Int64("max-sats", 1_000_000, "largest top-up")
+		invExpiry   = flag.Duration("invoice-expiry", time.Hour, "invoice lifetime")
+		invRate     = flag.Int("invoices-per-minute", 30, "cap on invoices issued per minute (NOTIFY goes to any key that AUTHs)")
+		publicURL   = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/pay")
+		prefsPath   = flag.String("notify-prefs", "notify.json", "how each member wants to be notified")
+		lowDays     = flag.Float64("low-days", 7, "warn a member whose balance lasts less than this many days at last week's use")
+		smtpAddr    = flag.String("smtp-addr", "", "SMTP server host:port for email notifications (empty: email is not offered)")
+		smtpUser    = flag.String("smtp-user", "", "SMTP user")
+		smtpPass    = flag.String("smtp-password-file", "", "file holding the SMTP password")
+		smtpFrom    = flag.String("smtp-from", "", "From address for email notifications")
+	)
 	flag.Float64Var(&capCfg.Level, "capacity-cpu", capCfg.Level, "CPU share that counts as capacity when strangers are already shed")
 	flag.DurationVar(&capCfg.Window, "capacity-window", capCfg.Window, "how long members must hold the relay at -capacity-cpu")
 	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
 	proxies := flag.String("trusted-proxies", "", "comma-separated peer IPs whose X-Forwarded-For is trusted (the edge proxy)")
 	flag.Parse()
+	if *publicURL != "" && cfg.JoinURL == "" {
+		cfg.JoinURL = strings.TrimSuffix(*publicURL, "/") + "/pay"
+	}
 	if *proxies != "" {
 		cfg.TrustedProxies = strings.Split(*proxies, ",")
 	}
@@ -90,15 +121,19 @@ func main() {
 	if err := db.Init(); err != nil {
 		log.Fatal(err)
 	}
-	relay.UseEventstore(db, 500)
+	relay.UseEventstore(db, cfg.PageSize)
 
 	handler := http.Handler(relay)
 	if !*noGate {
 		file := &gate.FileMembers{Path: *allowFile}
 		var members gate.Members = file
 		var ledger *billing.Ledger
+		rate := &billing.Rate{Fixed: *btcFixed, URL: *priceFeed}
 		if *billingOn {
+			go rate.Run(context.Background(), 10*time.Minute, 6*time.Hour)
 			ledger = billing.NewLedger(prices)
+			ledger.BTCUSD = rate.USD
+			ledger.LowDays = *lowDays
 			if err := ledger.Load(*ledgerPath); err != nil {
 				log.Fatalf("ledger: %v", err) // never start over an unreadable ledger: it would be overwritten
 			}
@@ -140,17 +175,24 @@ func main() {
 		}
 		var admin *nostr.PubKey
 		var relaySK nostr.SecretKey
+		haveKey := false
+		if *relayKey != "" {
+			b, err := os.ReadFile(*relayKey)
+			if err != nil {
+				log.Fatalf("-relay-key: %v", err)
+			}
+			if relaySK, err = nostr.SecretKeyFromHex(strings.TrimSpace(string(b))); err != nil {
+				log.Fatalf("-relay-key: %v", err)
+			}
+			haveKey = true
+		}
 		if *adminNpub != "" {
 			pk, err := parseNpub(*adminNpub)
 			if err != nil {
 				log.Fatalf("-admin-npub: %v", err)
 			}
-			b, err := os.ReadFile(*relayKey)
-			if err != nil {
-				log.Fatalf("-relay-key is needed with -admin-npub: %v", err)
-			}
-			if relaySK, err = nostr.SecretKeyFromHex(strings.TrimSpace(string(b))); err != nil {
-				log.Fatalf("-relay-key: %v", err)
+			if !haveKey {
+				log.Fatalf("-relay-key is needed with -admin-npub")
 			}
 			admin = &pk
 		}
@@ -163,8 +205,76 @@ func main() {
 		}
 		if ledger != nil {
 			g.Meter = ledger
+			g.Store = db
 			iv := &billing.Inviter{Ledger: ledger, Relay: *relayName, JoinURL: cfg.JoinURL, Every: *inviteEvery, Closed: capDet.SignupsClosed}
 			g.Invite = iv.Text
+
+			nt := &notify.Notifier{Path: *prefsPath, SK: relaySK, Relay: *relayName,
+				Lookup: strings.Split(*lookup, ","), Fallback: strings.Split(*dmFallback, ",")}
+			if !haveKey {
+				nt.SK = nostr.Generate() // DMs still work, from a key that changes per run
+				log.Printf("notify: no -relay-key, DMs come from a throwaway key")
+			}
+			nt.Local = func(e nostr.Event) {
+				if err := db.SaveEvent(e); err == nil {
+					relay.BroadcastEvent(e)
+				}
+			}
+			if *smtpAddr != "" {
+				pw := ""
+				if *smtpPass != "" {
+					b, err := os.ReadFile(*smtpPass)
+					if err != nil {
+						log.Fatalf("-smtp-password-file: %v", err)
+					}
+					pw = strings.TrimSpace(string(b))
+				}
+				nt.Mail = &notify.SMTP{Addr: *smtpAddr, User: *smtpUser, Password: pw, From: *smtpFrom}
+			}
+			if err := nt.Load(); err != nil {
+				log.Fatalf("notify prefs: %v", err)
+			}
+			ledger.Warn = func(pk nostr.PubKey, state string, a billing.Account) {
+				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a))
+			}
+
+			var backend pay.Backend
+			var fake *pay.Fake
+			switch *lightning {
+			case "none":
+			case "fake":
+				fake = &pay.Fake{}
+				backend = fake
+			case "phoenixd":
+				b, err := os.ReadFile(*phoenixPass)
+				if err != nil {
+					log.Fatalf("-phoenixd-password-file: %v", err)
+				}
+				backend = &pay.Phoenixd{URL: *phoenixURL, Password: strings.TrimSpace(string(b))}
+			default:
+				log.Fatalf("-lightning must be none, fake or phoenixd")
+			}
+			if backend != nil {
+				book := &pay.Book{Backend: backend, Ledger: ledger, Path: *invoices, Relay: *relayName,
+					MinSats: *minSats, MaxSats: *maxSats, Expiry: *invExpiry, PerMinute: *invRate,
+					Closed: capDet.SignupsClosed}
+				book.Paid = func(pk nostr.PubKey, sats int64) {
+					nt.Send(pk, *relayName+": payment received", fmt.Sprintf("%s received your payment of %d sats. Thank you.", *relayName, sats))
+				}
+				if err := book.Load(); err != nil {
+					log.Fatalf("invoices: %v", err)
+				}
+				go book.Run(context.Background(), 30*time.Second)
+				iv.Invoice = func(pk nostr.PubKey) (string, error) {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					inv, err := book.Invoice(ctx, pk, *topup)
+					return inv.Bolt11, err
+				}
+				srv := &web.Server{Book: book, Ledger: ledger, Notifier: nt, BTCUSD: rate.USD, Name: *relayName,
+					Default: *topup, Fake: fake, Email: nt.Mail != nil}
+				srv.Register(relay.Router())
+			}
 			flush := func() {
 				var msat, unpaid int64
 				charges := ledger.Flush()
@@ -242,7 +352,7 @@ func main() {
 			AuthRequired:     false, // strangers may read while the relay is calm
 			PaymentRequired:  true,
 			RestrictedWrites: true,
-			MaxLimit:         500,
+			DefaultLimit:     cfg.PageSize, // members may ask for more, or -1 for everything, and pay for it
 		}
 		relay.Info.PaymentsURL = cfg.JoinURL
 	}

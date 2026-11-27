@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,34 +29,74 @@ import (
 // Period is the rolling window payments and T2 draws are summed over.
 const Period = 30 * 24 * time.Hour
 
-// Prices are in millisats.
+// Prices follow the operator's marginal costs: each resource a key uses is
+// priced at what it costs to provide, in USD, times one Markup, and converted
+// to millisats at the current BTC price when it is debited. A key pays for
+// the bytes it keeps stored per month, the bytes it is sent, and the CPU its
+// connections and queries take, so a limit:1 query costs less than a
+// limit:1000 one and an unlimited one costs what it scanned and sent.
 type Prices struct {
-	StoredPerMB int64 // per MB of events stored for the key
-	ServedPerMB int64 // per MB of events sent to the key, stored and live
-	PerQuery    int64 // per filter run against storage
+	StoredMBMonth float64       // USD per MB kept stored for 30 days
+	ServedGB      float64       // USD per GB sent, stored and live
+	CoreHour      float64       // USD per core-hour of CPU
+	QueryCPU      time.Duration // CPU per filter besides the measured store work (parsing, matching, framing)
+	ConnCPU       time.Duration // CPU per admitted connection (TLS handshake, AUTH)
+	Markup        float64       // price = cost x Markup
 }
 
+// DefaultPrices are Hetzner costs (PRICING.md): a CCX13's dedicated core,
+// volume storage times 3 for LMDB's indexes and slack, and traffic beyond
+// the included 20 TB. The markup is set so a 90th-percentile nostr.wine
+// member pays less over three years than nostr.wine's one-time 18,888 sats.
 func DefaultPrices() Prices {
-	return Prices{StoredPerMB: 20_000, ServedPerMB: 2_000, PerQuery: 10}
+	return Prices{
+		StoredMBMonth: 0.0002,
+		ServedGB:      0.0011,
+		CoreHour:      0.032,
+		QueryCPU:      200 * time.Microsecond,
+		ConnCPU:       600 * time.Microsecond,
+		Markup:        50,
+	}
 }
+
+// MsatPerBTC converts a USD amount at a BTC price to millisats.
+const MsatPerBTC = 100_000_000_000
 
 // Usage is what one key used since the last flush.
 type Usage struct {
-	Stored, Served, Queries int64 // bytes, bytes, count
+	Stored   int64         // bytes newly stored for the key (priced by the month, not here)
+	Unstored int64         // bytes of its stored events deleted or replaced
+	Served   int64         // bytes sent
+	Queries  int64         // filters run against storage
+	Work     time.Duration // measured store time of those queries
+	Conns    int64         // connections admitted
 }
 
 func (u *Usage) add(o Usage) {
 	u.Stored += o.Stored
+	u.Unstored += o.Unstored
 	u.Served += o.Served
 	u.Queries += o.Queries
+	u.Work += o.Work
+	u.Conns += o.Conns
 }
 
-// Cost in millisats, plus the fraction of a millisat left over, in
-// millionths. Callers carry the fraction so a trickle of small use adds up
-// instead of rounding away every flush.
-func (p Prices) Cost(u Usage, carry int64) (msat, rest int64) {
-	micro := u.Stored*p.StoredPerMB + u.Served*p.ServedPerMB + carry
-	return micro/1e6 + u.Queries*p.PerQuery, micro % 1e6
+// USD is what u costs, with storedBytes kept for dt, before the markup.
+func (p Prices) USD(u Usage, storedBytes int64, dt time.Duration) float64 {
+	cpu := u.Work + time.Duration(u.Queries)*p.QueryCPU + time.Duration(u.Conns)*p.ConnCPU
+	return float64(storedBytes)/1e6*p.StoredMBMonth*float64(dt)/float64(Period) +
+		float64(u.Served)/1e9*p.ServedGB +
+		cpu.Hours()*p.CoreHour
+}
+
+// Msat is the price of u in millisats at btcUSD, as a float so callers can
+// carry the fraction: a trickle of small use adds up instead of rounding away
+// every flush.
+func (p Prices) Msat(u Usage, storedBytes int64, dt time.Duration, btcUSD float64) float64 {
+	if btcUSD <= 0 {
+		return 0
+	}
+	return p.USD(u, storedBytes, dt) * p.Markup / btcUSD * MsatPerBTC
 }
 
 // Days sums amounts per UTC day; Sum covers the trailing Period.
@@ -68,6 +109,18 @@ func (d Days) Add(t time.Time, msat int64) { d[day(t)] += msat }
 func (d Days) Sum(now time.Time) int64 {
 	var s int64
 	from := day(now.Add(-Period))
+	for k, v := range d {
+		if k > from {
+			s += v
+		}
+	}
+	return s
+}
+
+// SumSince sums the days that start within d before now.
+func (d Days) SumSince(now time.Time, span time.Duration) int64 {
+	var s int64
+	from := day(now.Add(-span))
 	for k, v := range d {
 		if k > from {
 			s += v
@@ -91,6 +144,22 @@ type Account struct {
 	Payments Days  `json:"payments,omitempty"` // credited per day
 	Drawn    Days  `json:"drawn,omitempty"`    // T2 use paid by sponsors, per day
 	Spent    int64 `json:"spent_msat"`         // own use, all time
+	Used     Days  `json:"used,omitempty"`     // own use per day, for the burn rate
+	// StoredBytes is what the key's uploads keep stored, billed by the month.
+	StoredBytes int64 `json:"stored_bytes,omitempty"`
+	// Warned is the last balance warning sent ("low" or "out"); a payment
+	// clears it, so each warning goes out once per crossing.
+	Warned string `json:"warned,omitempty"`
+}
+
+// DaysLeft is how long the balance lasts at the last week's spend; +Inf with
+// no spend.
+func (a Account) DaysLeft(now time.Time) float64 {
+	week := a.Used.SumSince(now, 7*24*time.Hour)
+	if week <= 0 {
+		return math.Inf(1)
+	}
+	return float64(a.Balance) / (float64(week) / 7)
 }
 
 // Sponsors is the trust job's output: for each T2 key, the sats per period
@@ -129,6 +198,15 @@ func LoadSponsors(path string) (Sponsors, error) {
 type Ledger struct {
 	Prices Prices
 	Now    func() time.Time
+	// BTCUSD is the current BTC price in USD; a flush with no price (0)
+	// keeps the use metered for the next one.
+	BTCUSD func() float64
+	// LowDays: a T1 balance that lasts less than this at the last week's
+	// spend gets a "low" warning.
+	LowDays float64
+	// Warn, when set, is called after a flush for each key that crossed into
+	// "low" or "out" ("out": its balance ran out). It runs without the lock.
+	Warn func(pk nostr.PubKey, state string, a Account)
 
 	saveMu   sync.Mutex
 	mu       sync.Mutex
@@ -137,6 +215,7 @@ type Ledger struct {
 	t2       map[nostr.PubKey]bool // keys the member file lists as t2
 	meter    map[nostr.PubKey]*Usage
 	carry    map[nostr.PubKey]int64 // sub-millisat remainders, in millionths
+	accrued  time.Time              // storage is billed up to here
 	dirty    bool
 }
 
@@ -144,6 +223,8 @@ func NewLedger(p Prices) *Ledger {
 	return &Ledger{
 		Prices:   p,
 		Now:      time.Now,
+		BTCUSD:   func() float64 { return 0 },
+		LowDays:  7,
 		accounts: map[nostr.PubKey]*Account{},
 		sponsors: Sponsors{},
 		t2:       map[nostr.PubKey]bool{},
@@ -208,9 +289,13 @@ func (l *Ledger) Use(pk nostr.PubKey, u Usage) {
 	l.mu.Unlock()
 }
 
-func (l *Ledger) Stored(pk nostr.PubKey, bytes int) { l.Use(pk, Usage{Stored: int64(bytes)}) }
-func (l *Ledger) Served(pk nostr.PubKey, bytes int) { l.Use(pk, Usage{Served: int64(bytes)}) }
-func (l *Ledger) Queried(pk nostr.PubKey)           { l.Use(pk, Usage{Queries: 1}) }
+func (l *Ledger) Stored(pk nostr.PubKey, bytes int)   { l.Use(pk, Usage{Stored: int64(bytes)}) }
+func (l *Ledger) Unstored(pk nostr.PubKey, bytes int) { l.Use(pk, Usage{Unstored: int64(bytes)}) }
+func (l *Ledger) Served(pk nostr.PubKey, bytes int)   { l.Use(pk, Usage{Served: int64(bytes)}) }
+func (l *Ledger) Connected(pk nostr.PubKey)           { l.Use(pk, Usage{Conns: 1}) }
+func (l *Ledger) Queried(pk nostr.PubKey, work time.Duration) {
+	l.Use(pk, Usage{Queries: 1, Work: work})
+}
 
 // Credit adds a payment. Phase 4 calls it when an invoice settles.
 func (l *Ledger) Credit(pk nostr.PubKey, msat int64) {
@@ -219,6 +304,9 @@ func (l *Ledger) Credit(pk nostr.PubKey, msat int64) {
 	a := l.accountLocked(pk)
 	a.Balance += msat
 	a.Payments.Add(l.Now(), msat)
+	if msat > 0 {
+		a.Warned = ""
+	}
 	l.dirty = true
 }
 
@@ -234,6 +322,9 @@ func (l *Ledger) accountLocked(pk nostr.PubKey) *Account {
 	if a.Drawn == nil {
 		a.Drawn = Days{}
 	}
+	if a.Used == nil {
+		a.Used = Days{}
+	}
 	return a
 }
 
@@ -246,22 +337,61 @@ type Charge struct {
 	Unpaid int64                  // what nobody could pay (allowance or balances ran out)
 }
 
-// Flush prices the meter and debits it. A T1 balance may end below zero by
-// one flush's use; a T2 draw stops at its allowance and the rest goes unpaid.
-// Either way the key is T3 at its next AUTH.
+// Flush prices the meter and the storage kept since the last flush, and
+// debits it. A T1 balance may end below zero by one flush's use; a T2 draw
+// stops at its allowance and the rest goes unpaid. Either way the key is T3
+// at its next AUTH. With no BTC price, nothing is debited and the use waits
+// for the next flush.
 func (l *Ledger) Flush() []Charge {
+	btc := l.BTCUSD()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	now := l.Now()
+	if btc <= 0 {
+		l.mu.Unlock()
+		return nil
+	}
+	if l.accrued.IsZero() {
+		l.accrued = now // storage before the first priced flush is not billed
+	}
+	dt := max(now.Sub(l.accrued), 0)
+	l.accrued = now
+	keys := map[nostr.PubKey]bool{}
+	for pk := range l.meter {
+		keys[pk] = true
+	}
+	for pk, a := range l.accounts {
+		if a.StoredBytes > 0 {
+			keys[pk] = true
+		}
+	}
+	type warning struct {
+		pk    nostr.PubKey
+		state string
+		a     Account
+	}
+	var warn []warning
 	var out []Charge
-	for _, pk := range slices.SortedFunc(maps.Keys(l.meter), comparePK) {
-		u := *l.meter[pk]
-		delete(l.meter, pk)
-		msat, rest := l.Prices.Cost(u, l.carry[pk])
-		if rest == 0 {
-			delete(l.carry, pk)
-		} else {
+	for _, pk := range slices.SortedFunc(maps.Keys(keys), comparePK) {
+		var u Usage
+		if m := l.meter[pk]; m != nil {
+			u = *m
+			delete(l.meter, pk)
+		}
+		var stored int64
+		if u.Stored != 0 || u.Unstored != 0 {
+			a := l.accountLocked(pk)
+			a.StoredBytes = max(a.StoredBytes+u.Stored-u.Unstored, 0)
+			l.dirty = true
+		}
+		if a := l.accounts[pk]; a != nil {
+			stored = a.StoredBytes
+		}
+		micro := int64(math.Round(l.Prices.Msat(u, stored, dt, btc)*1e6)) + l.carry[pk]
+		msat := micro / 1e6
+		if rest := micro % 1e6; rest != 0 {
 			l.carry[pk] = rest
+		} else {
+			delete(l.carry, pk)
 		}
 		if msat == 0 {
 			continue
@@ -271,13 +401,38 @@ func (l *Ledger) Flush() []Charge {
 		if a := l.accounts[pk]; a != nil && a.Balance > 0 {
 			a.Balance -= msat
 			a.Spent += msat
+			a.Used.Add(now, msat)
 			c.Paid[pk] = msat
+			if st := l.warnStateLocked(a, now); st != "" && st != a.Warned {
+				a.Warned = st
+				warn = append(warn, warning{pk, st, l.copyLocked(a)})
+			}
 		} else {
 			c.Unpaid = msat - l.drawLocked(pk, msat, now, c.Paid)
 		}
 		out = append(out, c)
 	}
+	l.mu.Unlock()
+	if l.Warn != nil {
+		for _, w := range warn {
+			l.Warn(w.pk, w.state, w.a)
+		}
+	}
 	return out
+}
+
+// warnStateLocked is "out" for a spent balance, "low" for one that lasts less
+// than LowDays, else "". "out" is not downgraded to "low" until a payment.
+func (l *Ledger) warnStateLocked(a *Account, now time.Time) string {
+	switch {
+	case a.Balance <= 0:
+		return "out"
+	case a.Warned == "out":
+		return "out"
+	case a.DaysLeft(now) < l.LowDays:
+		return "low"
+	}
+	return ""
 }
 
 // drawLocked debits up to msat of pk's T2 use from its sponsors that can pay,
@@ -323,9 +478,13 @@ func (l *Ledger) Account(pk nostr.PubKey) (Account, bool) {
 	if a == nil {
 		return Account{}, false
 	}
+	return l.copyLocked(a), true
+}
+
+func (l *Ledger) copyLocked(a *Account) Account {
 	c := *a
-	c.Payments, c.Drawn = maps.Clone(a.Payments), maps.Clone(a.Drawn)
-	return c, true
+	c.Payments, c.Drawn, c.Used = maps.Clone(a.Payments), maps.Clone(a.Drawn), maps.Clone(a.Used)
+	return c
 }
 
 // Paid is what pk paid in the trailing period, for the trust job's pools.
@@ -352,9 +511,8 @@ func (l *Ledger) Save(path string) error {
 	for pk, a := range l.accounts {
 		a.Payments.prune(now)
 		a.Drawn.prune(now)
-		c := *a
-		c.Payments, c.Drawn = maps.Clone(a.Payments), maps.Clone(a.Drawn) // encoded after unlock
-		m[pk.Hex()] = savedAccount{c, a.Payments.Sum(now)}
+		a.Used.prune(now)
+		m[pk.Hex()] = savedAccount{l.copyLocked(a), a.Payments.Sum(now)} // maps cloned: encoded after unlock
 	}
 	l.dirty = false
 	l.mu.Unlock()
@@ -432,4 +590,13 @@ func comparePK(a, b nostr.PubKey) int {
 		}
 	}
 	return 0
+}
+
+// Known reports whether pk ever paid, so it may top up while new signups
+// are closed.
+func (l *Ledger) Known(pk nostr.PubKey) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.accounts[pk]
+	return a != nil && (a.Balance != 0 || a.Spent > 0 || len(a.Payments) > 0)
 }

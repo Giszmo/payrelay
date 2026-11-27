@@ -70,7 +70,7 @@ func (iv *Inviter) Text(pk nostr.PubKey) string {
 		}
 	}
 	if iv.JoinURL != "" {
-		lines = append(lines, "Prices and plans: "+iv.JoinURL)
+		lines = append(lines, "Prices and plans: "+iv.JoinURL+"?npub="+nip19.EncodeNpub(pk))
 	}
 	lines = append(lines, "If you do not use this relay, remove it from your relay list.")
 	return strings.Join(lines, "\n")

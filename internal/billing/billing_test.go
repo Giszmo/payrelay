@@ -15,16 +15,22 @@ func key() nostr.PubKey { return nostr.GetPublicKey(nostr.Generate()) }
 
 func newTestLedger() (*Ledger, *time.Time) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	l := NewLedger(Prices{StoredPerMB: 20_000, ServedPerMB: 2_000, PerQuery: 10})
+	l := NewLedger(testPrices())
 	l.Now = func() time.Time { return now }
+	l.BTCUSD = func() float64 { return 100_000 } // $1 = 1e6 msat
 	return l, &now
 }
 
+// testPrices: 2000 msat per MB served, 10 msat per query, 1 msat per ms of
+// work, 20000 msat per MB stored for a period.
+func testPrices() Prices {
+	return Prices{StoredMBMonth: 0.02, ServedGB: 2, CoreHour: 3.6, QueryCPU: 10 * time.Millisecond, Markup: 1}
+}
+
 func TestCostCarriesFractions(t *testing.T) {
-	p := Prices{ServedPerMB: 2_000}
-	// 100 bytes at 2000 msat/MB is 0.2 msat: nothing yet, 200000 millionths carried
-	if msat, rest := p.Cost(Usage{Served: 100}, 0); msat != 0 || rest != 200_000 {
-		t.Fatalf("got %d msat, rest %d", msat, rest)
+	// 100 bytes at 2000 msat/MB is 0.2 msat
+	if f := testPrices().Msat(Usage{Served: 100}, 0, 0, 100_000); f < 0.1999 || f > 0.2001 {
+		t.Fatalf("got %v msat", f)
 	}
 	l, _ := newTestLedger()
 	pk := key()
@@ -48,9 +54,9 @@ func TestT1PaysOwnUseAndLapses(t *testing.T) {
 	if l.Tier(pk) != gate.T1 {
 		t.Fatal("a payment does not make T1 at once")
 	}
-	l.Queried(pk) // 10
-	l.Stored(pk, 1_000_000)
-	cs := l.Flush() // 10 + 20000
+	l.Queried(pk, 0)         // 10
+	l.Served(pk, 10_000_000) // 20000
+	cs := l.Flush()
 	if len(cs) != 1 || cs[0].Msat != 20_010 || cs[0].Paid[pk] != 20_010 || cs[0].Unpaid != 0 {
 		t.Fatalf("charges %+v", cs)
 	}
@@ -62,7 +68,7 @@ func TestT1PaysOwnUseAndLapses(t *testing.T) {
 		t.Fatal("overdrawn key still T1")
 	}
 	// once overdrawn, its use is not debited further
-	l.Queried(pk)
+	l.Queried(pk, 0)
 	cs = l.Flush()
 	if cs[0].Unpaid != 10 {
 		t.Fatalf("overdrawn use: %+v", cs[0])
@@ -112,7 +118,7 @@ func TestT2LapsesWhenSponsorsAreBroke(t *testing.T) {
 	l.Credit(alice, 5)
 	l.Credit(bob, 100_000)
 	l.SetMembers([]nostr.PubKey{f}, Sponsors{f: {alice: 20, bob: 10}})
-	l.Queried(alice) // 10 msat: alice is overdrawn
+	l.Queried(alice, 0) // 10 msat: alice is overdrawn
 	l.Flush()
 	// only bob's 10 sats remain, and only bob pays
 	l.Use(f, Usage{Queries: 2000}) // 20000 msat
@@ -120,7 +126,7 @@ func TestT2LapsesWhenSponsorsAreBroke(t *testing.T) {
 	if cs[0].Paid[bob] != 10_000 || cs[0].Paid[alice] != 0 || cs[0].Unpaid != 10_000 {
 		t.Fatalf("draw with alice broke: %+v", cs[0])
 	}
-	l.Queried(bob)
+	l.Queried(bob, 0)
 	l.Credit(bob, -100_000+10_000+10) // bob at 0 after this flush
 	l.Flush()
 	if l.Tier(f) != gate.T3 {
@@ -178,7 +184,7 @@ func TestInviterWording(t *testing.T) {
 		t.Fatalf("repeat within Every: %q", s)
 	}
 	l.Credit(lapsed, 1)
-	l.Queried(lapsed)
+	l.Queried(lapsed, 0)
 	l.Flush()
 	if s := iv.Text(lapsed); !strings.Contains(s, "has run out") {
 		t.Fatalf("lapsed: %q", s)
@@ -209,7 +215,7 @@ func TestSponsorNotOverdrawn(t *testing.T) {
 	alice, f := key(), key()
 	l.Credit(alice, 1)
 	l.SetMembers([]nostr.PubKey{f}, Sponsors{f: {alice: 200}})
-	l.Stored(f, 5_000_000) // 100000 msat
+	l.Served(f, 50_000_000) // 100000 msat
 	cs := l.Flush()
 	if cs[0].Paid[alice] != 1 || cs[0].Unpaid != 99_999 {
 		t.Fatalf("%+v", cs[0])
@@ -231,13 +237,13 @@ func TestSaveConcurrentWithFlush(t *testing.T) {
 	go func() {
 		defer close(done)
 		for time.Now().Before(stop) {
-			l.Queried(f)
+			l.Queried(f, 0)
 			l.Flush()
 			l.Credit(alice, 1)
 		}
 	}()
 	for time.Now().Before(stop) {
-		l.Queried(f)
+		l.Queried(f, 0)
 		l.Flush() // keeps the ledger dirty so every Save encodes
 		if err := l.Save(path); err != nil {
 			t.Fatal(err)
@@ -261,4 +267,108 @@ func TestSaveWaitsForSaveInFlight(t *testing.T) {
 	}
 	l.saveMu.Unlock()
 	<-got
+}
+
+func TestStorageIsBilledByTheMonth(t *testing.T) {
+	l, now := newTestLedger()
+	pk := key()
+	l.Credit(pk, 1e9)
+	l.Flush() // starts the storage clock
+	l.Stored(pk, 2_000_000)
+	l.Flush() // no time has passed: nothing yet
+	*now = now.Add(Period / 2)
+	cs := l.Flush() // 2 MB for half a period at 20000 msat per MB-period
+	if len(cs) != 1 || cs[0].Msat != 20_000 {
+		t.Fatalf("half a period of 2 MB: %+v", cs)
+	}
+	// deleting half of it halves the rate; it never goes below zero
+	l.Unstored(pk, 1_000_000)
+	l.Flush()
+	*now = now.Add(Period / 2)
+	if cs := l.Flush(); cs[0].Msat != 10_000 {
+		t.Fatalf("after deleting half: %+v", cs)
+	}
+	l.Unstored(pk, 5_000_000)
+	l.Flush()
+	if a, _ := l.Account(pk); a.StoredBytes != 0 {
+		t.Fatalf("stored bytes %d", a.StoredBytes)
+	}
+}
+
+func TestQueryWorkIsPriced(t *testing.T) {
+	l, _ := newTestLedger()
+	pk := key()
+	l.Credit(pk, 1e9)
+	l.Queried(pk, 0)                    // 10 msat base
+	l.Queried(pk, 250*time.Millisecond) // 10 + 250
+	if cs := l.Flush(); cs[0].Msat != 270 {
+		t.Fatalf("%+v", cs)
+	}
+}
+
+func TestNoPriceKeepsTheMeter(t *testing.T) {
+	l, _ := newTestLedger()
+	pk := key()
+	l.Credit(pk, 1e9)
+	price := 0.0
+	l.BTCUSD = func() float64 { return price }
+	l.Queried(pk, 0)
+	if cs := l.Flush(); len(cs) != 0 {
+		t.Fatalf("billed with no price: %+v", cs)
+	}
+	price = 100_000
+	if cs := l.Flush(); len(cs) != 1 || cs[0].Msat != 10 {
+		t.Fatalf("use lost across a flush without a price: %+v", cs)
+	}
+}
+
+func TestBalanceWarningsOncePerCrossing(t *testing.T) {
+	l, now := newTestLedger()
+	pk := key()
+	var got []string
+	l.Warn = func(_ nostr.PubKey, state string, _ Account) { got = append(got, state) }
+	l.Credit(pk, 100_000)
+	spend := func(msat int64) { l.Use(pk, Usage{Queries: msat / 10}); l.Flush() }
+	spend(1000) // 99k left at 1k a week: years
+	if len(got) != 0 {
+		t.Fatalf("warned early: %v", got)
+	}
+	spend(30_000) // 69k left at 31k a week: ~15 days
+	spend(20_000) // 49k left at 51k a week: < 7 days
+	if len(got) != 1 || got[0] != "low" {
+		t.Fatalf("low: %v", got)
+	}
+	spend(10_000)
+	if len(got) != 1 {
+		t.Fatalf("low warned twice: %v", got)
+	}
+	spend(50_000) // overdrawn
+	if len(got) != 2 || got[1] != "out" {
+		t.Fatalf("out: %v", got)
+	}
+	// a payment clears the warning, so the next crossing is told again
+	*now = now.Add(time.Hour)
+	l.Credit(pk, 20_000) // 9k
+	spend(10_000)
+	if len(got) != 3 || got[2] != "out" {
+		t.Fatalf("after a top-up: %v", got)
+	}
+}
+
+// Leo's rule: a 90th-percentile nostr.wine member pays less here than
+// nostr.wine's one-time 18,888 sats, counted over three years, at the BTC
+// price the defaults were set at (our prices follow USD costs, nostr.wine's is
+// in sats); and price follows use.
+func TestDefaultPricesUndercutWine(t *testing.T) {
+	p := DefaultPrices()
+	ps := Profiles()
+	for _, btc := range []float64{59_809} {
+		p90 := p.MonthSats(ps[1], btc)
+		if 36*p90 >= 18_888 {
+			t.Errorf("at $%.0f a p90 member pays %.0f sats/month, %.0f over 3 years", btc, p90, 36*p90)
+		}
+		if med := p.MonthSats(ps[0], btc); med >= p90 || med <= 0 {
+			t.Errorf("median %.1f vs p90 %.1f", med, p90)
+		}
+	}
 }

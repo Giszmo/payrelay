@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pay</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1b1b1f; --muted: #6b6b76; --line: #d9d9e0; --accent: #7a3cff; --bg: #fafafc; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #ececf1; --muted: #9a9aa6; --line: #33333d; --bg: #141418; } }
+  body { font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); margin: 0; }
+  main { max-width: 34rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1.05rem; margin: 2rem 0 .5rem; }
+  p, li { color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td, th { padding: .35rem 0; border-bottom: 1px solid var(--line); text-align: left; }
+  td:last-child, th:last-child { text-align: right; }
+  label { display: block; margin: .75rem 0 .25rem; }
+  input[type=text], input[type=number], input[type=email] { width: 100%; box-sizing: border-box; padding: .55rem .65rem; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; }
+  button { font: inherit; padding: .55rem 1rem; border-radius: 8px; border: 0; background: var(--accent); color: white; cursor: pointer; margin-top: .75rem; }
+  button.plain { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+  .row { display: flex; gap: .5rem; align-items: end; }
+  .row > :first-child { flex: 1; }
+  .box { border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin-top: 1rem; }
+  .bolt { word-break: break-all; font: 12px ui-monospace, monospace; color: var(--muted); }
+  .err { color: #d33; }
+  .ok { color: #1a8f4c; }
+  img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto; image-rendering: pixelated; background: white; }
+  .radio label { display: flex; gap: .5rem; align-items: center; margin: .35rem 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Pay-first relay</h1>
+  <p>Members prepay a balance in sats and pay for what they use: what they keep stored, what they download, and the work their queries take. The people they follow get sponsored access. Others can read while the relay is not busy.</p>
+
+  <h2>Prices</h2>
+  <table id="prices"><tr><td>Loading…</td><td></td></tr></table>
+  <p id="examples"></p>
+
+  <h2>Top up</h2>
+  <div class="row">
+    <div><label for="key">Your npub</label><input id="key" type="text" placeholder="npub1…" autocomplete="off"></div>
+    <button class="plain" id="usekey" type="button" hidden>Use my extension</button>
+  </div>
+  <label for="sats">Amount (sats)</label>
+  <input id="sats" type="number" min="1" step="1">
+  <button id="payBtn" type="button">Get invoice</button>
+  <p class="err" id="payErr"></p>
+  <div class="box" id="invoice" hidden>
+    <img class="qr" id="qr" alt="Lightning invoice QR code">
+    <p><a id="walletLink" href="#">Open in wallet</a> · <a href="#" id="copy">Copy invoice</a></p>
+    <p class="bolt" id="bolt"></p>
+    <p id="payState">Waiting for payment…</p>
+  </div>
+
+  <h2>Your account</h2>
+  <p id="acctHint">Sign in with a nostr browser extension (NIP-07) to see your balance and choose how the relay tells you when it runs low.</p>
+  <button id="signin" type="button" class="plain">Sign in</button>
+  <div class="box" id="acct" hidden>
+    <table id="acctTable"></table>
+    <h2>Notifications</h2>
+    <p>Nostr has no reliable direct message, so tell us how to reach you when your balance runs low or runs out.</p>
+    <div class="radio" id="methods">
+      <label><input type="radio" name="m" value="nip17"> Private DM (NIP-17), works in most current clients</label>
+      <label><input type="radio" name="m" value="nip04"> Legacy DM (NIP-04), for older clients</label>
+      <label id="emailOpt"><input type="radio" name="m" value="email"> Email</label>
+      <label><input type="radio" name="m" value="none"> Don't notify me</label>
+    </div>
+    <div id="emailBox" hidden><label for="email">Email address</label><input id="email" type="email"></div>
+    <button id="saveNotify" type="button">Save</button>
+    <p id="notifyState"></p>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let prices = null, pollTimer = null;
+
+function fmt(n, d = 2) { return Number(n).toLocaleString(undefined, { maximumFractionDigits: d }); }
+
+async function loadPrices() {
+  const r = await fetch('/api/prices');
+  prices = await r.json();
+  document.title = 'Pay · ' + prices.relay;
+  $('title').textContent = prices.relay;
+  if (!prices.btc_usd) {
+    $('prices').innerHTML = '<tr><td>Prices are unavailable until the relay knows the BTC price.</td><td></td></tr>';
+  } else {
+    const rows = [
+      ['Storage, per MB per month', fmt(prices.sats_per_mb_month, 3) + ' sats'],
+      ['Download, per GB', fmt(prices.sats_per_gb_served, 2) + ' sats'],
+      ['Query and connection work, per CPU second', fmt(prices.sats_per_cpu_sec, 4) + ' sats'],
+    ];
+    $('prices').innerHTML = rows.map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join('');
+    $('examples').textContent = 'A month for nostr users we measured: ' + prices.examples.map(e => `${e.name} ${fmt(e.month_sats, 0)} sats (${fmt(e.stored_mb, 1)} MB stored, ${fmt(e.served_mb, 0)} MB downloaded)`).join('; ') + '.';
+  }
+  $('sats').value = prices.default_topup_sats;
+  $('sats').min = prices.min_sats;
+  if (prices.max_sats) $('sats').max = prices.max_sats;
+  if (!prices.email) $('emailOpt').hidden = true;
+}
+
+async function getInvoice() {
+  $('payErr').textContent = '';
+  const r = await fetch('/api/invoice', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pubkey: $('key').value.trim(), sats: parseInt($('sats').value, 10) }) });
+  const j = await r.json();
+  if (!r.ok) { $('payErr').textContent = j.error; return; }
+  $('invoice').hidden = false;
+  $('qr').src = '/api/invoice/' + j.hash + '/qr.png';
+  $('bolt').textContent = j.bolt11;
+  $('walletLink').href = 'lightning:' + j.bolt11;
+  $('payState').textContent = 'Waiting for payment…';
+  $('payState').className = '';
+  clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    const s = await (await fetch('/api/invoice/' + j.hash)).json();
+    if (s.paid) {
+      clearInterval(pollTimer);
+      $('payState').textContent = `Paid. ${fmt(j.sats, 0)} sats are on your balance.` + (window.nostr ? ' Sign in below to choose how we tell you when it runs low.' : '');
+      $('payState').className = 'ok';
+      if (window.nostr) $('signin').scrollIntoView({ behavior: 'smooth' });
+    } else if (Date.now() > Date.parse(s.expires)) {
+      clearInterval(pollTimer);
+      $('payState').textContent = 'This invoice expired. Get a new one.';
+    }
+  }, 2000);
+}
+
+async function sha256hex(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function authed(method, path, body) {
+  const tags = [['u', location.origin + path], ['method', method]];
+  if (body) tags.push(['payload', await sha256hex(body)]);
+  const ev = await window.nostr.signEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), tags, content: '' });
+  const r = await fetch(path, { method, body, headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(ev)), 'Content-Type': 'application/json' } });
+  return [r, await r.json()];
+}
+
+async function signin() {
+  if (!window.nostr) { $('acctHint').textContent = 'No nostr extension found. Install one (Alby, nos2x, Keys.band…) and reload.'; return; }
+  const [r, a] = await authed('GET', '/api/account');
+  if (!r.ok) { $('acctHint').textContent = a.error; return; }
+  $('acct').hidden = false;
+  $('signin').hidden = true;
+  const days = a.days_left < 0 ? 'no use this week' : fmt(a.days_left, 1) + ' days at this week’s use';
+  $('acctTable').innerHTML = [
+    ['Tier', a.tier.toUpperCase()], ['Balance', fmt(a.balance_sats, 0) + ' sats'], ['Lasts', days],
+    ['Spent, last 30 days', fmt(a.spent_30d, 1) + ' sats'], ['Stored', fmt(a.stored_mb, 2) + ' MB'],
+  ].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+  const m = a.notify.method || 'none';
+  document.querySelector(`input[name=m][value=${m}]`).checked = true;
+  $('email').value = a.notify.email || '';
+  $('emailBox').hidden = m !== 'email';
+  if (!$('key').value) $('key').value = a.pubkey;
+}
+
+async function saveNotify() {
+  const method = document.querySelector('input[name=m]:checked')?.value || 'none';
+  const body = JSON.stringify({ method, email: method === 'email' ? $('email').value.trim() : '' });
+  const [r, j] = await authed('PUT', '/api/notify', body);
+  $('notifyState').textContent = r.ok ? 'Saved.' : j.error;
+  $('notifyState').className = r.ok ? 'ok' : 'err';
+}
+
+document.querySelectorAll('input[name=m]').forEach(el => el.addEventListener('change', () => {
+  $('emailBox').hidden = document.querySelector('input[name=m]:checked').value !== 'email';
+}));
+$('payBtn').onclick = getInvoice;
+$('signin').onclick = signin;
+$('saveNotify').onclick = saveNotify;
+$('copy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('bolt').textContent); };
+$('usekey').onclick = async () => { $('key').value = await window.nostr.getPublicKey(); };
+setTimeout(() => { if (window.nostr) $('usekey').hidden = false; }, 300);
+const q = new URLSearchParams(location.search).get('npub');
+if (q) $('key').value = q;
+loadPrices();
+</script>
+</body>
+</html>

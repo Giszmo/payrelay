@@ -1,0 +1,232 @@
+// Package notify reaches members the way each one chose: nostr has no
+// reliable DM, so the relay asks (on its pay page) and keeps the answer.
+// Methods: NIP-17 DM, NIP-04 DM, email, or none (the default).
+package notify
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/mail"
+	"net/smtp"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/keyer"
+	"fiatjaf.com/nostr/nip04"
+	"fiatjaf.com/nostr/nip17"
+
+	"github.com/Giszmo/payrelay/internal/billing"
+)
+
+// Pref is how one key wants to be told about its balance.
+type Pref struct {
+	Method string   `json:"method"`           // "nip17", "nip04", "email" or "none"
+	Email  string   `json:"email,omitempty"`  // for "email"
+	Relays []string `json:"relays,omitempty"` // extra relays for DMs, besides the key's own lists
+}
+
+func (p Pref) Validate() error {
+	switch p.Method {
+	case "none", "nip17", "nip04":
+	case "email":
+		if _, err := mail.ParseAddress(p.Email); err != nil || strings.ContainsAny(p.Email, "\r\n") {
+			return fmt.Errorf("invalid email address")
+		}
+	default:
+		return fmt.Errorf("method must be nip17, nip04, email or none")
+	}
+	if len(p.Relays) > 5 {
+		return fmt.Errorf("at most 5 relays")
+	}
+	for _, r := range p.Relays {
+		if !strings.HasPrefix(r, "wss://") || len(r) > 200 {
+			return fmt.Errorf("relays must be wss:// URLs")
+		}
+	}
+	return nil
+}
+
+// SMTP is the mail server for "email".
+type SMTP struct {
+	Addr     string // host:port, STARTTLS when offered
+	User     string
+	Password string
+	From     string
+}
+
+// Notifier keeps the preferences (Path, saved on every change) and sends.
+type Notifier struct {
+	Path  string
+	SK    nostr.SecretKey // the relay's key, signs DMs
+	Mail  *SMTP           // nil: email is not offered
+	Relay string          // display name
+	// Local stores a DM on this relay too, where a member's client already
+	// reads; nil skips it.
+	Local func(nostr.Event)
+	// Lookup relays to find a key's DM relays (kind 10050) and relay list
+	// (kind 10002) on; Fallback when it has neither.
+	Lookup, Fallback []string
+
+	mu    sync.Mutex
+	prefs map[string]Pref
+}
+
+func (n *Notifier) Load() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.prefs = map[string]Pref{}
+	b, err := os.ReadFile(n.Path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, &n.prefs)
+}
+
+func (n *Notifier) Get(pk nostr.PubKey) Pref {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p, ok := n.prefs[pk.Hex()]; ok {
+		return p
+	}
+	return Pref{Method: "none"}
+}
+
+func (n *Notifier) Set(pk nostr.PubKey, p Pref) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if p.Method == "email" && n.Mail == nil {
+		return errors.New("this relay does not send email")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.prefs == nil {
+		n.prefs = map[string]Pref{}
+	}
+	n.prefs[pk.Hex()] = p
+	b, err := json.MarshalIndent(n.prefs, "", " ")
+	if err != nil {
+		return err
+	}
+	return billing.WriteAtomic(n.Path, b)
+}
+
+// Send tells pk text the way it chose, in the background. It logs failures:
+// a notification is best effort, never a reason to stop billing.
+func (n *Notifier) Send(pk nostr.PubKey, subject, text string) {
+	p := n.Get(pk)
+	if p.Method == "none" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		var err error
+		switch p.Method {
+		case "nip17":
+			err = n.dm17(ctx, pk, p, text)
+		case "nip04":
+			err = n.dm04(ctx, pk, p, text)
+		case "email":
+			err = n.email(p.Email, subject, text)
+		}
+		if err != nil {
+			log.Printf("notify %s via %s: %v", pk.Hex(), p.Method, err)
+		} else {
+			log.Printf("notify %s via %s: %s", pk.Hex(), p.Method, subject)
+		}
+	}()
+}
+
+func (n *Notifier) dm17(ctx context.Context, pk nostr.PubKey, p Pref, text string) error {
+	pool := nostr.NewPool()
+	defer pool.Close("done")
+	relays := nip17.GetDMRelays(ctx, pk, pool, n.Lookup)
+	if len(relays) == 0 {
+		relays = n.Fallback
+	}
+	relays = append(relays, p.Relays...)
+	_, wrap, err := nip17.PrepareMessage(ctx, text, nil, keyer.NewPlainKeySigner(n.SK), pk, nil)
+	if err != nil {
+		return err
+	}
+	return n.publish(ctx, pool, relays, wrap)
+}
+
+func (n *Notifier) dm04(ctx context.Context, pk nostr.PubKey, p Pref, text string) error {
+	shared, err := nip04.ComputeSharedSecret(pk, n.SK)
+	if err != nil {
+		return err
+	}
+	ct, err := nip04.Encrypt(text, shared)
+	if err != nil {
+		return err
+	}
+	e := nostr.Event{Kind: 4, CreatedAt: nostr.Now(), Content: ct, Tags: nostr.Tags{{"p", pk.Hex()}}}
+	if err := e.Sign(n.SK); err != nil {
+		return err
+	}
+	pool := nostr.NewPool()
+	defer pool.Close("done")
+	return n.publish(ctx, pool, append(n.readRelays(ctx, pool, pk), p.Relays...), e)
+}
+
+// readRelays are the key's read (inbox) relays from its kind 10002.
+func (n *Notifier) readRelays(ctx context.Context, pool *nostr.Pool, pk nostr.PubKey) []string {
+	var out []string
+	re := pool.QuerySingle(ctx, n.Lookup, nostr.Filter{Kinds: []nostr.Kind{10002}, Authors: []nostr.PubKey{pk}}, nostr.SubscriptionOptions{})
+	if re != nil {
+		for _, t := range re.Tags {
+			if len(t) >= 2 && t[0] == "r" && (len(t) == 2 || t[2] == "read") {
+				out = append(out, t[1])
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = n.Fallback
+	}
+	return out
+}
+
+func (n *Notifier) publish(ctx context.Context, pool *nostr.Pool, relays []string, e nostr.Event) error {
+	if n.Local != nil {
+		n.Local(e)
+	}
+	ok := false
+	for res := range pool.PublishMany(ctx, relays, e) {
+		if res.Error == nil {
+			ok = true
+		}
+	}
+	if !ok && n.Local == nil {
+		return fmt.Errorf("no relay of %v took it", relays)
+	}
+	return nil
+}
+
+func (n *Notifier) email(to, subject, text string) error {
+	if n.Mail == nil {
+		return errors.New("no SMTP server configured")
+	}
+	m := n.Mail
+	host := m.Addr
+	if i := strings.LastIndex(host, ":"); i > 0 {
+		host = host[:i]
+	}
+	var auth smtp.Auth
+	if m.User != "" {
+		auth = smtp.PlainAuth("", m.User, m.Password, host)
+	}
+	msg := "From: " + m.From + "\r\nTo: " + to + "\r\nSubject: " + subject +
+		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + strings.ReplaceAll(text, "\n", "\r\n") + "\r\n"
+	return smtp.SendMail(m.Addr, auth, m.From, []string{to}, []byte(msg))
+}
