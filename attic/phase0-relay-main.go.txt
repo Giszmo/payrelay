@@ -1,0 +1,236 @@
+// Phase 0 gate prototype: khatru relay that serves nothing until a NIP-42
+// AUTH from a pubkey in the in-memory allow set. Everything else is closed.
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"flag"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore/lmdb"
+	"fiatjaf.com/nostr/khatru"
+)
+
+var (
+	addr       = flag.String("addr", ":7447", "listen address")
+	dbPath     = flag.String("db", "/work/carol/payrelay/data", "lmdb path")
+	allowFile  = flag.String("allow", "/work/carol/payrelay/allow.txt", "hex pubkeys, one per line")
+	authWait   = flag.Duration("auth-wait", 3*time.Second, "close connections not admitted within this time")
+	strikesMax = flag.Int("strikes", 20, "ban an IP after this many failed gates per minute (0 = never)")
+	noGate     = flag.Bool("nogate", false, "baseline: plain khatru, no gate")
+	useTLS     = flag.Bool("tls", false, "serve wss with a self-signed ECDSA P-256 cert")
+)
+
+// gate state per connection
+type conn struct {
+	net      net.Conn
+	admitted atomic.Bool
+	timer    *time.Timer
+}
+
+var (
+	allow    atomic.Pointer[map[nostr.PubKey]struct{}]
+	hijacked sync.Map // *http.Request -> net.Conn, filled by the Hijack wrapper
+	conns    sync.Map // *khatru.WebSocket -> *conn
+
+	strikeMu sync.Mutex
+	strikes  = map[string]int{}
+
+	nRejectedConn, nTimeout, nBadAuth, nPreAuthMsg, nAdmitted atomic.Int64
+)
+
+func loadAllow() {
+	m := map[nostr.PubKey]struct{}{}
+	f, err := os.Open(*allowFile)
+	if err == nil {
+		s := bufio.NewScanner(f)
+		for s.Scan() {
+			if pk, err := nostr.PubKeyFromHex(strings.TrimSpace(s.Text())); err == nil {
+				m[pk] = struct{}{}
+			}
+		}
+		f.Close()
+	}
+	allow.Store(&m)
+	log.Printf("allow set: %d pubkeys", len(m))
+}
+
+func strike(ip string) {
+	if *strikesMax == 0 {
+		return
+	}
+	strikeMu.Lock()
+	strikes[ip]++
+	strikeMu.Unlock()
+}
+
+func banned(ip string) bool {
+	if *strikesMax == 0 {
+		return false
+	}
+	strikeMu.Lock()
+	defer strikeMu.Unlock()
+	return strikes[ip] >= *strikesMax
+}
+
+func get(ctx context.Context) *conn {
+	if c, ok := conns.Load(khatru.GetConnection(ctx)); ok {
+		return c.(*conn)
+	}
+	return nil
+}
+
+func drop(ctx context.Context, counter *atomic.Int64) {
+	counter.Add(1)
+	strike(khatru.GetIP(ctx))
+	if c := get(ctx); c != nil && c.net != nil {
+		c.net.Close() // makes khatru's ReadMessage fail, which runs its own cleanup
+	}
+}
+
+func gateFilter(ctx context.Context, _ nostr.Filter) (bool, string) {
+	if c := get(ctx); c != nil && c.admitted.Load() {
+		return false, ""
+	}
+	drop(ctx, &nPreAuthMsg)
+	return true, "auth-required: authenticate first"
+}
+
+func main() {
+	flag.Parse()
+	loadAllow()
+	go func() { // reload allow set and decay strikes
+		for range time.Tick(time.Minute) {
+			loadAllow()
+			strikeMu.Lock()
+			strikes = map[string]int{}
+			strikeMu.Unlock()
+		}
+	}()
+	go func() {
+		for range time.Tick(5 * time.Second) {
+			log.Printf("rejected=%d timeout=%d badauth=%d preauthmsg=%d admitted=%d",
+				nRejectedConn.Load(), nTimeout.Load(), nBadAuth.Load(), nPreAuthMsg.Load(), nAdmitted.Load())
+		}
+	}()
+
+	relay := khatru.NewRelay()
+	relay.Info.Name = "pay-first gate prototype"
+	db := &lmdb.LMDBBackend{Path: *dbPath}
+	os.MkdirAll(db.Path, 0o755)
+	if err := db.Init(); err != nil {
+		log.Fatal(err)
+	}
+	relay.UseEventstore(db, 500)
+
+	if *noGate {
+		goto serve
+	}
+	relay.RejectConnection = func(r *http.Request) bool {
+		if banned(khatru.GetIPFromRequest(r)) {
+			nRejectedConn.Add(1)
+			return true
+		}
+		return false
+	}
+	relay.OnConnect = func(ctx context.Context) {
+		ws := khatru.GetConnection(ctx)
+		c := &conn{}
+		if nc, ok := hijacked.LoadAndDelete(ws.Request); ok {
+			c.net = nc.(net.Conn)
+		}
+		c.timer = time.AfterFunc(*authWait, func() {
+			if !c.admitted.Load() && c.net != nil {
+				nTimeout.Add(1)
+				strike(khatru.GetIPFromRequest(ws.Request))
+				c.net.Close()
+			}
+		})
+		conns.Store(ws, c)
+		khatru.RequestAuth(ctx)
+	}
+	relay.OnDisconnect = func(ctx context.Context) {
+		ws := khatru.GetConnection(ctx)
+		if c, ok := conns.LoadAndDelete(ws); ok {
+			c.(*conn).timer.Stop()
+		}
+	}
+	relay.OnAuth = func(ctx context.Context, pk nostr.PubKey) {
+		c := get(ctx)
+		if c == nil {
+			return
+		}
+		if _, ok := (*allow.Load())[pk]; ok {
+			c.admitted.Store(true)
+			c.timer.Stop()
+			nAdmitted.Add(1)
+			return
+		}
+		drop(ctx, &nBadAuth)
+	}
+	relay.OnRequest = gateFilter
+	relay.OnCount = gateFilter
+	relay.OnEvent = func(ctx context.Context, _ nostr.Event) (bool, string) {
+		if c := get(ctx); c != nil && c.admitted.Load() {
+			return false, ""
+		}
+		drop(ctx, &nPreAuthMsg)
+		return true, "auth-required: authenticate first"
+	}
+
+serve:
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relay.ServeHTTP(hijackRecorder{w, r}, r)
+	})
+	srv := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	log.Printf("listening on %s tls=%v", *addr, *useTLS)
+	if *useTLS {
+		srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{selfSigned()}}
+		log.Fatal(srv.ListenAndServeTLS("", ""))
+	}
+	log.Fatal(srv.ListenAndServe())
+}
+
+// hijackRecorder remembers the raw net.Conn khatru's upgrader takes over, so
+// the gate can close a connection: khatru's WebSocket has no public Close.
+type hijackRecorder struct {
+	http.ResponseWriter
+	r *http.Request
+}
+
+func (h hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	nc, rw, err := h.ResponseWriter.(http.Hijacker).Hijack()
+	if err == nil {
+		hijacked.Store(h.r, nc)
+	}
+	return nc, rw, err
+}
+
+func selfSigned() tls.Certificate {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		DNSNames:     []string{"localhost"},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
