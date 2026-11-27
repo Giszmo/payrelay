@@ -78,6 +78,9 @@ type conn struct {
 	tier     atomic.Int32 // the admitted member's Tier
 	stranger atomic.Bool  // counted in strangerConns
 	since    atomic.Int64 // order the stranger slot was taken in; the newest are shed first
+	graced   atomic.Bool  // refused and given its one short wait to AUTH
+	closed   atomic.Bool  // closed by the gate; khatru's cleanup may lag
+	admit    sync.Mutex   // serializes taking a stranger slot across a REQ burst
 	subs     atomic.Int32 // live listeners
 	pending  atomic.Int32 // filters accepted by onRead whose listener is not added yet
 	timer    *time.Timer
@@ -191,7 +194,7 @@ func (g *Gate) Step(cpu float64) {
 	g.setLimit(limit)
 	var strangers []*conn
 	g.conns.Range(func(_, v any) bool {
-		if c := v.(*conn); c.stranger.Load() {
+		if c := v.(*conn); c.stranger.Load() && !c.admitted.Load() && !c.closed.Load() {
 			strangers = append(strangers, c)
 		}
 		return true
@@ -276,6 +279,7 @@ func (g *Gate) get(ctx context.Context) *conn {
 }
 
 func (g *Gate) close(c *conn) {
+	c.closed.Store(true)
 	if c.net != nil {
 		c.net.Close() // khatru's read loop fails and runs its own cleanup
 	}
@@ -316,8 +320,17 @@ func (g *Gate) onConnect(ctx context.Context) {
 // and closing first would swallow that reply. The connection gets at most
 // strainedAuthWait more to do it, then the AuthWait timer closes it with a strike.
 func (g *Gate) askAuth(c *conn) (bool, string) {
-	c.timer.Reset(min(g.cfg.AuthWait, strainedAuthWait))
+	g.grace(c)
 	return true, "auth-required: relay is busy, members only"
+}
+
+// grace gives a refused non-member one short wait to AUTH. Only the first
+// refusal sets it: resetting on every refusal would let a client that keeps
+// sending hold its connection forever.
+func (g *Gate) grace(c *conn) {
+	if c.graced.CompareAndSwap(false, true) {
+		c.timer.Reset(min(g.cfg.AuthWait, strainedAuthWait))
+	}
 }
 
 const strainedAuthWait = time.Second
@@ -368,20 +381,13 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 	if f.Search != "" {
 		return true, "restricted: search is for members"
 	}
-	// khatru handles each message in its own goroutine, so a client's opening
-	// burst of REQs races here: only the CAS winner counts the connection
-	if c.stranger.CompareAndSwap(false, true) {
-		if g.strangerConns.Add(1) > g.strangerLimit.Load() {
-			g.strangerConns.Add(-1)
-			c.stranger.Store(false)
-			g.Stats.StrangerFull.Add(1)
-			// auth-required, not a flat refusal: a member's client may
-			// authenticate only on hearing it
-			c.timer.Reset(min(g.cfg.AuthWait, strainedAuthWait))
-			return true, "auth-required: relay is full for non-members"
+	if !c.stranger.Load() {
+		if ok, msg := g.takeSlot(c); !ok {
+			return true, msg
 		}
-		c.since.Store(g.strangerSeq.Add(1))
-		c.timer.Stop()
+		if c.admitted.Load() {
+			return false, "" // AUTH won the race: serve it as the member it is
+		}
 	}
 	// reserve the filter's listener slot now; OnListenerAdded fires only after
 	// the stored query, so counting there alone lets a burst past the cap
@@ -394,6 +400,34 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 	}
 	g.Stats.StrangerReads.Add(1)
 	return false, ""
+}
+
+// takeSlot counts c as a stranger if the allotment has room. khatru handles
+// each message in its own goroutine, so a client's opening burst of REQs
+// races here; the mutex makes the rest of the burst wait for the first
+// REQ's answer instead of reading on a slot that answer may yet refuse.
+func (g *Gate) takeSlot(c *conn) (bool, string) {
+	c.admit.Lock()
+	defer c.admit.Unlock()
+	if c.stranger.Load() {
+		return true, ""
+	}
+	if g.strangerConns.Add(1) > g.strangerLimit.Load() {
+		g.strangerConns.Add(-1)
+		g.Stats.StrangerFull.Add(1)
+		// auth-required, not a flat refusal: a member's client may
+		// authenticate only on hearing it
+		g.grace(c)
+		return false, "auth-required: relay is full for non-members"
+	}
+	c.since.Store(g.strangerSeq.Add(1))
+	c.stranger.Store(true)
+	c.timer.Stop()
+	// an AUTH that admitted c meanwhile found no slot to give back
+	if c.admitted.Load() && c.stranger.Swap(false) {
+		g.strangerConns.Add(-1)
+	}
+	return true, ""
 }
 
 // onCount serves members only: a count walks the whole index for its filter,
@@ -471,7 +505,7 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 			}
 			defer g.strangerQ.release()
 			for evt := range q(ctx, f) {
-				if !c.stranger.Load() || !yield(evt) {
+				if c.closed.Load() || !yield(evt) {
 					return // shed mid-query
 				}
 			}

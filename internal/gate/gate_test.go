@@ -418,7 +418,9 @@ func TestStrangerConnCap(t *testing.T) {
 		e.dial().req("a", map[string]any{"kinds": []int{1}})
 	}
 	third := e.dial()
-	third.send("REQ", "a", map[string]any{"kinds": []int{1}})
+	if _, reason := third.req("a", map[string]any{"kinds": []int{1}}); !strings.HasPrefix(reason, "auth-required:") {
+		t.Fatalf("third stranger: %q", reason)
+	}
 	third.closed(time.Second)
 	// members are not counted
 	m := e.dial()
@@ -685,5 +687,106 @@ func TestEmptyMemberFileKeepsSet(t *testing.T) {
 	os.WriteFile(p, nil, 0o644)
 	if _, err := m.Reload(); err == nil || m.Tier(pk) != T1 {
 		t.Fatal("empty file dropped the set")
+	}
+}
+
+// a refused stranger gets one 1 s wait to AUTH; sending more does not extend it
+func TestRefusedStrangerGraceDoesNotExtend(t *testing.T) {
+	cfg := testConfig()
+	cfg.AuthWait = 3 * time.Second
+	cfg.StrangerConns, cfg.StrangerMax = 0, 0
+	e := newEnv(t, cfg, 1)
+	cl := e.dial()
+	gone := make(chan time.Duration, 1)
+	t0 := time.Now()
+	go func() { // a timed-out read breaks a gorilla conn, so read in the background
+		for {
+			if _, err := cl.tryRead(5 * time.Second); err != nil {
+				gone <- time.Since(t0)
+				return
+			}
+		}
+	}()
+	for i := 0; ; i++ {
+		select {
+		case d := <-gone:
+			if d < 900*time.Millisecond || d > 1600*time.Millisecond {
+				t.Fatalf("closed after %v, want about 1 s", d)
+			}
+			return
+		case <-time.After(300 * time.Millisecond):
+			if time.Since(t0) > 2500*time.Millisecond {
+				t.Fatal("a stranger kept its connection by resending")
+			}
+			b, _ := json.Marshal([]any{"REQ", fmt.Sprint("r", i), map[string]any{"kinds": []int{1}}})
+			cl.c.WriteMessage(websocket.TextMessage, b)
+		}
+	}
+}
+
+// no REQ in a burst reads when the allotment has no room
+func TestStrangerBurstWithNoRoom(t *testing.T) {
+	cfg := testConfig()
+	cfg.StrangerConns, cfg.StrangerMax = 0, 0
+	e := newEnv(t, cfg, 3)
+	for round := range 20 {
+		cl := e.dial()
+		for i := range 6 {
+			cl.send("REQ", fmt.Sprint("s", i), map[string]any{"kinds": []int{1}})
+		}
+		for done := 0; done < 6; {
+			switch m := cl.read(); m[0] {
+			case "EVENT", "EOSE":
+				t.Fatalf("round %d: a stranger read with no room: %v", round, m)
+			case "CLOSED":
+				done++
+			}
+		}
+		cl.c.Close()
+	}
+	waitFor(t, "stranger count back to 0", func() bool { return e.gate.StrangerConns() == 0 })
+}
+
+// a member whose AUTH races its first REQ is never counted as a stranger,
+// so strain cannot shed it
+func TestAuthRacingReqIsNotAStranger(t *testing.T) {
+	e := newEnv(t, testConfig(), 2)
+	var members []*client
+	for range 100 {
+		cl := e.dial()
+		ev := nip42.CreateUnsignedAuthEvent(cl.challenge, nostr.GetPublicKey(e.member), cl.url)
+		ev.Sign(e.member)
+		cl.send("AUTH", ev)
+		cl.send("REQ", "a", map[string]any{"kinds": []int{1}})
+		members = append(members, cl)
+	}
+	for _, cl := range members {
+		for ok, eose := false, false; !ok || !eose; {
+			switch m := cl.read(); m[0] {
+			case "OK":
+				ok = true
+			case "EOSE":
+				eose = true
+			}
+		}
+	}
+	waitFor(t, "no strangers", func() bool { return e.gate.StrangerConns() == 0 })
+	e.strain()
+	for _, cl := range members {
+		cl.open()
+	}
+}
+
+// the interleaving above is too narrow to hit over a socket: onAuth runs
+// completely between onRead's admitted check and its slot, so drive it directly
+func TestSlotTakenAfterAuthIsGivenBack(t *testing.T) {
+	e := newEnv(t, testConfig(), 0)
+	c := &conn{timer: time.AfterFunc(time.Hour, func() {})}
+	c.admitted.Store(true) // onAuth found no slot to release
+	if ok, _ := e.gate.takeSlot(c); !ok {
+		t.Fatal("refused")
+	}
+	if c.stranger.Load() || e.gate.StrangerConns() != 0 {
+		t.Fatalf("admitted conn holds a stranger slot (stranger=%v count=%d)", c.stranger.Load(), e.gate.StrangerConns())
 	}
 }

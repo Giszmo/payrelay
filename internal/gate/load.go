@@ -10,10 +10,12 @@ import (
 	"time"
 )
 
-// Load decides whether the relay is strained. While it is, non-members that
-// hold no stranger slot are refused on their first message, unknown-key AUTHs
-// are dropped, and T2 queries queue behind T1. (How many strangers are served
-// is the allotment's job: Gate.Step.) Two signals, either one strains:
+// Load decides whether the relay is strained. While it is, unknown-key AUTHs
+// from connections without a stranger slot are dropped, refused non-members
+// are struck when their short wait to AUTH runs out, non-member writes and
+// COUNTs hear auth-required, and T2 queries queue behind T1. How many
+// strangers are served is the allotment's job (Gate.Step), which sheds them
+// a half per tick rather than all at once. Two signals, either one strains:
 //   - CPU: the process's CPU time over the last interval, as a share of
 //     GOMAXPROCS. This is the main one: a flood saturates the cores long
 //     before goroutines queue for them.

@@ -87,6 +87,7 @@ func main() {
 			load.Force(-1)
 		case "off":
 			load.Force(1)
+			cfg.StrangerConns, cfg.StrangerMax = 0, 0 // no allotment at all
 		case "auto":
 		default:
 			log.Fatalf("-strangers must be auto, on or off")
