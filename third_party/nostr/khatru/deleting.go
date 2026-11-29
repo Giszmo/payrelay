@@ -56,6 +56,9 @@ func (rl *Relay) handleDeleteRequest(ctx context.Context, evt nostr.Event) error
 					Tags:    nostr.TagMap{"d": []string{identifier}},
 					Until:   evt.CreatedAt,
 				}
+				if nostr.Kind(kind).IsReplaceable() {
+					f.Tags = nil // a replaceable kind has no d tag to match
+				}
 			default:
 				continue
 			}

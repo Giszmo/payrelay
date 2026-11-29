@@ -149,6 +149,9 @@ type Gate struct {
 	Stats Stats
 
 	baseLimit int64 // the relay's MaxMessageSize
+	// stored is the store's own query, unmetered and outside the stranger
+	// budget, for the gate's lookups
+	stored func(context.Context, nostr.Filter) iter.Seq[nostr.Event]
 }
 
 // Replacer is the eventstore's replace, which returns what it dropped, and
@@ -260,7 +263,9 @@ func (g *Gate) Install(rl *khatru.Relay) {
 			c.subs.Add(-1)
 		}
 	}
+	rl.AllowDeleting = allowDeleting
 	if q := rl.QueryStored; q != nil {
+		g.stored = q
 		rl.QueryStored = g.wrapQuery(q)
 	}
 	// negentropy sessions hold a full event vector; never offer them to strangers
@@ -648,6 +653,9 @@ func (g *Gate) onEvent(ctx context.Context, e nostr.Event) (bool, string) {
 		return true, "error: unknown connection"
 	}
 	if c.admitted.Load() {
+		if deleted(ctx, g.stored, e) {
+			return true, deletedMsg
+		}
 		// a member republishing a stranger's note keeps it: the store has it
 		// already, so the save is a duplicate and bills nobody; bill it here
 		if g.Lane != nil && g.Lane.Claim(e.ID) {
@@ -662,6 +670,10 @@ func (g *Gate) onEvent(ctx context.Context, e nostr.Event) (bool, string) {
 	if g.Lane != nil && g.members.Tier(e.PubKey) == T3 {
 		if g.load.Strained() || g.strangerLimit.Load() == 0 {
 			g.Lane.Stats.Strained.Add(1) // the lane is the first to close
+		} else if deleted(ctx, g.stored, e) {
+			// looked up only for writes that would be stored, so a stranger's
+			// refused flood costs no store reads
+			return true, deletedMsg
 		} else if ok, msg := g.Lane.Take(e, c.ip, g.members.Tier, time.Now()); ok {
 			return false, ""
 		} else {
