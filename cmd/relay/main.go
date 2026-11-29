@@ -62,6 +62,16 @@ func main() {
 	flag.IntVar(&cfg.StrangerSubs, "stranger-subs", def.StrangerSubs, "max live subscriptions per stranger connection")
 	flag.IntVar(&cfg.StrikesMax, "strikes", def.StrikesMax, "ban an IP after this many drops under strain per minute (0 = never)")
 	flag.StringVar(&cfg.JoinURL, "join-url", "", "where non-members can pay or sign up")
+	flag.Int64Var(&cfg.T1MessageSize, "t1-message-size", def.T1MessageSize, "largest message in bytes from a T1 connection after AUTH (everyone else: 512000)")
+	laneCfg := gate.DefaultLaneConfig()
+	lanePath := flag.String("lane", "lane.json", "stranger notes taken through the write lane (\"\": no lane, strangers are read-only)")
+	flag.IntVar(&laneCfg.MaxChars, "lane-chars", laneCfg.MaxChars, "longest stranger note, in characters")
+	flag.IntVar(&laneCfg.MaxMentions, "lane-mentions", laneCfg.MaxMentions, "most people a stranger note may mention")
+	flag.IntVar(&laneCfg.PerKey, "lane-per-key", laneCfg.PerKey, "stranger notes per key in 24 hours")
+	flag.IntVar(&laneCfg.PerMember, "lane-per-member", laneCfg.PerMember, "stranger notes mentioning one member in 24 hours")
+	flag.IntVar(&laneCfg.PerIP, "lane-per-ip", laneCfg.PerIP, "stranger notes delivered from one IP in 24 hours")
+	flag.IntVar(&laneCfg.Total, "lane-total", laneCfg.Total, "stranger notes from all strangers in 24 hours")
+	flag.DurationVar(&laneCfg.Keep, "lane-keep", laneCfg.Keep, "stranger notes are deleted after this unless their author became a member")
 	var (
 		billingOn   = flag.Bool("billing", true, "tiers from the ledger and metered use; false: the member file alone decides, nothing is billed (benchmarks)")
 		ledgerPath  = flag.String("ledger", "ledger.json", "the ledger, owned by this process: saved every flush and on exit")
@@ -312,6 +322,17 @@ func main() {
 				os.Exit(0)
 			}()
 		}
+		if *lanePath != "" {
+			g.Lane = &gate.Lane{Cfg: laneCfg, Path: *lanePath}
+			if err := g.Lane.Load(); err != nil {
+				log.Fatalf("lane: %v", err)
+			}
+			go func() {
+				for ; ; time.Sleep(time.Hour) {
+					g.Lane.Sweep(time.Now(), members.Tier, db.DeleteEvent)
+				}
+			}()
+		}
 		g.Install(relay)
 		handler = g.Handler(relay)
 		go load.Run(250*time.Millisecond, nil)
@@ -356,12 +377,28 @@ func main() {
 					s.Shed.Load(), s.Dropped.Load(), s.Timeout.Load(), s.Banned.Load(), s.WriteRefused.Load())
 			}
 		}()
+		go func() {
+			for range time.Tick(time.Hour) {
+				if g.Lane == nil {
+					return
+				}
+				l := &g.Lane.Stats
+				log.Printf("lane: accepted=%d refused kind=%d long=%d links=%d tags=%d no-member=%d mentions=%d dup=%d key-cap=%d member-cap=%d ip-cap=%d total-cap=%d strained=%d; swept deleted=%d kept=%d",
+					l.Accepted.Load(), l.Kind.Load(), l.Long.Load(), l.Links.Load(), l.Tags.Load(), l.NoMember.Load(), l.Mentions.Load(), l.Dup.Load(),
+					l.KeyCap.Load(), l.MemberCap.Load(), l.IPCap.Load(), l.TotalCap.Load(), l.Strained.Load(), l.Deleted.Load(), l.Kept.Load())
+			}
+		}()
 
 		relay.Info.Limitation = &nip11.RelayLimitationDocument{
 			AuthRequired:     false, // strangers may read while the relay is calm
 			PaymentRequired:  true,
 			RestrictedWrites: true,
-			DefaultLimit:     cfg.PageSize, // members may ask for more, or -1 for everything, and pay for it
+			DefaultLimit:     cfg.PageSize,              // members may ask for more, or -1 for everything, and pay for it
+			MaxMessageLength: int(relay.MaxMessageSize), // T1 members may send up to -t1-message-size after AUTH
+		}
+		relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH; everyone else up to %d kB.", cfg.T1MessageSize/1_000_000, relay.MaxMessageSize/1000)
+		if g.Lane != nil {
+			relay.Info.Description += fmt.Sprintf(" Non-members may post short replies to members: kind 1, at most %d characters, no links, mentioning a member; they are deleted after %d days.", laneCfg.MaxChars, int(laneCfg.Keep.Hours()/24))
 		}
 		relay.Info.PaymentsURL = cfg.JoinURL
 	}

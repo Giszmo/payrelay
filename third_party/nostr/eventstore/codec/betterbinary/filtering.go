@@ -12,14 +12,19 @@ func TagMatches(evtb []byte, key string, vals []string) bool {
 		matches = append(matches, match)
 	}
 
-	ntags := binary.LittleEndian.Uint16(evtb[137:])
-	var t uint16
-	for t = 0; t < ntags; t++ {
-		offset := int(binary.LittleEndian.Uint16(evtb[139+t*2:]))
-		nitems := evtb[135+offset]
+	// walk the tags in sequence: the stored 16-bit offsets wrap past 64 KB
+	ntags := int(binary.LittleEndian.Uint16(evtb[137:]))
+	curr := 139 + ntags*2
+	for t := 0; t < ntags; t++ {
+		start := curr
+		nitems := int(evtb[curr])
+		curr++
+		for i := 0; i < nitems; i++ {
+			curr += 2 + int(binary.LittleEndian.Uint16(evtb[curr:]))
+		}
 		if nitems >= 2 {
 			for _, match := range matches {
-				if slices.Equal(evtb[135+offset+1:135+offset+1+len(match)], match) {
+				if len(evtb) >= start+1+len(match) && slices.Equal(evtb[start+1:start+1+len(match)], match) {
 					return true
 				}
 			}

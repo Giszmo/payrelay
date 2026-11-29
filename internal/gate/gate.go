@@ -5,7 +5,8 @@
 // AUTH, with T2 queued behind T1 for stored queries while the relay is
 // strained. Everyone else is a stranger (T3): read-only, inside an allotment
 // that Step re-sets from CPU load every tick, so under lasting strain
-// strangers are shed a half at a time down to none. A non-member that finds
+// strangers are shed a half at a time down to none. With a Lane, strangers
+// may also post short replies to members. A non-member that finds
 // no room hears auth-required and is closed shortly after, which is the
 // phase 0 gate.
 package gate
@@ -13,6 +14,7 @@ package gate
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"iter"
 	"net"
 	"net/http"
@@ -54,6 +56,10 @@ type Config struct {
 	// one strike window (0 disables bans). Strikes are only counted for
 	// traffic dropped under strain.
 	StrikesMax int
+	// T1MessageSize is the largest message a T1 connection may send once it
+	// has AUTHed; everyone else keeps the relay's MaxMessageSize. go-nostr
+	// clients read at most 33 MB, so a larger event is unreadable to them.
+	T1MessageSize int64
 	// JoinURL is quoted to non-members whose writes are refused.
 	JoinURL string
 	// TrustedProxies are peer IPs whose right-most X-Forwarded-For entry is
@@ -73,6 +79,7 @@ func DefaultConfig() Config {
 		PageSize:        500,
 		StrangerSubs:    10,
 		StrikesMax:      20,
+		T1MessageSize:   32_000_000,
 	}
 }
 
@@ -93,6 +100,7 @@ type conn struct {
 	subs     atomic.Int32 // live listeners
 	pending  atomic.Int32 // filters accepted by onRead whose listener is not added yet
 	timer    *time.Timer
+	at       time.Time // connected
 }
 
 type keyTier struct {
@@ -127,11 +135,15 @@ type Gate struct {
 	// Payers, when set, remembers who pays for each stored event, so the
 	// same key is relieved when it goes.
 	Payers Payers
+	// Lane, when set, lets strangers post short replies to members.
+	Lane *Lane
 	// Invite, when set, gives the NOTIFY text sent after a non-member's
 	// AUTH is refused ("" sends none).
 	Invite func(pk nostr.PubKey) string
 
 	Stats Stats
+
+	baseLimit int64 // the relay's MaxMessageSize
 }
 
 // Replacer is the eventstore's replace, which returns what it dropped, and
@@ -194,6 +206,7 @@ func New(cfg Config, members Members, load *Load) *Gate {
 // wraps QueryStored.
 func (g *Gate) Install(rl *khatru.Relay) {
 	g.meterDeletes(rl)
+	g.baseLimit = rl.MaxMessageSize
 	rl.RejectConnection = g.rejectConnection
 	rl.OnConnect = g.onConnect
 	rl.OnDisconnect = g.onDisconnect
@@ -201,10 +214,16 @@ func (g *Gate) Install(rl *khatru.Relay) {
 	rl.RejectAuth = g.rejectAuth
 	rl.OnAuthRejected = g.onAuthRejected
 	rl.OnEventSaved = func(ctx context.Context, e nostr.Event) {
+		// by id, not by the connection's state: a member AUTH landing
+		// between the lane check and the save would bill it the note
+		if g.Lane != nil && g.Lane.Saved(e.ID) {
+			return // a stranger's note, paid for by the relay
+		}
+		c := g.get(ctx)
 		if g.Meter == nil {
 			return
 		}
-		if c := g.get(ctx); c != nil && c.admitted.Load() {
+		if c != nil && c.admitted.Load() {
 			if pk := c.pk.Load(); pk != nil {
 				if g.Payers != nil {
 					if err := g.Payers.Set(e.ID, *pk); err != nil {
@@ -224,6 +243,13 @@ func (g *Gate) Install(rl *khatru.Relay) {
 			}
 		}
 		return false
+	}
+	if g.cfg.T1MessageSize > rl.MaxMessageSize {
+		// a client sends its EVENT before AUTH, so a T1's big event first
+		// arrives over the base limit: refuse it with auth-required instead
+		// of closing, and the client AUTHs and sends it again
+		rl.MaxMessageDrain = g.cfg.T1MessageSize
+		rl.OnMessageTooLarge = g.onTooLarge
 	}
 	rl.OnRequest = g.onRead
 	rl.OnCount = g.onCount
@@ -398,7 +424,7 @@ func (g *Gate) drop(c *conn) {
 
 func (g *Gate) onConnect(ctx context.Context) {
 	ws := khatru.GetConnection(ctx)
-	c := &conn{ws: ws, ip: g.ipOf(ws.Request)}
+	c := &conn{ws: ws, ip: g.ipOf(ws.Request), at: time.Now()}
 	if h, ok := g.hijacked.LoadAndDelete(ws.Request); ok {
 		c.net = h.(hijacked).conn
 	}
@@ -407,6 +433,10 @@ func (g *Gate) onConnect(ctx context.Context) {
 		wait = min(wait, strainedAuthWait) // a silent flood holds memory for this long
 	}
 	c.timer = time.AfterFunc(wait, func() {
+		if ws.Receiving() && time.Since(c.at) < maxReceiveWait {
+			c.timer.Reset(wait) // a message still arriving, such as a big event before AUTH
+			return
+		}
 		if !c.admitted.Load() && !c.stranger.Load() {
 			g.Stats.Timeout.Add(1)
 			if g.load.Strained() {
@@ -439,6 +469,10 @@ func (g *Gate) grace(c *conn) {
 
 const strainedAuthWait = time.Second
 
+// maxReceiveWait bounds how long a message still arriving holds off the
+// AUTH timer, so trickling one cannot keep a connection open forever.
+const maxReceiveWait = time.Minute
+
 func (g *Gate) onDisconnect(ctx context.Context) {
 	ws := khatru.GetConnection(ctx)
 	if v, ok := g.conns.LoadAndDelete(ws); ok {
@@ -464,6 +498,13 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 		t = g.members.Tier(pk) // another AUTH on this connection overtook ours
 	}
 	if t != T3 {
+		// a T1 pays for what it stores, so it may send big events; the
+		// limit holds from its next message on
+		if t == T1 && g.cfg.T1MessageSize > g.baseLimit {
+			c.ws.SetReadLimit(g.cfg.T1MessageSize)
+		} else {
+			c.ws.SetReadLimit(g.baseLimit)
+		}
 		c.pk.Store(&pk)
 		c.tier.Store(int32(t))
 		if !c.admitted.Swap(true) {
@@ -593,13 +634,30 @@ func (g *Gate) onCount(ctx context.Context, _ nostr.Filter) (bool, string) {
 	return true, "auth-required: COUNT is for members"
 }
 
-func (g *Gate) onEvent(ctx context.Context, _ nostr.Event) (bool, string) {
+func (g *Gate) onEvent(ctx context.Context, e nostr.Event) (bool, string) {
 	c := g.get(ctx)
 	if c == nil {
 		return true, "error: unknown connection"
 	}
 	if c.admitted.Load() {
 		return false, ""
+	}
+	// a stranger's note goes to the lane, whoever delivers it: the signature
+	// proves its author, and clients send an EVENT before any AUTH and retry
+	// only after an accepted one. A member's note still hears auth-required
+	// below, so it is billed to the member.
+	if g.Lane != nil && g.members.Tier(e.PubKey) == T3 {
+		if g.load.Strained() || g.strangerLimit.Load() == 0 {
+			g.Lane.Stats.Strained.Add(1) // the lane is the first to close
+		} else if ok, msg := g.Lane.Take(e, c.ip, g.members.Tier, time.Now()); ok {
+			return false, ""
+		} else {
+			g.Stats.WriteRefused.Add(1)
+			if g.cfg.JoinURL != "" {
+				msg += "; join at " + g.cfg.JoinURL
+			}
+			return true, msg
+		}
 	}
 	g.Stats.WriteRefused.Add(1)
 	if c.refused.Load() {
@@ -618,6 +676,19 @@ func (g *Gate) onEvent(ctx context.Context, _ nostr.Event) (bool, string) {
 	// no strike: outbox-model clients deliver strangers' replies to our users
 	// here as a matter of course
 	return true, g.restrictedMsg()
+}
+
+func (g *Gate) onTooLarge(ctx context.Context) string {
+	g.Stats.WriteRefused.Add(1)
+	if c := g.get(ctx); c != nil && !c.admitted.Load() && !c.refused.Load() {
+		if _, authed := khatru.GetAuthed(ctx); !authed {
+			if !c.stranger.Load() {
+				c.timer.Reset(g.cfg.AuthWait) // its time to AUTH starts now
+			}
+			return fmt.Sprintf("auth-required: messages over %d kB are for paying members", g.baseLimit/1000)
+		}
+	}
+	return fmt.Sprintf("restricted: messages over %d kB are for paying members", g.baseLimit/1000)
 }
 
 func (g *Gate) restrictedMsg() string {

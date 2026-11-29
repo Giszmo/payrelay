@@ -7,6 +7,12 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
 - **T3** strangers may read while the relay has spare capacity; the stranger
   allotment shrinks to zero when the relay gets busy, so members are never
   crowded out.
+- Strangers may also post short replies to members (the lane): kind 1, at
+  most 280 characters, no links, mentioning a member and at most 2 people,
+  with daily caps per key, per member, per IP and overall. The relay pays
+  for them and deletes them after 7 days unless the author became a member.
+- T1 members may send events up to 32 MB after AUTH; everyone else up to
+  512 kB.
 - Strangers that authenticate (NIP-42) get `OK false` and a `NOTIFY` pay
   invitation, the flow Amethyst shows as a payable dialog.
 - When members alone keep the relay at capacity, new signups close for 24 h
@@ -53,6 +59,11 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-low-days` | 7 | warn members whose balance lasts less than this at last week's use |
 | `-smtp-addr`, `-smtp-user`, `-smtp-password-file`, `-smtp-from` | | offer email notifications |
 | `-stranger-max`, `-strangers` | 20000, `auto` | how many non-members may read, `on`/`off` to force |
+| `-lane` | `lane.json` | stranger notes taken through the lane; `""` turns the lane off |
+| `-lane-chars`, `-lane-mentions` | 280, 2 | the shape of a stranger note |
+| `-lane-per-key`, `-lane-per-member`, `-lane-per-ip`, `-lane-total` | 5, 20, 20, 500 | stranger notes per 24 h |
+| `-lane-keep` | 168h | when stranger notes of authors still not members are deleted |
+| `-t1-message-size` | 32000000 | largest message from a T1 after AUTH (go-nostr clients read at most 33 MB) |
 | `-capacity-cpu`, `-capacity-window`, `-capacity-cooldown` | 90%, 15 min, 24 h | when new signups close |
 | `-trusted-proxies` | | the edge proxy's IPs |
 
@@ -72,6 +83,7 @@ State lives in the working directory (paths are flags):
 | `payers/` | relay | LMDB: which key pays for each stored event, so the same key stops paying when it goes |
 | `notify.json` | relay | how each member wants to be told (contains email addresses) |
 | `capacity.json` | relay | closed-signups state |
+| `lane.json` | relay | stranger notes of the last 7 days: who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
 | `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | T1/T2 member file and sponsor shares; the relay reloads them every minute and on SIGHUP |
 
 - **Stop** with SIGTERM: the relay prices the last minute of use and saves the
@@ -88,7 +100,11 @@ State lives in the working directory (paths are flags):
   asks instead of guessing. Messages: payment received, balance low, balance
   ran out.
 - **Logs** worth watching: `billing:` per flush, `pay: credited`, `capacity:`,
-  `allotment`, and the 5-second `strained=` line with stranger counts.
+  `allotment`, the 5-second `strained=` line with stranger counts, and the
+  hourly `lane:` line: stranger notes accepted, refused by reason, and swept.
+- **Storage format**: events with more than 64 KB of content are stored with
+  a flag in the record's first byte. Relay builds from before 2026-11-29
+  misread them, so rolling back past that needs those records deleted first.
 - **No BTC price**: until the feed answers, nothing is debited and the meter
   keeps counting; a price older than 6 h is dropped. Use `-btc-usd` if the
   relay cannot reach the feed.
@@ -96,7 +112,10 @@ State lives in the working directory (paths are flags):
 ## Clients
 
 - Members must authenticate (NIP-42). Clients do so when told
-  `auth-required:`, which the relay says to unauthenticated writes.
+  `auth-required:`, which the relay says to unauthenticated writes. A message
+  over 512 kB before AUTH is read and dropped with the same answer, so a T1
+  client authenticates and sends its big event again. At most 4 messages
+  over 512 kB are handled at once relay-wide; further ones wait.
 - A non-member's AUTH is answered `OK false` and followed by a `NOTIFY` with
   an invoice and the pay link. Amethyst shows that as a payable dialog.
 - A filter without `limit` gets 500 events. Members may send any larger limit

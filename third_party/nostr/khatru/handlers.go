@@ -144,7 +144,9 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer kill()
 
-		ws.conn.SetReadLimit(rl.MaxMessageSize)
+		// the limit is checked per message by the loop below, so a hook can
+		// raise it for one connection (after AUTH) without racing the reader
+		ws.readLimit.Store(rl.MaxMessageSize)
 		ws.conn.SetReadDeadline(time.Now().Add(rl.PongWait))
 		ws.conn.SetPongHandler(func(string) error {
 			ws.conn.SetReadDeadline(time.Now().Add(rl.PongWait))
@@ -156,7 +158,7 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 		}
 
 		for {
-			typ, msgb, err := ws.conn.ReadMessage()
+			typ, msgb, big, err := ws.readMessage(rl.MaxMessageDrain)
 			if err != nil {
 				if websocket.IsUnexpectedCloseError(
 					err,
@@ -172,6 +174,22 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
+			if big != nil {
+				reason := "invalid: message too large"
+				if rl.OnMessageTooLarge != nil {
+					reason = rl.OnMessageTooLarge(ctx)
+				}
+				if strings.HasPrefix(reason, "auth-required:") {
+					RequestAuth(ctx) // before the OK, as for any auth-required event
+				}
+				if id, err := nostr.IDFromHex(big.id); err == nil {
+					ws.WriteJSON(nostr.OKEnvelope{EventID: id, OK: false, Reason: reason})
+				} else {
+					ws.WriteJSON(nostr.NoticeEnvelope(reason))
+				}
+				continue
+			}
+
 			if typ == websocket.PingMessage {
 				ws.WriteMessage(websocket.PongMessage, nil)
 				continue
@@ -180,7 +198,19 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 			// this is safe because ReadMessage() will always create a new slice
 			message := unsafe.String(unsafe.SliceData(msgb), len(msgb))
 
+			// messages over the base limit (from a connection allowed more)
+			// are held to a few at a time relay-wide: each is parsed in its
+			// own goroutine and costs a few times its size meanwhile
+			var release func()
+			if int64(len(msgb)) > rl.MaxMessageSize {
+				rl.bigMessages <- struct{}{}
+				release = func() { <-rl.bigMessages }
+			}
+
 			go func(message string) {
+				if release != nil {
+					defer release()
+				}
 				envelope, err := nostr.ParseMessage(message)
 				if err != nil {
 					if err == nostr.UnknownLabel && rl.Negentropy {

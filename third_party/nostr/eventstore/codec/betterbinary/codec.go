@@ -9,9 +9,13 @@ import (
 )
 
 const (
-	MaxKind         = math.MaxUint16
-	MaxCreatedAt    = math.MaxUint32
-	MaxContentSize  = math.MaxUint16
+	MaxKind        = math.MaxUint16
+	MaxCreatedAt   = math.MaxUint32
+	MaxContentSize = math.MaxUint32
+	// LongContent in the first byte marks content longer than MaxUint16,
+	// whose length takes 4 bytes instead of 2. Records without it read as
+	// before, but a reader that predates the flag misreads records with it.
+	LongContent     = 1
 	MaxTagCount     = math.MaxUint16
 	MaxTagItemCount = math.MaxUint8
 	MaxTagItemSize  = math.MaxUint16
@@ -32,6 +36,9 @@ func Measure(evt nostr.Event) int {
 
 	// content length and actual content
 	n += 2 + len(evt.Content)
+	if len(evt.Content) > math.MaxUint16 {
+		n += 2
+	}
 
 	return n
 }
@@ -90,11 +97,17 @@ func Marshal(evt nostr.Event, buf []byte) error {
 	binary.LittleEndian.PutUint16(buf[tagBase:], uint16(tagsSectionLength))
 
 	// content
-	if contentLength := len(evt.Content); contentLength > MaxContentSize {
-		return fmt.Errorf("content is too large: %d, max is %d", contentLength, uint16(MaxContentSize))
-	} else {
-		binary.LittleEndian.PutUint16(buf[tagBase+tagsSectionLength:], uint16(contentLength))
+	contentLength := len(evt.Content)
+	if uint64(contentLength) > MaxContentSize {
+		return fmt.Errorf("content is too large: %d, max is %d", contentLength, uint32(MaxContentSize))
 	}
+	if contentLength > math.MaxUint16 {
+		buf[0] = LongContent
+		binary.LittleEndian.PutUint32(buf[tagBase+tagsSectionLength:], uint32(contentLength))
+		copy(buf[tagBase+tagsSectionLength+4:], []byte(evt.Content))
+		return nil
+	}
+	binary.LittleEndian.PutUint16(buf[tagBase+tagsSectionLength:], uint16(contentLength))
 	copy(buf[tagBase+tagsSectionLength+2:], []byte(evt.Content))
 
 	return nil
@@ -113,25 +126,18 @@ func Unmarshal(data []byte, evt *nostr.Event) (err error) {
 	evt.PubKey = nostr.PubKey(data[39:71])
 	evt.Sig = [64]byte(data[71:135])
 
+	// tags are read in sequence from the end of the offset table: the
+	// stored offsets and section length are 16 bits and wrap once the tags
+	// pass 64 KB, which no counting of wraps recovers in every case (a last
+	// tag crossing a boundary, or one tag over 64 KB)
 	const tagbase = 135
-	tagsSectionLength := int(binary.LittleEndian.Uint16(data[tagbase:]))
-	ntags := binary.LittleEndian.Uint16(data[tagbase+2:])
+	ntags := int(binary.LittleEndian.Uint16(data[tagbase+2:]))
 	evt.Tags = make(nostr.Tags, ntags)
-	prevOffset := 0
-	overflows := 0
+	curr := tagbase + 4 + ntags*2
 	for t := range evt.Tags {
-		offset := int(binary.LittleEndian.Uint16(data[tagbase+4+t*2:]))
-		if offset < prevOffset {
-			// we've reached the u16 overflow for the tag offsets, so we do this amazing hack
-			overflows++
-		}
-		prevOffset = offset
-		offset += (1 << 16) * overflows
-
-		nitems := int(data[tagbase+offset])
+		nitems := int(data[curr])
 		tag := make(nostr.Tag, nitems)
-
-		curr := tagbase + offset + 1
+		curr++
 		for i := range tag {
 			length := int(binary.LittleEndian.Uint16(data[curr:]))
 			tag[i] = string(data[curr+2 : curr+2+length])
@@ -139,10 +145,15 @@ func Unmarshal(data []byte, evt *nostr.Event) (err error) {
 		}
 		evt.Tags[t] = tag
 	}
+	contentStart := curr
 
-	tagsSectionLength += (1 << 16) * overflows
-	contentLength := int(binary.LittleEndian.Uint16(data[tagbase+tagsSectionLength:]))
-	evt.Content = string(data[tagbase+tagsSectionLength+2 : tagbase+tagsSectionLength+2+contentLength])
+	if data[0]&LongContent != 0 {
+		contentLength := int(binary.LittleEndian.Uint32(data[contentStart:]))
+		evt.Content = string(data[contentStart+4 : contentStart+4+contentLength])
+		return err
+	}
+	contentLength := int(binary.LittleEndian.Uint16(data[contentStart:]))
+	evt.Content = string(data[contentStart+2 : contentStart+2+contentLength])
 
 	return err
 }

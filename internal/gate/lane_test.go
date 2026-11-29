@@ -1,0 +1,355 @@
+package gate
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/fasthttp/websocket"
+)
+
+func bigNote(sk nostr.SecretKey, size int) nostr.Event {
+	e := nostr.Event{Kind: 1, CreatedAt: nostr.Now(), Content: strings.Repeat("x", size)}
+	e.Sign(sk)
+	return e
+}
+
+// a T1 may send events past khatru's 512 kB once it has AUTHed. Clients
+// send an EVENT before AUTH, so a big one first hears auth-required (the
+// relay reads and drops it), then goes through after AUTH. A T2 or a
+// stranger hears restricted, and the connection stays open.
+func TestT1MaySendBigEvents(t *testing.T) {
+	e := newEnv(t, testConfig(), 0)
+	t2 := nostr.Generate()
+	e.gate.members.(StaticMembers)[nostr.GetPublicKey(t2)] = T2
+
+	cl := e.dial()
+	big := bigNote(e.member, 2_000_000)
+	if ok, msg := cl.publishEvent(big); ok || !strings.HasPrefix(msg, "auth-required:") {
+		t.Fatalf("big event before AUTH: ok=%v %q", ok, msg)
+	}
+	cl.auth(e.member)
+	if ok, msg := cl.publishEvent(big); !ok {
+		t.Fatalf("T1 2 MB event refused: %s", msg)
+	}
+	if n, _ := cl.req("a", map[string]any{"ids": []string{big.ID.Hex()}}); n != 1 {
+		t.Fatalf("2 MB event not stored (%d)", n)
+	}
+
+	for name, sk := range map[string]nostr.SecretKey{"t2": t2, "stranger": nostr.Generate()} {
+		cl := e.dial()
+		if name == "t2" {
+			cl.auth(sk)
+		} else {
+			cl.refusedAuth(sk)
+		}
+		if ok, msg := cl.publishEvent(bigNote(sk, 600_000)); ok || !strings.HasPrefix(msg, "restricted:") {
+			t.Fatalf("%s: 600 kB: ok=%v %q", name, ok, msg)
+		}
+		cl.open() // still connected
+	}
+}
+
+// the T1 limit has its own ceiling
+func TestT1MessageSizeCap(t *testing.T) {
+	cfg := testConfig()
+	cfg.T1MessageSize = 1_000_000
+	e := newEnv(t, cfg, 0)
+	cl := e.dial()
+	cl.auth(e.member)
+	if ok, msg := cl.publishEvent(bigNote(e.member, 900_000)); !ok {
+		t.Fatalf("900 kB refused: %s", msg)
+	}
+	cl.send("EVENT", bigNote(e.member, 1_100_000)) // past the T1 limit, which is also the most the relay reads
+	cl.closed(2 * time.Second)
+}
+
+func laneEnv(t *testing.T) (*env, *Lane) {
+	e := newEnv(t, testConfig(), 0)
+	l := &Lane{Cfg: DefaultLaneConfig(), Path: filepath.Join(t.TempDir(), "lane.json")}
+	e.gate.Lane = l
+	return e, l
+}
+
+func reply(sk nostr.SecretKey, content string, tags ...nostr.Tag) nostr.Event {
+	e := nostr.Event{Kind: 1, CreatedAt: nostr.Now(), Content: content, Tags: tags}
+	e.Sign(sk)
+	return e
+}
+
+func (e *env) pTag() nostr.Tag {
+	return nostr.Tag{"p", nostr.GetPublicKey(e.member).Hex(), "wss://relay.example.com"}
+}
+
+func TestLaneTakesAReplyToAMember(t *testing.T) {
+	e, l := laneEnv(t)
+	m := &testMeter{}
+	e.gate.Meter = m
+	sk := nostr.Generate()
+	cl := e.dial()
+	cl.refusedAuth(sk)
+	ev := reply(sk, "nice post!", nostr.Tag{"e", strings.Repeat("a", 64), "wss://relay.damus.io", "root"}, e.pTag())
+	if ok, msg := cl.publishEvent(ev); !ok {
+		t.Fatalf("reply to a member refused: %s", msg)
+	}
+	waitFor(t, "saved", func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return len(l.notes) == 1 && l.notes[0].Saved
+	})
+	if m.stored.Load() != 0 {
+		t.Fatal("a stranger note was billed to someone")
+	}
+
+	// a week later it is gone unless its author became a member
+	stranger := func(nostr.PubKey) Tier { return T3 }
+	l.Sweep(time.Now().Add(6*24*time.Hour), stranger, e.db.DeleteEvent)
+	if !e.stored(ev.ID) {
+		t.Fatal("deleted before Keep")
+	}
+	l.Sweep(time.Now().Add(8*24*time.Hour), stranger, e.db.DeleteEvent)
+	if e.stored(ev.ID) {
+		t.Fatal("not deleted after Keep")
+	}
+	if len(l.notes) != 0 {
+		t.Fatalf("%d notes left after the sweep", len(l.notes))
+	}
+}
+
+func TestLaneKeepsNotesOfNewMembers(t *testing.T) {
+	e, l := laneEnv(t)
+	sk := nostr.Generate()
+	cl := e.dial()
+	cl.refusedAuth(sk)
+	ev := reply(sk, "hi", e.pTag())
+	if ok, msg := cl.publishEvent(ev); !ok {
+		t.Fatal(msg)
+	}
+	waitFor(t, "saved", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.notes[0].Saved })
+	member := func(nostr.PubKey) Tier { return T1 }
+	l.Sweep(time.Now().Add(8*24*time.Hour), member, e.db.DeleteEvent)
+	if !e.stored(ev.ID) {
+		t.Fatal("deleted a note whose author became a member")
+	}
+}
+
+func (e *env) stored(id nostr.ID) bool {
+	for range e.db.QueryEvents(nostr.Filter{IDs: []nostr.ID{id}}, 1) {
+		return true
+	}
+	return false
+}
+
+func TestLaneRefusals(t *testing.T) {
+	e, _ := laneEnv(t)
+	sk := nostr.Generate()
+	other := nostr.GetPublicKey(nostr.Generate()).Hex()
+	p := e.pTag()
+	cases := []struct {
+		name string
+		ev   nostr.Event
+		want string
+	}{
+		{"no member", reply(sk, "hi", nostr.Tag{"p", other}), "only reply to members"},
+		{"no mention", reply(sk, "hi"), "only reply to members"},
+		{"url", reply(sk, "see https://spam.example", p), "links"},
+		{"bare domain", reply(sk, "buy at spam.shop now", p), "links"},
+		{"www", reply(sk, "www.spam", p), "links"},
+		{"link in a tag", reply(sk, "hi", p, nostr.Tag{"r", "https://spam.example"}), "links"},
+		{"too long", reply(sk, strings.Repeat("é", 281), p), "280 characters"},
+		{"three mentions", reply(sk, "hi", p, nostr.Tag{"p", other}, nostr.Tag{"p", nostr.GetPublicKey(nostr.Generate()).Hex()}), "at most 2"},
+		{"kind 7", func() nostr.Event { ev := reply(sk, "+", p); ev.Kind = 7; ev.Sign(sk); return ev }(), "kind 1"},
+	}
+	cl := e.dial()
+	cl.refusedAuth(sk)
+	for _, c := range cases {
+		ok, msg := cl.publishEvent(c.ev)
+		if ok || !strings.HasPrefix(msg, "restricted:") || !strings.Contains(msg, c.want) {
+			t.Errorf("%s: ok=%v %q, want a refusal about %q", c.name, ok, msg, c.want)
+		}
+	}
+	if ok, msg := cl.publishEvent(reply(sk, strings.Repeat("é", 280), p)); !ok {
+		t.Fatalf("280 characters refused: %s", msg)
+	}
+}
+
+// clients send an EVENT before AUTH and retry only after an accepted one, so
+// the lane needs no AUTH: the signature proves the author. Outbox clients
+// also deliver other people's replies this way. A member's note still hears
+// auth-required, so the member's client AUTHs and the note is billed.
+func TestLaneNeedsNoAuth(t *testing.T) {
+	e, l := laneEnv(t)
+	cl := e.dial()
+	if ok, msg := cl.publishEvent(reply(nostr.Generate(), "hi", e.pTag())); !ok {
+		t.Fatalf("unauthed stranger note: %s", msg)
+	}
+	if ok, msg := cl.publishEvent(reply(e.member, "hi", e.pTag())); ok || !strings.HasPrefix(msg, "auth-required:") {
+		t.Fatalf("unauthed member note: ok=%v %q", ok, msg)
+	}
+	if len(l.notes) != 1 {
+		t.Fatalf("%d lane notes, want 1", len(l.notes))
+	}
+}
+
+func TestLaneCaps(t *testing.T) {
+	e, l := laneEnv(t)
+	l.Cfg.PerKey, l.Cfg.PerMember, l.Cfg.Total = 2, 3, 4
+	post := func(sk nostr.SecretKey, i int) (bool, string) {
+		cl := e.dial()
+		cl.refusedAuth(sk)
+		return cl.publishEvent(reply(sk, "hi "+string(rune('a'+i)), e.pTag()))
+	}
+	a, b := nostr.Generate(), nostr.Generate()
+	for i := range 2 {
+		if ok, msg := post(a, i); !ok {
+			t.Fatal(msg)
+		}
+	}
+	if ok, msg := post(a, 2); ok || !strings.Contains(msg, "this key") {
+		t.Fatalf("third from one key: ok=%v %q", ok, msg)
+	}
+	if ok, msg := post(b, 0); !ok {
+		t.Fatal(msg)
+	}
+	if ok, msg := post(b, 1); ok || !strings.Contains(msg, "this member") {
+		t.Fatalf("fourth to one member: ok=%v %q", ok, msg)
+	}
+
+	// the counts come back from the file after a restart
+	l2 := &Lane{Cfg: l.Cfg, Path: l.Path}
+	if err := l2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	ev := reply(a, "again", e.pTag())
+	if ok, msg := l2.Take(ev, "127.0.0.1", e.gate.members.Tier, time.Now()); ok || !strings.Contains(msg, "this key") {
+		t.Fatalf("after reload: ok=%v %q", ok, msg)
+	}
+	// and expire after 24 hours
+	if ok, msg := l2.Take(ev, "127.0.0.1", e.gate.members.Tier, time.Now().Add(25*time.Hour)); !ok {
+		t.Fatalf("a day later: %s", msg)
+	}
+}
+
+func TestLaneTotalCap(t *testing.T) {
+	l := &Lane{Cfg: DefaultLaneConfig()}
+	l.Cfg.Total = 3
+	member := nostr.GetPublicKey(nostr.Generate())
+	tier := func(pk nostr.PubKey) Tier {
+		if pk == member {
+			return T1
+		}
+		return T3
+	}
+	for i := range 4 {
+		sk := nostr.Generate()
+		ok, msg := l.Take(reply(sk, "hi", nostr.Tag{"p", member.Hex()}), fmt.Sprint(i), tier, time.Now())
+		if ok != (i < 3) {
+			t.Fatalf("note %d: ok=%v %q", i, ok, msg)
+		}
+	}
+}
+
+// the lane is the first to close: under strain, or with no stranger allotment
+func TestLaneClosesUnderStrain(t *testing.T) {
+	e, _ := laneEnv(t)
+	sk := nostr.Generate()
+	cl := e.dial()
+	cl.refusedAuth(sk)
+	e.strain()
+	if ok, msg := cl.publishEvent(reply(sk, "hi", e.pTag())); ok || !strings.HasPrefix(msg, "restricted:") {
+		t.Fatalf("strained: ok=%v %q", ok, msg)
+	}
+	if e.gate.Lane.Stats.Strained.Load() != 1 {
+		t.Fatal("strained refusal not counted")
+	}
+}
+
+func TestLaneOffWithoutLane(t *testing.T) {
+	e := newEnv(t, testConfig(), 0)
+	sk := nostr.Generate()
+	cl := e.dial()
+	cl.refusedAuth(sk)
+	if ok, msg := cl.publishEvent(reply(sk, "hi", e.pTag())); ok || !strings.Contains(msg, "only members can write") {
+		t.Fatalf("no lane: ok=%v %q", ok, msg)
+	}
+}
+
+// review fix: a resend of a note counts once, so replaying someone's note
+// cannot use up its author's or its member's caps
+func TestLaneReplayCountsOnce(t *testing.T) {
+	e, l := laneEnv(t)
+	l.Cfg.PerKey = 2
+	sk := nostr.Generate()
+	ev := reply(sk, "hi", e.pTag())
+	cl := e.dial()
+	for i := range 5 {
+		ok, msg := cl.publishEvent(ev)
+		if i == 0 && !ok {
+			t.Fatal(msg)
+		}
+		if i > 0 && (ok || !strings.HasPrefix(msg, "duplicate:")) {
+			t.Fatalf("replay %d: ok=%v %q", i, ok, msg)
+		}
+	}
+	if ok, msg := cl.publishEvent(reply(sk, "second", e.pTag())); !ok {
+		t.Fatalf("author's second note refused after replays: %s", msg)
+	}
+}
+
+// new keys are free, so one address gets a cap of its own
+func TestLanePerIPCap(t *testing.T) {
+	e, l := laneEnv(t)
+	l.Cfg.PerIP = 2
+	cl := e.dial()
+	for i := range 3 {
+		ok, msg := cl.publishEvent(reply(nostr.Generate(), "hi", e.pTag()))
+		if ok != (i < 2) {
+			t.Fatalf("note %d: ok=%v %q", i, ok, msg)
+		}
+	}
+}
+
+// NIP-27 mentions in the content count like p tags
+func TestLaneContentMentions(t *testing.T) {
+	e, _ := laneEnv(t)
+	npub := "nostr:npub1" + strings.Repeat("q", 58)
+	cl := e.dial()
+	if ok, msg := cl.publishEvent(reply(nostr.Generate(), npub+" "+npub+" "+npub, e.pTag())); ok || !strings.Contains(msg, "at most 2") {
+		t.Fatalf("three content mentions: ok=%v %q", ok, msg)
+	}
+}
+
+// review fix: nostr-tools writes the id after the content, so the id of a
+// big event lies in the part the relay drains; the client must still get its
+// OK, or it never AUTHs and resends
+func TestBigEventIDAfterContent(t *testing.T) {
+	cfg := testConfig()
+	cfg.AuthWait = 50 * time.Millisecond // shorter than the upload, which must not be cut
+	e := newEnv(t, cfg, 0)
+	ev := bigNote(e.member, 2_000_000)
+	raw := fmt.Sprintf(`["EVENT",{"kind":1,"created_at":%d,"tags":[],"content":%q,"pubkey":"%s","id": "%s","sig":"%s"}]`,
+		ev.CreatedAt, ev.Content, ev.PubKey.Hex(), ev.ID.Hex(), nostr.HexEncodeToString(ev.Sig[:]))
+	cl := e.dial()
+	w, err := cl.c.NextWriter(websocket.TextMessage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// past the 512 kB limit at once, then a slow uplink: the rest takes
+	// longer than the AUTH wait
+	w.Write([]byte(raw[:600_000]))
+	for b := []byte(raw[600_000:]); len(b) > 0; b = b[min(len(b), 200_000):] {
+		time.Sleep(20 * time.Millisecond)
+		w.Write(b[:min(len(b), 200_000)])
+	}
+	w.Close()
+	m := cl.read()
+	for m[0] == "AUTH" {
+		m = cl.read()
+	}
+	if m[0] != "OK" || m[1] != ev.ID.Hex() || !strings.HasPrefix(m[3].(string), "auth-required:") {
+		t.Fatalf("got %v", m[:min(len(m), 2)])
+	}
+}

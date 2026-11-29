@@ -1,0 +1,249 @@
+package gate
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"fiatjaf.com/nostr"
+)
+
+// LaneConfig is the stranger write lane: a T3 key may post a short kind-1
+// note addressed to a member, so strangers can reply to members here. The relay pays for these notes and deletes them after Keep unless
+// their author has become a member by then.
+type LaneConfig struct {
+	MaxChars    int // content length in characters
+	MaxMentions int // p tags
+	MaxTags     int
+	PerKey      int // notes per author in 24 hours
+	PerMember   int // notes mentioning one member in 24 hours
+	PerIP       int // notes delivered from one IP in 24 hours: new keys are free
+	Total       int // notes from all strangers in 24 hours
+	Keep        time.Duration
+}
+
+func DefaultLaneConfig() LaneConfig {
+	return LaneConfig{MaxChars: 280, MaxMentions: 2, MaxTags: 10, PerKey: 5, PerMember: 20, PerIP: 20, Total: 500, Keep: 7 * 24 * time.Hour}
+}
+
+// LaneNote is one note taken through the lane.
+type LaneNote struct {
+	ID       nostr.ID       `json:"id"`
+	Author   nostr.PubKey   `json:"author"`
+	Mentions []nostr.PubKey `json:"mentions"` // the members it was addressed to
+	IP       string         `json:"ip"`       // who delivered it, which need not be its author
+	At       time.Time      `json:"at"`
+	Saved    bool           `json:"saved"` // the store kept it; only saved notes are ever deleted
+}
+
+// LaneStats counts what the lane saw, to judge how much slop arrives.
+type LaneStats struct {
+	Strained                                                                                                      atomic.Int64 // refused before the checks: the relay was strained
+	Accepted, Kind, Long, Links, Tags, NoMember, Mentions, Dup, KeyCap, MemberCap, IPCap, TotalCap, Deleted, Kept atomic.Int64
+}
+
+// Lane checks stranger notes against LaneConfig and remembers the accepted
+// ones in a file, which also carries the 24-hour counts across restarts.
+type Lane struct {
+	Cfg  LaneConfig
+	Path string // "" keeps the notes in memory only (tests)
+
+	mu    sync.Mutex
+	notes []LaneNote
+
+	Stats LaneStats
+}
+
+func (l *Lane) Load() error {
+	b, err := os.ReadFile(l.Path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return json.Unmarshal(b, &l.notes)
+}
+
+func (l *Lane) save() error {
+	if l.Path == "" {
+		return nil
+	}
+	b, err := json.Marshal(l.notes)
+	if err != nil {
+		return err
+	}
+	tmp := l.Path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, l.Path)
+}
+
+// links finds URLs and bare domains ("example.com/x"), which clients link.
+var links = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://|www\.|\b[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,24}\b`)
+
+// mentionsInContent finds NIP-27 profile references, which clients render
+// as mentions whether or not a p tag goes with them.
+var mentionsInContent = regexp.MustCompile(`nostr:n(pub|profile)1`)
+
+// Take checks e, from a stranger, delivered from ip, and records it if it
+// passes. tier tells who is a member.
+func (l *Lane) Take(e nostr.Event, ip string, tier func(nostr.PubKey) Tier, now time.Time) (bool, string) {
+	refuse := func(c *atomic.Int64, why string) (bool, string) {
+		c.Add(1)
+		return false, "restricted: " + why
+	}
+	if e.Kind != 1 {
+		return refuse(&l.Stats.Kind, "non-members may only post short replies to members (kind 1)")
+	}
+	if utf8.RuneCountInString(e.Content) > l.Cfg.MaxChars {
+		return refuse(&l.Stats.Long, "non-member notes are limited to "+strconv.Itoa(l.Cfg.MaxChars)+" characters")
+	}
+	if len(e.Tags) > l.Cfg.MaxTags {
+		return refuse(&l.Stats.Tags, "too many tags for a non-member note")
+	}
+	if links.MatchString(e.Content) {
+		return refuse(&l.Stats.Links, "non-member notes may not contain links")
+	}
+	var mentions, members []nostr.PubKey
+	for _, t := range e.Tags {
+		for i, v := range t[min(1, len(t)):] {
+			if i == 1 && len(t) > 0 && (t[0] == "e" || t[0] == "p" || t[0] == "q" || t[0] == "a") {
+				continue // a relay hint, which every reply carries
+			}
+			if links.MatchString(v) {
+				return refuse(&l.Stats.Links, "non-member notes may not contain links")
+			}
+		}
+		if len(t) >= 2 && t[0] == "p" {
+			pk, err := nostr.PubKeyFromHex(t[1])
+			if err != nil || slices.Contains(mentions, pk) {
+				continue
+			}
+			mentions = append(mentions, pk)
+			if tier(pk) != T3 {
+				members = append(members, pk)
+			}
+		}
+	}
+	if len(mentions) > l.Cfg.MaxMentions || len(mentionsInContent.FindAllStringIndex(e.Content, -1)) > l.Cfg.MaxMentions {
+		return refuse(&l.Stats.Mentions, "non-member notes may mention at most "+strconv.Itoa(l.Cfg.MaxMentions)+" people")
+	}
+	if len(members) == 0 {
+		return refuse(&l.Stats.NoMember, "non-members may only reply to members of this relay")
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// a resend counts once, or anyone could replay a note to use up its
+	// author's and its member's caps
+	if slices.ContainsFunc(l.notes, func(n LaneNote) bool { return n.ID == e.ID }) {
+		l.Stats.Dup.Add(1)
+		return false, "duplicate: already have this event"
+	}
+	since := now.Add(-24 * time.Hour)
+	total, byKey, byIP := 0, 0, 0
+	byMember := make([]int, len(members))
+	for _, n := range l.notes {
+		if n.At.Before(since) {
+			continue
+		}
+		total++
+		if n.Author == e.PubKey {
+			byKey++
+		}
+		if n.IP == ip {
+			byIP++
+		}
+		for i, m := range members {
+			if slices.Contains(n.Mentions, m) {
+				byMember[i]++
+			}
+		}
+	}
+	if total >= l.Cfg.Total {
+		return refuse(&l.Stats.TotalCap, "non-member notes are full for today")
+	}
+	if byKey >= l.Cfg.PerKey {
+		return refuse(&l.Stats.KeyCap, "this key posted its "+strconv.Itoa(l.Cfg.PerKey)+" non-member notes for today")
+	}
+	if byIP >= l.Cfg.PerIP {
+		return refuse(&l.Stats.IPCap, "non-member notes from this address are full for today")
+	}
+	if slices.Max(byMember) >= l.Cfg.PerMember {
+		return refuse(&l.Stats.MemberCap, "this member got enough non-member notes today")
+	}
+	l.notes = append(l.notes, LaneNote{ID: e.ID, Author: e.PubKey, Mentions: members, IP: ip, At: now})
+	l.Stats.Accepted.Add(1)
+	l.save() // a lost write only forgets counts and lets the note stay
+	return true, ""
+}
+
+// Saved marks a lane note as kept by the store and reports whether id is a
+// lane note. A note the store refused (a duplicate) was stored by someone
+// else, so the lane never deletes it.
+func (l *Lane) Saved(id nostr.ID) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.notes) - 1; i >= 0; i-- {
+		if l.notes[i].ID == id {
+			l.notes[i].Saved = true
+			l.save()
+			return true
+		}
+	}
+	return false
+}
+
+// Sweep ends notes older than Keep: it deletes saved ones whose author is
+// still a stranger and forgets the rest. A note whose delete fails stays
+// for the next sweep.
+func (l *Lane) Sweep(now time.Time, tier func(nostr.PubKey) Tier, del func(nostr.ID) error) {
+	l.mu.Lock()
+	due := map[nostr.ID]LaneNote{}
+	for _, n := range l.notes {
+		if now.Sub(n.At) >= l.Cfg.Keep {
+			due[n.ID] = n
+		}
+	}
+	l.mu.Unlock()
+	if len(due) == 0 {
+		return
+	}
+	var failed []LaneNote
+	for _, n := range due {
+		if !n.Saved {
+			continue
+		}
+		if tier(n.Author) != T3 {
+			l.Stats.Kept.Add(1)
+			continue
+		}
+		if err := del(n.ID); err != nil {
+			failed = append(failed, n)
+			continue
+		}
+		l.Stats.Deleted.Add(1)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// notes taken while del ran were appended after the ones looked at
+	out := failed
+	for _, n := range l.notes {
+		if _, ok := due[n.ID]; !ok {
+			out = append(out, n)
+		}
+	}
+	l.notes = out
+	l.save()
+}

@@ -54,6 +54,7 @@ func NewRelay() *Relay {
 		PongWait:       60 * time.Second,
 		PingPeriod:     30 * time.Second,
 		MaxMessageSize: 512000,
+		bigMessages:    make(chan struct{}, 4),
 
 		MaxAuthenticatedClients: 8,
 
@@ -93,28 +94,28 @@ type Relay struct {
 	ServiceURL string
 
 	// hooks that will be called at various times
-	OnEvent                   func(ctx context.Context, event nostr.Event) (reject bool, msg string)
-	StoreEvent                func(ctx context.Context, event nostr.Event) error
-	ReplaceEvent              func(ctx context.Context, event nostr.Event) error
-	DeleteEvent               func(ctx context.Context, id nostr.ID) error
-	OnEventSaved              func(ctx context.Context, event nostr.Event)
-	OnEventDeleted            func(ctx context.Context, deleted nostr.Event)
-	AllowDeleting             func(ctx context.Context, target, deletion nostr.Event) bool
-	OnEphemeralEvent          func(ctx context.Context, event nostr.Event)
-	OnRequest                 func(ctx context.Context, filter nostr.Filter) (reject bool, msg string)
-	OnCount                   func(ctx context.Context, filter nostr.Filter) (reject bool, msg string)
-	QueryStored               func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event]
-	Count                     func(ctx context.Context, filter nostr.Filter) (uint32, error)
-	CountHLL                  func(ctx context.Context, filter nostr.Filter, offset int) (uint32, *hyperloglog.HyperLogLog, error)
-	RejectConnection          func(r *http.Request) bool
-	OnConnect                 func(ctx context.Context)
-	OnDisconnect              func(ctx context.Context)
-	OnAuth                    func(ctx context.Context, pubkey nostr.PubKey)
+	OnEvent          func(ctx context.Context, event nostr.Event) (reject bool, msg string)
+	StoreEvent       func(ctx context.Context, event nostr.Event) error
+	ReplaceEvent     func(ctx context.Context, event nostr.Event) error
+	DeleteEvent      func(ctx context.Context, id nostr.ID) error
+	OnEventSaved     func(ctx context.Context, event nostr.Event)
+	OnEventDeleted   func(ctx context.Context, deleted nostr.Event)
+	AllowDeleting    func(ctx context.Context, target, deletion nostr.Event) bool
+	OnEphemeralEvent func(ctx context.Context, event nostr.Event)
+	OnRequest        func(ctx context.Context, filter nostr.Filter) (reject bool, msg string)
+	OnCount          func(ctx context.Context, filter nostr.Filter) (reject bool, msg string)
+	QueryStored      func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event]
+	Count            func(ctx context.Context, filter nostr.Filter) (uint32, error)
+	CountHLL         func(ctx context.Context, filter nostr.Filter, offset int) (uint32, *hyperloglog.HyperLogLog, error)
+	RejectConnection func(r *http.Request) bool
+	OnConnect        func(ctx context.Context)
+	OnDisconnect     func(ctx context.Context)
+	OnAuth           func(ctx context.Context, pubkey nostr.PubKey)
 	// RejectAuth runs on a valid AUTH before it is accepted. Rejecting answers
 	// OK false with msg, leaves the key unauthenticated and then calls
 	// OnAuthRejected, so a relay can follow the refusal with a NOTIFY.
-	RejectAuth     func(ctx context.Context, pubkey nostr.PubKey) (reject bool, msg string)
-	OnAuthRejected func(ctx context.Context, pubkey nostr.PubKey)
+	RejectAuth                func(ctx context.Context, pubkey nostr.PubKey) (reject bool, msg string)
+	OnAuthRejected            func(ctx context.Context, pubkey nostr.PubKey)
 	OnListenerAdded           func(ws *WebSocket, ssid int, id string, filter nostr.Filter)
 	OnListenerRemoved         func(ws *WebSocket, ssid int, id string, filter nostr.Filter)
 	OverwriteRelayInformation func(ctx context.Context, r *http.Request, info nip11.RelayInformationDocument) nip11.RelayInformationDocument
@@ -152,10 +153,18 @@ type Relay struct {
 	httpServer *http.Server
 
 	// websocket options
-	WriteWait               time.Duration // Time allowed to write a message to the peer.
-	PongWait                time.Duration // Time allowed to read the next pong message from the peer.
-	PingPeriod              time.Duration // Send pings to peer with this period. Must be less than pongWait.
-	MaxMessageSize          int64         // Maximum message size allowed from peer.
+	WriteWait      time.Duration // Time allowed to write a message to the peer.
+	PongWait       time.Duration // Time allowed to read the next pong message from the peer.
+	PingPeriod     time.Duration // Send pings to peer with this period. Must be less than pongWait.
+	MaxMessageSize int64         // Maximum message size allowed from peer.
+	// MaxMessageDrain, when above MaxMessageSize, makes a message over the
+	// limit but within this size a refusal instead of a close: it is read
+	// and discarded, and the client hears OnMessageTooLarge's reason (in an
+	// OK for an event). A client that sends an EVENT before AUTH can then
+	// authenticate, if that raises its limit, and send it again.
+	MaxMessageDrain         int64
+	bigMessages             chan struct{} // messages over MaxMessageSize being handled
+	OnMessageTooLarge       func(ctx context.Context) (reason string)
 	MaxAuthenticatedClients int
 
 	// NIP-77 negentropy session limits (each session holds a full event vector for the filter).
