@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -62,6 +63,7 @@ func main() {
 	flag.IntVar(&cfg.StrangerSubs, "stranger-subs", def.StrangerSubs, "max live subscriptions per stranger connection")
 	flag.IntVar(&cfg.StrikesMax, "strikes", def.StrikesMax, "ban an IP after this many drops under strain per minute (0 = never)")
 	flag.StringVar(&cfg.JoinURL, "join-url", "", "where non-members can pay or sign up")
+	flag.DurationVar(&cfg.ReadAge, "read-age", def.ReadAge, "reads of events older than this count toward -free-reads")
 	flag.Int64Var(&cfg.T1MessageSize, "t1-message-size", def.T1MessageSize, "largest message in bytes from a T1 connection after AUTH (everyone else: 512000)")
 	laneCfg := gate.DefaultLaneConfig()
 	lanePath := flag.String("lane", "lane.json", "stranger notes taken through the write lane (\"\": no lane, strangers are read-only)")
@@ -108,6 +110,7 @@ func main() {
 		inviteRate  = flag.Int("invite-invoices-per-minute", 10, "cap on invoices in NOTIFY invitations per minute (they go to any key that AUTHs); past it the invitation carries only the pay link")
 		publicURL   = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/pay")
 		payersPath  = flag.String("payers", "payers", "lmdb directory remembering which key pays for each stored event")
+		freeReads   = flag.Int("free-reads", 0, "members' reads in 7 days that make an old event free for its payer (0: as many as cover a week of its storage at -cost-stored and -cost-served; -1: never)")
 		prefsPath   = flag.String("notify-prefs", "notify.json", "how each member wants to be notified")
 		lowDays     = flag.Float64("low-days", 7, "warn a member whose balance lasts less than this many days at last week's use")
 		smtpAddr    = flag.String("smtp-addr", "", "SMTP server host:port for email notifications (empty: email is not offered)")
@@ -181,6 +184,13 @@ func main() {
 		default:
 			log.Fatalf("-strangers must be auto, on or off")
 		}
+		threshold := *freeReads
+		if threshold == 0 {
+			threshold = prices.FreeReads(payers.Days)
+		}
+		if threshold <= 0 {
+			cfg.ReadAge = 0
+		}
 		g := gate.New(cfg, members, load)
 		capDet, err := capacity.New(capCfg, *capState, g.MemberConns)
 		if err != nil {
@@ -224,6 +234,10 @@ func main() {
 				log.Fatalf("payers: %v", err)
 			}
 			g.Payers = px
+			px.ReadAge = cfg.ReadAge
+			if threshold > 0 {
+				log.Printf("billing: events stored over %v ago are free for their payer after %d member reads in %d days", cfg.ReadAge, threshold, payers.Days)
+			}
 			iv := &billing.Inviter{Ledger: ledger, Relay: *relayName, JoinURL: cfg.JoinURL, Every: *inviteEvery, Closed: capDet.SignupsClosed}
 			g.Invite = iv.Text
 
@@ -294,7 +308,43 @@ func main() {
 					Default: *topup, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL}
 				srv.Register(relay.Router())
 			}
+			// roll decides which old events their readers carry. It runs with
+			// the ledger flush under one lock, so the ledger is saved right
+			// after the free flags change and SIGTERM cannot land in between.
+			// A crash in that moment can still leave one event billed wrong.
+			// With the waiver off (threshold 0) it bills every free event again.
+			var flushMu sync.Mutex
+			lastRoll := time.Time{}
+			roll := func() {
+				if err := px.Flush(time.Now()); err != nil {
+					log.Printf("reads: flush: %v", err)
+				}
+				if time.Since(lastRoll) < time.Hour {
+					return
+				}
+				lastRoll = time.Now()
+				changes, free, err := px.Roll(time.Now(), max(threshold, 0))
+				if err != nil {
+					log.Printf("reads: roll: %v", err)
+					return
+				}
+				freed := 0
+				for _, c := range changes {
+					if c.Free {
+						ledger.Unstored(c.Payer, c.Size)
+						freed++
+					} else {
+						ledger.Stored(c.Payer, c.Size)
+					}
+				}
+				if free > 0 || len(changes) > 0 {
+					log.Printf("reads: %d events free for their payers (%d newly free, %d billed again)", free, freed, len(changes)-freed)
+				}
+			}
 			flush := func() {
+				flushMu.Lock()
+				defer flushMu.Unlock()
+				roll()
 				var msat, unpaid int64
 				charges := ledger.Flush()
 				for _, c := range charges {

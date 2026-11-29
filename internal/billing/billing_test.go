@@ -372,3 +372,14 @@ func TestDefaultPricesUndercutWine(t *testing.T) {
 		}
 	}
 }
+
+// at the default costs, an event must be sent about 43 times to bill its
+// readers a week of its storage
+func TestFreeReads(t *testing.T) {
+	if n := DefaultPrices().FreeReads(7); n != 43 {
+		t.Fatalf("FreeReads(7) = %d", n)
+	}
+	if n := (Prices{StoredMBMonth: 1}).FreeReads(7); n != 0 {
+		t.Fatalf("free serving: %d", n)
+	}
+}

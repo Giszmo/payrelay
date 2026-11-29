@@ -1103,3 +1103,41 @@ func TestStorageRelievesThePayer(t *testing.T) {
 		t.Fatalf("deleting pre-billing history relieved %d bytes", m.unstored.Load())
 	}
 }
+
+// members' reads of old paid-for events are counted toward making them free
+// for their payer; strangers' reads and reads of new events are not
+func TestMemberReadsOfOldEventsCount(t *testing.T) {
+	e := newEnv(t, testConfig(), 0)
+	e.gate.Meter = &testMeter{}
+	px := e.gate.Payers.(*payers.Index)
+	cl := e.dial()
+	cl.auth(e.member)
+	old := nostr.Event{Kind: 1, CreatedAt: nostr.Now() - 60*86400, Content: "an old post"}
+	old.Sign(e.member)
+	fresh := nostr.Event{Kind: 1, CreatedAt: nostr.Now(), Content: "a new post"}
+	fresh.Sign(e.member)
+	for _, ev := range []nostr.Event{old, fresh} {
+		if ok, msg := cl.publishEvent(ev); !ok {
+			t.Fatal(msg)
+		}
+	}
+	ids := map[string]any{"ids": []string{old.ID.Hex(), fresh.ID.Hex()}}
+
+	st := e.dial()
+	if n, _ := st.req("s", ids); n != 2 {
+		t.Fatalf("stranger got %d", n)
+	}
+	px.Flush(time.Now())
+	if ch, _, _ := px.Roll(time.Now(), 1); len(ch) != 0 {
+		t.Fatalf("a stranger's read counted: %v", ch)
+	}
+
+	if n, _ := cl.req("m", ids); n != 2 {
+		t.Fatalf("member got %d", n)
+	}
+	px.Flush(time.Now())
+	ch, free, _ := px.Roll(time.Now(), 1)
+	if len(ch) != 1 || !ch[0].Free || ch[0].Payer != nostr.GetPublicKey(e.member) || ch[0].Size != EventSize(old) || free != 1 {
+		t.Fatalf("want the old event freed, got %v (%d free)", ch, free)
+	}
+}

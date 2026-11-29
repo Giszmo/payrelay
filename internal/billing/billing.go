@@ -81,6 +81,18 @@ func (u *Usage) add(o Usage) {
 	u.Conns += o.Conns
 }
 
+// FreeReads is how many times an event must be sent in a window of days
+// for the traffic billed to its readers to cover storing it that long: the
+// point at which its readers, not its payer, carry it. Both scale with the
+// event's size and the markup, so neither matters. 0 if serving is free.
+func (p Prices) FreeReads(days int) int {
+	if p.ServedGB <= 0 {
+		return 0
+	}
+	store := p.StoredMBMonth / 1e6 * float64(days) * 24 * float64(time.Hour) / float64(Period)
+	return int(math.Ceil(store / (p.ServedGB / 1e9)))
+}
+
 // USD is what u costs, with storedBytes kept for dt, before the markup.
 func (p Prices) USD(u Usage, storedBytes int64, dt time.Duration) float64 {
 	cpu := u.Work + time.Duration(u.Queries)*p.QueryCPU + time.Duration(u.Conns)*p.ConnCPU

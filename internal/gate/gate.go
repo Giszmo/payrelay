@@ -60,6 +60,10 @@ type Config struct {
 	// has AUTHed; everyone else keeps the relay's MaxMessageSize. go-nostr
 	// clients read at most 33 MB, so a larger event is unreadable to them.
 	T1MessageSize int64
+	// ReadAge is how old a stored event must be before members' reads of it
+	// are counted toward making it free for its payer (0 counts none). New
+	// events are read a lot anyway, and old ones carry the storage bill.
+	ReadAge time.Duration
 	// JoinURL is quoted to non-members whose writes are refused.
 	JoinURL string
 	// TrustedProxies are peer IPs whose right-most X-Forwarded-For entry is
@@ -80,6 +84,7 @@ func DefaultConfig() Config {
 		StrangerSubs:    10,
 		StrikesMax:      20,
 		T1MessageSize:   32_000_000,
+		ReadAge:         30 * 24 * time.Hour,
 	}
 }
 
@@ -157,6 +162,7 @@ type Replacer interface {
 type Payers interface {
 	Set(id nostr.ID, pk nostr.PubKey) error
 	Take(id nostr.ID) (nostr.PubKey, bool)
+	Read(id nostr.ID, size int) // a member was sent id, an event of size bytes
 }
 
 // Meter records members' use for billing.
@@ -734,6 +740,10 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 				// the store's time without the time spent handing events to
 				// the client, which waits on the network
 				start, handed, served := time.Now(), time.Duration(0), 0
+				var old nostr.Timestamp // reads of events before this count
+				if g.cfg.ReadAge > 0 {
+					old = nostr.Timestamp(start.Add(-g.cfg.ReadAge).Unix())
+				}
 				defer func() {
 					if g.Meter != nil && pk != nil {
 						g.Meter.Queried(*pk, time.Since(start)-handed)
@@ -753,7 +763,11 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 					if !ok {
 						return
 					}
-					served += EventSize(evt)
+					size := EventSize(evt)
+					served += size
+					if old > 0 && evt.CreatedAt < old && g.Payers != nil {
+						g.Payers.Read(evt.ID, size)
+					}
 				}
 			}
 		}

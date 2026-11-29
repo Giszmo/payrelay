@@ -16,6 +16,12 @@ CPU   = measured store time of each query
 - **Storage** is billed by the month for the bytes a member's uploads keep
   stored. Replaced versions, kind-5 deletions and expired events stop
   costing at once. Size is the event's JSON size.
+- **Popular old events are free to keep.** An event stored over 30 days ago
+  stops costing its payer while members are sent it often enough in 7 days
+  that their traffic bills cover a week of its storage: 43 times at the
+  default costs (`-free-reads`). Every billed read counts, the payer's own
+  included, since each one is paid for. Strangers' reads are not billed, so
+  they do not count. When reads drop below, the payer pays again.
 - **Traffic** counts every event sent: query results and live events.
 - **Queries** cost the time the store spent on them, excluding the time spent
   waiting for the client to read. `limit: 1` costs less than `limit: 1000`, and

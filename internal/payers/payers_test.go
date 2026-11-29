@@ -3,8 +3,10 @@ package payers
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"fiatjaf.com/nostr"
+	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
 func TestSetTakeSurvivesReopen(t *testing.T) {
@@ -25,5 +27,156 @@ func TestSetTakeSurvivesReopen(t *testing.T) {
 	}
 	if _, ok := ix.Take(id); ok {
 		t.Fatal("taken twice")
+	}
+}
+
+func TestReadsMakeAnEventFree(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "payers")
+	ix, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id, unpaid nostr.ID
+	id[0], unpaid[0] = 1, 2
+	pk := nostr.GetPublicKey(nostr.Generate())
+	ix.Set(id, pk)
+	now := time.Unix(1_800_000_000, 0)
+
+	for range 3 {
+		ix.Read(id, 500)
+		ix.Read(unpaid, 500)
+	}
+	ix.Flush(now)
+	if ch, free, _ := ix.Roll(now, 4); len(ch) != 0 || free != 0 {
+		t.Fatalf("free below the threshold: %v %d", ch, free)
+	}
+	ix.Read(id, 500)
+	ix.Flush(now.Add(24 * time.Hour)) // a read on the next day still counts
+	ch, free, _ := ix.Roll(now.Add(24*time.Hour), 4)
+	if len(ch) != 1 || !ch[0].Free || ch[0].Payer != pk || ch[0].Size != 500 || free != 1 {
+		t.Fatalf("not freed at the threshold: %v %d", ch, free)
+	}
+	if ch, _, _ := ix.Roll(now.Add(24*time.Hour), 4); len(ch) != 0 {
+		t.Fatalf("freed twice: %v", ch)
+	}
+
+	// it survives a restart, and the reads of the first day leave the
+	// window after Days days: billed again
+	ix.Close()
+	ix, _ = Open(dir)
+	defer ix.Close()
+	ch, free, _ = ix.Roll(now.Add(Days*24*time.Hour), 4)
+	if len(ch) != 1 || ch[0].Free || free != 0 {
+		t.Fatalf("not billed again once reads left the window: %v %d", ch, free)
+	}
+	// the counts of an unpaid event were never kept
+	if err := ix.env.View(func(txn *lmdb.Txn) error {
+		_, err := txn.Get(ix.reads, unpaid[:])
+		return err
+	}); !lmdb.IsNotFound(err) {
+		t.Fatalf("counted reads of an event nobody pays for: %v", err)
+	}
+
+	// free again, then deleted: its payer is not relieved, as it no longer pays
+	for range 4 {
+		ix.Read(id, 500)
+	}
+	later := now.Add(Days * 24 * time.Hour)
+	ix.Flush(later)
+	if ch, _, _ := ix.Roll(later, 4); len(ch) != 1 || !ch[0].Free {
+		t.Fatalf("not freed again: %v", ch)
+	}
+	if _, ok := ix.Take(id); ok {
+		t.Fatal("a free event relieved its payer")
+	}
+	if ch, free, _ := ix.Roll(later, 4); len(ch) != 0 || free != 0 {
+		t.Fatalf("a deleted event still counted: %v %d", ch, free)
+	}
+}
+
+func TestReadCountsDropOut(t *testing.T) {
+	ix, _ := Open(filepath.Join(t.TempDir(), "payers"))
+	defer ix.Close()
+	var id nostr.ID
+	id[0] = 3
+	ix.Set(id, nostr.GetPublicKey(nostr.Generate()))
+	now := time.Unix(1_800_000_000, 0)
+	ix.Read(id, 10)
+	ix.Flush(now)
+	ix.Roll(now.Add(Days*24*time.Hour), 4)
+	n := 0
+	ix.env.View(func(txn *lmdb.Txn) error {
+		st, err := txn.Stat(ix.reads)
+		if err == nil {
+			n = int(st.Entries)
+		}
+		return err
+	})
+	if n != 0 {
+		t.Fatalf("%d read counts left after their reads left the window", n)
+	}
+	if _, ok := ix.Take(id); !ok {
+		t.Fatal("a billed event did not relieve its payer")
+	}
+}
+
+// reads count from when the relay stored an event, not its created_at,
+// which its author picks
+func TestReadsOfNewlyStoredEventsDoNotCount(t *testing.T) {
+	ix, _ := Open(filepath.Join(t.TempDir(), "payers"))
+	defer ix.Close()
+	ix.ReadAge = 30 * 24 * time.Hour
+	var id nostr.ID
+	id[0] = 4
+	now := time.Unix(1_800_000_000, 0)
+	ix.set(id, nostr.GetPublicKey(nostr.Generate()), now.Add(-29*24*time.Hour))
+	ix.Read(id, 10)
+	ix.Flush(now)
+	if ch, _, _ := ix.Roll(now, 1); len(ch) != 0 {
+		t.Fatalf("an event stored 29 days ago was freed: %v", ch)
+	}
+	ix.Read(id, 10)
+	ix.Flush(now.Add(2 * 24 * time.Hour))
+	if ch, _, _ := ix.Roll(now.Add(2*24*time.Hour), 1); len(ch) != 1 || !ch[0].Free {
+		t.Fatalf("an event stored 31 days ago was not freed: %v", ch)
+	}
+}
+
+// turning the waiver off bills every free event again
+func TestRollWithoutThresholdBillsAgain(t *testing.T) {
+	ix, _ := Open(filepath.Join(t.TempDir(), "payers"))
+	defer ix.Close()
+	var id nostr.ID
+	id[0] = 5
+	ix.Set(id, nostr.GetPublicKey(nostr.Generate()))
+	now := time.Now().Add(time.Hour)
+	ix.Read(id, 10)
+	ix.Flush(now)
+	ix.Roll(now, 1)
+	ch, free, _ := ix.Roll(now, 0)
+	if len(ch) != 1 || ch[0].Free || free != 0 {
+		t.Fatalf("still free with the waiver off: %v %d", ch, free)
+	}
+	if _, ok := ix.Take(id); !ok {
+		t.Fatal("its payer is not relieved on delete")
+	}
+}
+
+// values written before reads were counted hold only the payer's key
+func TestLegacyPayerValue(t *testing.T) {
+	ix, _ := Open(filepath.Join(t.TempDir(), "payers"))
+	defer ix.Close()
+	var id nostr.ID
+	id[0] = 6
+	pk := nostr.GetPublicKey(nostr.Generate())
+	ix.env.Update(func(txn *lmdb.Txn) error { return txn.Put(ix.dbi, id[:], pk[:], 0) })
+	ix.Read(id, 10)
+	ix.Flush(time.Now())
+	if ch, _, _ := ix.Roll(time.Now(), 1); len(ch) != 1 || ch[0].Payer != pk {
+		t.Fatalf("legacy value: %v", ch)
+	}
+	ix.Roll(time.Now(), 0)
+	if got, ok := ix.Take(id); !ok || got != pk {
+		t.Fatal("legacy payer lost")
 	}
 }

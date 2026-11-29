@@ -65,6 +65,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-lane-per-key`, `-lane-per-member`, `-lane-per-ip`, `-lane-total` | 5, 20, 20, 500 | stranger notes per 24 h |
 | `-lane-keep` | 168h | when stranger notes of authors still not members are deleted |
 | `-t1-message-size` | 32000000 | largest message from a T1 after AUTH (go-nostr clients read at most 33 MB) |
+| `-free-reads`, `-read-age` | 0 (from the prices), 720h | an event stored longer than `-read-age` and sent to members this often in 7 days costs its payer nothing; `-1` turns it off |
 | `-capacity-cpu`, `-capacity-window`, `-capacity-cooldown` | 90%, 15 min, 24 h | when new signups close |
 | `-trusted-proxies` | | the edge proxy's IPs |
 
@@ -81,7 +82,7 @@ State lives in the working directory (paths are flags):
 | `data/` | relay | LMDB event store |
 | `ledger.json` | relay | balances, payments, spend, stored bytes per key. Saved every flush and on SIGTERM. **Back it up: it is the money.** |
 | `invoices.json` | relay | open and recently paid invoices, one JSON line per change, compacted on start. The ledger also records each credited payment hash and is saved before an invoice counts as credited, so a crash never loses or doubles a payment |
-| `payers/` | relay | LMDB: which key pays for each stored event, so the same key stops paying when it goes |
+| `payers/` | relay | LMDB: which key pays for each stored event, so the same key stops paying when it goes, and members' reads of old events over the last 7 days |
 | `notify.json` | relay | how each member wants to be told (contains email addresses) |
 | `capacity.json` | relay | closed-signups state |
 | `lane.json` | relay | stranger notes of the last 7 days: who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
