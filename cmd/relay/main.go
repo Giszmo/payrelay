@@ -383,9 +383,9 @@ func main() {
 					return
 				}
 				l := &g.Lane.Stats
-				log.Printf("lane: accepted=%d refused kind=%d long=%d links=%d tags=%d no-member=%d mentions=%d dup=%d key-cap=%d member-cap=%d ip-cap=%d total-cap=%d strained=%d; swept deleted=%d kept=%d",
+				log.Printf("lane: accepted=%d refused kind=%d long=%d links=%d tags=%d no-member=%d mentions=%d dup=%d key-cap=%d member-cap=%d ip-cap=%d total-cap=%d strained=%d; swept deleted=%d kept=%d; claimed by members=%d",
 					l.Accepted.Load(), l.Kind.Load(), l.Long.Load(), l.Links.Load(), l.Tags.Load(), l.NoMember.Load(), l.Mentions.Load(), l.Dup.Load(),
-					l.KeyCap.Load(), l.MemberCap.Load(), l.IPCap.Load(), l.TotalCap.Load(), l.Strained.Load(), l.Deleted.Load(), l.Kept.Load())
+					l.KeyCap.Load(), l.MemberCap.Load(), l.IPCap.Load(), l.TotalCap.Load(), l.Strained.Load(), l.Deleted.Load(), l.Kept.Load(), l.Claimed.Load())
 			}
 		}()
 

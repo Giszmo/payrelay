@@ -353,3 +353,46 @@ func TestBigEventIDAfterContent(t *testing.T) {
 		t.Fatalf("got %v", m[:min(len(m), 2)])
 	}
 }
+
+// a member republishing a stranger's note claims it: billed to the member,
+// never swept
+func TestLaneNoteClaimedByMember(t *testing.T) {
+	e, l := laneEnv(t)
+	m := &testMeter{}
+	e.gate.Meter = m
+	sk := nostr.Generate()
+	cl := e.dial()
+	cl.refusedAuth(sk)
+	ev := reply(sk, "nice post!", e.pTag())
+	if ok, msg := cl.publishEvent(ev); !ok {
+		t.Fatal(msg)
+	}
+	waitFor(t, "saved", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return len(l.notes) == 1 && l.notes[0].Saved })
+
+	mc := e.dial()
+	mc.auth(e.member)
+	if ok, msg := mc.publishEvent(ev); !ok && !strings.HasPrefix(msg, "duplicate:") {
+		t.Fatalf("member republish refused: %s", msg)
+	}
+	if got := m.stored.Load(); got != int64(EventSize(ev)) {
+		t.Fatalf("billed %d, want %d", got, EventSize(ev))
+	}
+	if who := m.who.Load(); who == nil || *who != nostr.GetPublicKey(e.member) {
+		t.Fatal("not billed to the member")
+	}
+	if pk, ok := e.gate.Payers.Take(ev.ID); !ok || pk != nostr.GetPublicKey(e.member) {
+		t.Fatal("payer not recorded")
+	}
+	l.Sweep(time.Now().Add(8*24*time.Hour), func(nostr.PubKey) Tier { return T3 }, e.db.DeleteEvent)
+	if !e.stored(ev.ID) {
+		t.Fatal("swept a note a member claimed")
+	}
+	if l.Stats.Claimed.Load() != 1 {
+		t.Fatal("claim not counted")
+	}
+
+	// a second upload claims nothing
+	if ok, _ := mc.publishEvent(ev); ok && m.stored.Load() != int64(EventSize(ev)) {
+		t.Fatal("billed twice")
+	}
+}

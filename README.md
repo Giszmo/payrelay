@@ -10,7 +10,8 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
 - Strangers may also post short replies to members (the lane): kind 1, at
   most 280 characters, no links, mentioning a member and at most 2 people,
   with daily caps per key, per member, per IP and overall. The relay pays
-  for them and deletes them after 7 days unless the author became a member.
+  for them and deletes them after 7 days unless the author became a member
+  or a member uploaded the note again, which makes the member pay for it.
 - T1 members may send events up to 32 MB after AUTH; everyone else up to
   512 kB.
 - Strangers that authenticate (NIP-42) get `OK false` and a `NOTIFY` pay

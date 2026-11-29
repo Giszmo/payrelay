@@ -219,20 +219,7 @@ func (g *Gate) Install(rl *khatru.Relay) {
 		if g.Lane != nil && g.Lane.Saved(e.ID) {
 			return // a stranger's note, paid for by the relay
 		}
-		c := g.get(ctx)
-		if g.Meter == nil {
-			return
-		}
-		if c != nil && c.admitted.Load() {
-			if pk := c.pk.Load(); pk != nil {
-				if g.Payers != nil {
-					if err := g.Payers.Set(e.ID, *pk); err != nil {
-						return // not recorded, so not billed: it could never be relieved
-					}
-				}
-				g.Meter.Stored(*pk, EventSize(e))
-			}
-		}
+		g.bill(g.get(ctx), e)
 	}
 	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, e nostr.Event) bool {
 		if g.Meter != nil {
@@ -634,12 +621,32 @@ func (g *Gate) onCount(ctx context.Context, _ nostr.Filter) (bool, string) {
 	return true, "auth-required: COUNT is for members"
 }
 
+// bill charges the member on c for storing e.
+func (g *Gate) bill(c *conn, e nostr.Event) {
+	if g.Meter == nil || c == nil || !c.admitted.Load() {
+		return
+	}
+	if pk := c.pk.Load(); pk != nil {
+		if g.Payers != nil {
+			if err := g.Payers.Set(e.ID, *pk); err != nil {
+				return // not recorded, so not billed: it could never be relieved
+			}
+		}
+		g.Meter.Stored(*pk, EventSize(e))
+	}
+}
+
 func (g *Gate) onEvent(ctx context.Context, e nostr.Event) (bool, string) {
 	c := g.get(ctx)
 	if c == nil {
 		return true, "error: unknown connection"
 	}
 	if c.admitted.Load() {
+		// a member republishing a stranger's note keeps it: the store has it
+		// already, so the save is a duplicate and bills nobody; bill it here
+		if g.Lane != nil && g.Lane.Claim(e.ID) {
+			g.bill(c, e)
+		}
 		return false, ""
 	}
 	// a stranger's note goes to the lane, whoever delivers it: the signature

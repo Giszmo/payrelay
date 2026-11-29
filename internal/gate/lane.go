@@ -45,8 +45,8 @@ type LaneNote struct {
 
 // LaneStats counts what the lane saw, to judge how much slop arrives.
 type LaneStats struct {
-	Strained                                                                                                      atomic.Int64 // refused before the checks: the relay was strained
-	Accepted, Kind, Long, Links, Tags, NoMember, Mentions, Dup, KeyCap, MemberCap, IPCap, TotalCap, Deleted, Kept atomic.Int64
+	Strained                                                                                                               atomic.Int64 // refused before the checks: the relay was strained
+	Accepted, Kind, Long, Links, Tags, NoMember, Mentions, Dup, KeyCap, MemberCap, IPCap, TotalCap, Deleted, Kept, Claimed atomic.Int64
 }
 
 // Lane checks stranger notes against LaneConfig and remembers the accepted
@@ -205,23 +205,35 @@ func (l *Lane) Saved(id nostr.ID) bool {
 	return false
 }
 
+// Claim hands a saved lane note to a member who uploads it again: the note
+// leaves the lane, so the sweep never deletes it, and the member pays for
+// it from now on. It reports whether id was such a note.
+func (l *Lane) Claim(id nostr.ID) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	i := slices.IndexFunc(l.notes, func(n LaneNote) bool { return n.ID == id })
+	if i < 0 || !l.notes[i].Saved {
+		return false // not ours to give: a note the store refused was stored by someone else
+	}
+	l.notes = slices.Delete(l.notes, i, i+1)
+	l.Stats.Claimed.Add(1)
+	l.save()
+	return true
+}
+
 // Sweep ends notes older than Keep: it deletes saved ones whose author is
 // still a stranger and forgets the rest. A note whose delete fails stays
-// for the next sweep.
+// for the next sweep. It holds the lock throughout, so a member cannot claim
+// a note between the check and its delete; a day's notes are few.
 func (l *Lane) Sweep(now time.Time, tier func(nostr.PubKey) Tier, del func(nostr.ID) error) {
 	l.mu.Lock()
-	due := map[nostr.ID]LaneNote{}
+	defer l.mu.Unlock()
+	var out []LaneNote
 	for _, n := range l.notes {
-		if now.Sub(n.At) >= l.Cfg.Keep {
-			due[n.ID] = n
+		if now.Sub(n.At) < l.Cfg.Keep {
+			out = append(out, n)
+			continue
 		}
-	}
-	l.mu.Unlock()
-	if len(due) == 0 {
-		return
-	}
-	var failed []LaneNote
-	for _, n := range due {
 		if !n.Saved {
 			continue
 		}
@@ -230,19 +242,13 @@ func (l *Lane) Sweep(now time.Time, tier func(nostr.PubKey) Tier, del func(nostr
 			continue
 		}
 		if err := del(n.ID); err != nil {
-			failed = append(failed, n)
+			out = append(out, n)
 			continue
 		}
 		l.Stats.Deleted.Add(1)
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	// notes taken while del ran were appended after the ones looked at
-	out := failed
-	for _, n := range l.notes {
-		if _, ok := due[n.ID]; !ok {
-			out = append(out, n)
-		}
+	if len(out) == len(l.notes) {
+		return
 	}
 	l.notes = out
 	l.save()
