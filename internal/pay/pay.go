@@ -83,6 +83,9 @@ type Book struct {
 	Closed func(now time.Time) (bool, time.Time)
 	// Paid, when set, is told about each credited payment.
 	Paid func(pk nostr.PubKey, sats int64)
+	// Name, when set, looks up pk's profile name for the invoice
+	// description; ctx ends after NameTimeout. "" falls back to a short npub.
+	Name func(ctx context.Context, pk nostr.PubKey) string
 	// Commit, when set, makes a credit durable (saves the ledger) before
 	// the book records the invoice as credited, so a crash in between
 	// loses nothing and the ledger's own record stops a second credit.
@@ -212,7 +215,7 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 	b.issued[budget]++
 	b.mu.Unlock()
 
-	desc := fmt.Sprintf("%s: %d sats prepaid for %s", b.Relay, sats, pk.Hex()[:16])
+	desc := fmt.Sprintf("%s: %d sats prepaid for %s", b.Relay, sats, b.label(ctx, pk))
 	inv, err := b.Backend.Create(ctx, sats, desc, pk.Hex(), b.Expiry)
 	if err != nil {
 		return Invoice{}, err

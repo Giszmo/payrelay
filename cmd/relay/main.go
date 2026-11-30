@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -307,6 +308,19 @@ func main() {
 					MinSats: *minSats, MaxSats: *maxSats, Expiry: *invExpiry, PerMinute: *invRate, InvitePerMinute: *inviteRate,
 					Closed: capDet.SignupsClosed}
 				book.Commit = func() error { return ledger.Save(*ledgerPath) }
+				namePool := nostr.NewPool()
+				book.Name = func(ctx context.Context, pk nostr.PubKey) string {
+					f := nostr.Filter{Kinds: []nostr.Kind{0}, Authors: []nostr.PubKey{pk}, Limit: 1}
+					for e := range db.QueryEvents(f, 1) {
+						if n := pay.ProfileName(e); n != "" {
+							return n
+						}
+					}
+					if re := namePool.QuerySingle(ctx, strings.Split(*lookup, ","), f, nostr.SubscriptionOptions{}); re != nil {
+						return pay.ProfileName(re.Event)
+					}
+					return ""
+				}
 				book.Paid = func(pk nostr.PubKey, sats int64) {
 					nt.Send(pk, *relayName+": payment received", fmt.Sprintf("%s received your payment of %d sats. Thank you.", *relayName, sats))
 				}
@@ -462,11 +476,13 @@ func main() {
 			DefaultLimit:     cfg.PageSize,              // members may ask for more, or -1 for everything, and pay for it
 			MaxMessageLength: int(relay.MaxMessageSize), // T1 members may send up to -t1-message-size after AUTH
 		}
-		relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH; everyone else up to %d kB.", cfg.T1MessageSize/1_000_000, relay.MaxMessageSize/1000)
+		relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH, sponsored follows up to %d kB.", cfg.T1MessageSize/1_000_000, relay.MaxMessageSize/1000)
 		if g.Lane != nil {
 			relay.Info.Description += fmt.Sprintf(" Non-members may post short replies to members: kind 1, at most %d characters, no links, mentioning a member; they are deleted after %d days.", laneCfg.MaxChars, int(laneCfg.Keep.Hours()/24))
 		}
 		relay.Info.PaymentsURL = cfg.JoinURL
+		// khatru lists NIP-86, but no management method is set up here
+		relay.Info.SupportedNIPs = slices.DeleteFunc(relay.Info.SupportedNIPs, func(n any) bool { return n == 86 })
 	}
 
 	srv := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
