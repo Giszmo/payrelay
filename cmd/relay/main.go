@@ -81,7 +81,7 @@ func main() {
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
 		prices      = billing.DefaultPrices()
 		inviteEvery = flag.Duration("invite-every", 6*time.Hour, "a non-member key hears the NOTIFY pay invitation at most this often")
-		relayName   = flag.String("name", "this relay", "relay name in NOTIFY texts and the admin alert")
+		relayName   = flag.String("name", "this relay", "relay name in NIP-11, NOTIFY texts and the admin alert")
 		capState    = flag.String("capacity-state", "capacity.json", "keeps closed signups across restarts")
 		capCfg      = capacity.DefaultConfig()
 		adminNpub   = flag.String("admin-npub", "", "gets a NIP-17 DM when members alone keep the relay at capacity")
@@ -108,6 +108,7 @@ func main() {
 		invExpiry   = flag.Duration("invoice-expiry", time.Hour, "invoice lifetime")
 		invRate     = flag.Int("invoices-per-minute", 30, "cap on invoices the pay page issues per minute")
 		inviteRate  = flag.Int("invite-invoices-per-minute", 10, "cap on invoices in NOTIFY invitations per minute (they go to any key that AUTHs); past it the invitation carries only the pay link")
+		relayIcon   = flag.String("icon", "", "URL of the relay's icon in NIP-11 (empty: none)")
 		publicURL   = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/pay")
 		payersPath  = flag.String("payers", "payers", "lmdb directory remembering which key pays for each stored event")
 		freeReads   = flag.Int("free-reads", 0, "members' reads in 7 days that make an old event free for its payer (0: as many as cover a week of its storage at -cost-stored and -cost-served; -1: never)")
@@ -132,6 +133,10 @@ func main() {
 
 	relay := khatru.NewRelay()
 	relay.Info.Name = "pay-first relay"
+	if *relayName != "this relay" {
+		relay.Info.Name = *relayName
+	}
+	relay.Info.Icon = *relayIcon
 	db := &lmdb.LMDBBackend{Path: *dbPath}
 	os.MkdirAll(db.Path, 0o755)
 	if err := db.Init(); err != nil {
