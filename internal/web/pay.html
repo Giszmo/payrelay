@@ -57,6 +57,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
   <label for="sats">Amount in sats</label>
   <input id="sats" type="number" min="{{.Sheet.Min}}" step="1" value="{{.Sheet.Default}}">
   <button class="btn" id="payBtn" type="button">Get invoice</button>
+  <p style="margin-top:.8rem;font-size:.95rem">By paying you accept the <a href="{{.TermsURL}}">terms of service</a>. Top-ups are not refunded.</p>
   <p class="err" id="payErr" role="alert"></p>
   <div class="box" id="invoice" hidden>
     <img class="qr" id="qr" alt="Lightning invoice QR code">

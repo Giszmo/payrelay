@@ -87,6 +87,7 @@ func (s *Server) mayLookup(hash string) bool {
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", s.home)
 	mux.HandleFunc("GET /pay", s.page)
+	mux.HandleFunc("GET /terms", s.terms)
 	mux.HandleFunc("GET /robots.txt", s.robots)
 	mux.HandleFunc("GET /sitemap.xml", s.sitemap)
 	mux.HandleFunc("GET /assets/alfa-slab-one.woff2", s.font)

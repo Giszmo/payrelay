@@ -118,6 +118,7 @@ func main() {
 		inviteRate  = flag.Int("invite-invoices-per-minute", 10, "cap on invoices in NOTIFY invitations per minute (they go to any key that AUTHs); past it the invitation carries only the pay link")
 		relayIcon   = flag.String("icon", "", "URL of the relay's icon in NIP-11 and on its pages (empty: none)")
 		relayURL    = flag.String("relay-url", "", "wss URL clients connect to, shown on the home page, e.g. wss://relay.example (empty: the host of each request)")
+		contact     = flag.String("contact", "", "how to reach the operator, shown on the terms page and in NIP-11: an email address, an https URL or other text")
 		socialImage = flag.String("social-image", "", "URL of a 1200x630 image for link previews of the pages (empty: the icon)")
 		publicURL   = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/pay")
 		payersPath  = flag.String("payers", "payers", "lmdb directory remembering which key pays for each stored event")
@@ -150,6 +151,7 @@ func main() {
 		relay.Info.Name = *relayName
 	}
 	relay.Info.Icon = *relayIcon
+	relay.Info.Contact = *contact
 	db := &lmdb.LMDBBackend{Path: *dbPath}
 	os.MkdirAll(db.Path, 0o755)
 	if err := db.Init(); err != nil {
@@ -499,7 +501,10 @@ func main() {
 		// khatru lists NIP-86, but no management method is set up here
 		relay.Info.SupportedNIPs = slices.DeleteFunc(relay.Info.SupportedNIPs, func(n any) bool { return n == 86 })
 		if site != nil {
-			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage,
+			if u := strings.TrimSuffix(*relayURL, "/"); u != "" {
+				relay.Info.PostingPolicy = "http" + strings.TrimPrefix(u, "ws") + "/terms"
+			}
+			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage, Contact: *contact,
 				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off"}
 			if g.Lane != nil {
 				site.Site.LaneChars, site.Site.LaneKeep = laneCfg.MaxChars, laneCfg.Keep

@@ -143,6 +143,58 @@ func TestPayPageIsCanonicalOnThePayHost(t *testing.T) {
 	}
 }
 
+// The terms must let the operator delete freely, say what a top-up is, and
+// be linked from the pages people pay on.
+func TestTermsPage(t *testing.T) {
+	srv, l, _, s := newSite(t)
+	s.PublicURL = "https://pay.example"
+	s.Site.RelayURL = "wss://relay.example"
+	resp, body := get(t, srv.URL+"/terms")
+	if resp.StatusCode != 200 {
+		t.Fatalf("terms: %d", resp.StatusCode)
+	}
+	for _, want := range []string{
+		`<link rel="canonical" href="https://relay.example/terms">`,
+		`<title>test terms of service</title>`,
+		`We may delete any event, refuse any event, and limit or block any key or connection, at any time, for any reason or for none, without notice and without a refund.`,
+		`It is not a deposit.`,
+		`50% becomes the key's balance and 50% goes into its sponsor pool`,
+		`up to 10% of everything that was put into the pool`,
+		`Last changed on ` + TermsDate,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("terms lack %q", want)
+		}
+	}
+	if strings.Contains(body, "Contact") {
+		t.Error("a contact section without a contact")
+	}
+	for _, p := range []string{"/", "/pay"} {
+		if _, page := get(t, srv.URL+p); !strings.Contains(page, `href="https://relay.example/terms"`) {
+			t.Errorf("%s does not link the terms", p)
+		}
+	}
+	if _, home := get(t, srv.URL+"/"); !strings.Contains(home, "Can the relay delete my events?") {
+		t.Error("the questions do not say the relay may delete")
+	}
+	for contact, link := range map[string]string{
+		"admin@relay.example":                     `<a href="mailto:admin@relay.example">admin@relay.example</a>`,
+		"https://relay.example/contact":           `<a href="https://relay.example/contact">https://relay.example/contact</a>`,
+		"npub1xyz on Nostr":                       `<p>npub1xyz on Nostr</p>`,
+		`javascript:alert(1)`:                     `<p>javascript:alert(1)</p>`,
+		`Eve <eve@x.example>"><script>x</script>`: `&lt;script&gt;`,
+	} {
+		s.Site.Contact = contact
+		if _, body := get(t, srv.URL+"/terms"); !strings.Contains(body, link) || strings.Contains(body, "<script>x") {
+			t.Errorf("contact %q is not shown as %q", contact, link)
+		}
+	}
+	l.Share = 0
+	if _, body := get(t, srv.URL+"/terms"); strings.Contains(body, "sponsor") {
+		t.Error("with no sponsor share the terms still talk of a pool")
+	}
+}
+
 func TestRobotsAndSitemap(t *testing.T) {
 	srv, _, _, s := newSite(t)
 	s.PublicURL = "https://pay.example"
@@ -153,7 +205,8 @@ func TestRobotsAndSitemap(t *testing.T) {
 	}
 	resp, sm := get(t, srv.URL+"/sitemap.xml")
 	if !strings.Contains(resp.Header.Get("Content-Type"), "xml") ||
-		!strings.Contains(sm, "<loc>https://relay.example/</loc>") || !strings.Contains(sm, "<loc>https://pay.example/pay</loc>") {
+		!strings.Contains(sm, "<loc>https://relay.example/</loc>") || !strings.Contains(sm, "<loc>https://pay.example/pay</loc>") ||
+		!strings.Contains(sm, "<loc>https://relay.example/terms</loc>") {
 		t.Errorf("sitemap: %s", sm)
 	}
 	if resp, _ := get(t, srv.URL+"/assets/alfa-slab-one.woff2"); resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "font/woff2" {

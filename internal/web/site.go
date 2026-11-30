@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"slices"
 	"strconv"
@@ -20,7 +21,7 @@ import (
 // search engine, a link preview and a browser without JavaScript all see
 // what the relay costs.
 
-//go:embed base.html home.html pay.html
+//go:embed base.html home.html pay.html terms.html
 var pages embed.FS
 
 // Alfa Slab One, SIL Open Font License 1.1 (alfa-slab-one.OFL.txt): the
@@ -51,7 +52,13 @@ type Site struct {
 	LaneKeep  time.Duration
 	FreeAge   time.Duration // events older than this can become free for their payer; 0: never
 	NIPs      func() []int  // what NIP-11 lists
+	// Contact is how to reach the operator, for the terms page: an email
+	// address, an https URL or any other text. Empty: no contact section.
+	Contact string
 }
+
+// TermsDate is when terms.html last changed.
+const TermsDate = "30 November 2026"
 
 type example struct {
 	Name      string  `json:"name"`
@@ -187,6 +194,7 @@ type view struct {
 	RelayURL  string // wss://…
 	HomeURL   string // https://… of the relay's host, no trailing slash
 	PayURL    string
+	TermsURL  string
 	Canonical string
 	Title     string
 	Desc      string
@@ -198,8 +206,12 @@ type view struct {
 	Pool      float64 // sats of it that go to the sponsor pool
 	Lasts     string  // how long the suggested top-up's balance lasts that member
 	LaneFor   string  // how long a stranger's reply is kept
-	FAQ       []qa
-	LD        any // JSON-LD
+	Own1      float64 // the share of a top-up that reaches the balance
+	TermsDate string
+	// ContactURL is Contact as a link, when it is an email address or a URL.
+	ContactURL string
+	FAQ        []qa
+	LD         any // JSON-LD
 }
 
 func (s *Server) view(r *http.Request) view {
@@ -219,6 +231,7 @@ func (s *Server) view(r *http.Request) view {
 		RelayURL: "ws" + strings.TrimPrefix(home, "http"),
 		HomeURL:  home,
 		PayURL:   home + "/pay",
+		TermsURL: home + "/terms",
 		Card:     "summary",
 		Source:   Source,
 		Sheet:    s.sheet(),
@@ -231,6 +244,13 @@ func (s *Server) view(r *http.Request) view {
 		v.Card = "summary_large_image"
 	} else {
 		v.Image = v.Icon
+	}
+	v.Own1 = 1 - v.Sheet.Share
+	v.TermsDate = TermsDate
+	if c := v.Contact; strings.HasPrefix(c, "https://") {
+		v.ContactURL = c
+	} else if _, err := mail.ParseAddress(c); err == nil && !strings.ContainsAny(c, " <") {
+		v.ContactURL = "mailto:" + c
 	}
 	v.Pool = float64(int64(v.Sheet.Share * float64(v.Sheet.Default)))
 	v.Own = float64(v.Sheet.Default) - v.Pool
@@ -287,6 +307,7 @@ func (v view) faq() []qa {
 	if v.FreeAge > 0 {
 		out = append(out, qa{"Do I pay forever for a note that many people read?", "No. Once an event is older than " + span(v.FreeAge.Hours()/24) + " and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."})
 	}
+	out = append(out, qa{"Can the relay delete my events?", "Yes. We may delete or refuse any event and block any key at any time, as the terms of service say (" + v.TermsURL + "). Publish to other relays as well, and do not keep your only copy of anything here."})
 	out = append(out, qa{"Does deleting work?", "Yes, while you can write here. Deletion requests (NIP-09) and expiration times (NIP-40) are honoured, a deleted event stops costing you at once, and the relay does not take it back. A deletion request is a write like any other, so send it before your balance runs out."})
 	if v.NIPs != nil && len(v.NIPs()) > 0 {
 		var nips []string
@@ -334,6 +355,14 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "pay.html", v)
 }
 
+func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
+	v := s.view(r)
+	v.Canonical = v.TermsURL
+	v.Title = v.Name + " terms of service"
+	v.Desc = "The terms for using " + v.Name + ", a prepaid Nostr relay: what a top-up buys, and that the relay may delete or refuse any event at any time."
+	s.render(w, "terms.html", v)
+}
+
 func (s *Server) render(w http.ResponseWriter, name string, v view) {
 	var b bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&b, name, v); err != nil {
@@ -378,7 +407,7 @@ func (s *Server) sitemap(w http.ResponseWriter, r *http.Request) {
 		XMLName xml.Name `xml:"urlset"`
 		NS      string   `xml:"xmlns,attr"`
 		URLs    []loc    `xml:"url"`
-	}{NS: "http://www.sitemaps.org/schemas/sitemap/0.9", URLs: []loc{{v.HomeURL + "/"}, {v.PayURL}}}
+	}{NS: "http://www.sitemaps.org/schemas/sitemap/0.9", URLs: []loc{{v.HomeURL + "/"}, {v.PayURL}, {v.TermsURL}}}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.Write([]byte(xml.Header))
