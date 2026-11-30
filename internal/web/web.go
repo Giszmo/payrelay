@@ -216,6 +216,7 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 		"pubkey":        pk.Hex(),
 		"tier":          s.Ledger.Tier(pk).String(),
 		"balance_sats":  float64(a.Balance) / 1000,
+		"pool_sats":     float64(a.Pool) / 1000,
 		"spent_30d":     float64(a.Used.Sum(now)) / 1000,
 		"stored_mb":     float64(a.StoredBytes) / 1e6,
 		"days_left":     round(days, 1),

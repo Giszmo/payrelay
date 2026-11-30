@@ -50,11 +50,12 @@ func (iv *Inviter) Text(pk nostr.PubKey) string {
 	var lines []string
 	who := "nostr:" + nip19.EncodeNpub(pk)
 	switch {
-	case known && (acct.Spent > 0 || len(acct.Payments) > 0 || acct.Balance != 0) && !sponsored:
+	case known && (acct.Spent > 0 || len(acct.Payments) > 0 || acct.Balance != 0 || acct.PoolIn > 0):
+		// a payer first, even one members follow: it knows how to top up
 		lines = append(lines, fmt.Sprintf("The prepaid balance of %s on %s has run out, so this relay now treats it as a guest: reading only, and only while the relay is not busy.", who, iv.Relay),
 			"Top up to keep publishing here.")
 	case sponsored:
-		lines = append(lines, fmt.Sprintf("The access people you follow sponsor for %s on %s is used up for this month, so this relay now treats it as a guest: reading only, and only while the relay is not busy.", who, iv.Relay),
+		lines = append(lines, fmt.Sprintf("The access that members following %s sponsor on %s is used up, so this relay now treats it as a guest: reading only, and only while the relay is not busy.", who, iv.Relay),
 			"Pay for your own access to keep publishing here.")
 	default:
 		if closed, until := iv.closed(now); closed {
@@ -83,10 +84,10 @@ func (iv *Inviter) closed(now time.Time) (bool, time.Time) {
 	return iv.Closed(now)
 }
 
-// wasSponsored reports whether the trust job lists pk as T2, so a T3 answer
-// for it means its allowance or its sponsors' balances ran out.
+// wasSponsored reports whether a payer follows pk, so a T3 answer for it
+// means its sponsors' pools have no more room for it.
 func (l *Ledger) wasSponsored(pk nostr.PubKey) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.t2[pk]
+	return len(l.sponsors[pk]) > 0
 }

@@ -1,6 +1,6 @@
 // Trust job: reads the ledger, fetches the payers' follow lists and writes the
-// gate's member file (t1/t2 per key) plus the sponsor shares metering debits
-// T2 use from. The relay reloads the member file every minute.
+// gate's member file (t1/t2 per key) plus who sponsors whom, which tells the
+// metering whose pools a T2 key draws on. The relay reloads both every minute.
 package main
 
 import (
@@ -20,20 +20,17 @@ import (
 )
 
 func main() {
-	def := trust.DefaultParams()
 	var (
 		ledgerPath = flag.String("ledger", "ledger.json", "the relay's ledger (billing), read only")
 		dbPath     = flag.String("db", "data", "the relay's lmdb, searched first for follow lists ('' to skip)")
 		relays     = flag.String("relays", "wss://purplepag.es,wss://relay.damus.io,wss://relay.primal.net,wss://nos.lol", "public relays to fetch follow lists from ('' to skip)")
 		allowPath  = flag.String("allow", "allow.txt", "member file to write")
-		sponsors   = flag.String("sponsors", "sponsors.json", "sponsor shares to write")
+		sponsors   = flag.String("sponsors", "sponsors.json", "who sponsors whom, to write")
 		listsPath  = flag.String("lists", "follow-lists.json", "follow lists kept between runs")
 		blackPath  = flag.String("blacklist", "blacklist.txt", "keys that neither sponsor nor get sponsored (the relay's blacklist, read only)")
 		every      = flag.Duration("every", 0, "run again after this long (0: once)")
-		p          = def
+		p          trust.Params
 	)
-	flag.Float64Var(&p.Share, "share", def.Share, "share of a payer's period payments that funds their sponsor pool")
-	flag.Float64Var(&p.MinAllowance, "min-allowance", def.MinAllowance, "sats per period a follow needs to be t2")
 	flag.Parse()
 	black := &gate.KeyList{Path: *blackPath}
 	p.Banned = black.Has
@@ -82,7 +79,7 @@ func run(src trust.Source, p trust.Params, ledgerPath, listsPath, allowPath, spo
 	}
 	var payers []nostr.PubKey
 	for pk, e := range ledger {
-		if e.Balance > 0 {
+		if e.Pool > 0 { // a pool outlasts its payer's own balance
 			payers = append(payers, pk)
 		}
 	}
@@ -114,7 +111,7 @@ func run(src trust.Source, p trust.Params, ledgerPath, listsPath, allowPath, spo
 			t2++
 		}
 	}
-	log.Printf("trust: %d payers, %d with follow lists, %d t1, %d t2 in %v",
-		len(ledger), len(lists), len(payers), t2, time.Since(t0).Round(time.Millisecond))
+	log.Printf("trust: %d accounts, %d sponsors, %d with follow lists, %d t2 in %v",
+		len(ledger), len(payers), len(lists), t2, time.Since(t0).Round(time.Millisecond))
 	return nil
 }

@@ -83,7 +83,9 @@ func main() {
 		ledgerPath  = flag.String("ledger", "ledger.json", "the ledger, owned by this process: saved every flush and on exit")
 		whiteFile   = flag.String("whitelist", "whitelist.txt", "hex pubkeys that are always members and never billed; the trust job never writes it; reloaded with the member file")
 		blackFile   = flag.String("blacklist", "blacklist.txt", "hex pubkeys that are never members and may not write, whatever they paid; reloaded with the member file")
-		sponsorPath = flag.String("sponsors", "sponsors.json", "t2 sponsor shares from the trust job, reloaded with the member file")
+		sponsorPath = flag.String("sponsors", "sponsors.json", "who sponsors whom, from the trust job, reloaded with the member file")
+		sponsorShare = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
+		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
 		prices      = billing.DefaultPrices()
 		inviteEvery = flag.Duration("invite-every", 6*time.Hour, "a non-member key hears the NOTIFY pay invitation at most this often")
@@ -167,6 +169,10 @@ func main() {
 			ledger = billing.NewLedger(prices)
 			ledger.BTCUSD = rate.USD
 			ledger.LowDays = *lowDays
+			if *sponsorShare < 0 || *sponsorShare >= 1 || *maxDraw < 0 || *maxDraw > 1 {
+				log.Fatalf("-sponsor-share must be in [0, 1) and -sponsor-max-draw in [0, 1]")
+			}
+			ledger.Share, ledger.MaxDraw = *sponsorShare, *maxDraw
 			if err := ledger.Load(*ledgerPath); err != nil {
 				log.Fatalf("ledger: %v", err) // never start over an unreadable ledger: it would be overwritten
 			}
@@ -189,10 +195,10 @@ func main() {
 			if ledger != nil {
 				sp, err := billing.LoadSponsors(*sponsorPath)
 				if err != nil && !os.IsNotExist(err) {
-					log.Printf("sponsors: %v (keeping the old shares)", err)
+					log.Printf("sponsors: %v (keeping the old ones)", err)
 					return
 				}
-				ledger.SetMembers(file.Keys(gate.T2), sp)
+				ledger.SetSponsors(sp)
 			}
 		}
 		reload()

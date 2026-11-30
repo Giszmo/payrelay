@@ -3,7 +3,10 @@
 A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
 
 - **T1** members prepay a balance in sats and are billed for what they use.
-- **T2** are the follows of paying members, funded from a share of their payments.
+- **T2** are the follows of paying members. Half of every payment goes to the
+  payer's sponsor pool instead of its balance, and everyone the payer follows
+  pays their use from that pool, each a tenth of what the payer put in at most.
+  What they never draw stays with the relay.
 - **T3** strangers may read while the relay has spare capacity; the stranger
   allotment shrinks to zero when the relay gets busy, so members are never
   crowded out.
@@ -36,7 +39,7 @@ echo "<64 hex chars>" > relay.sk   # the relay's own key: signs DMs to members a
 ./relay -addr 127.0.0.1:7447 -name relay.example -public-url https://relay.example \
   -relay-key relay.sk -admin-npub npub1... \
   -lightning phoenixd -phoenixd-password-file phoenixd.pw
-./trust -every 1h          # sponsor pools for payers' follows, in a second process
+./trust -every 1h          # who sponsors whom, from payers' follow lists, in a second process
 ```
 
 Put TLS in front (Caddy, nginx) and pass `-trusted-proxies <proxy IP>` so bans
@@ -79,9 +82,11 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-capacity-cpu`, `-capacity-window`, `-capacity-cooldown` | 90%, 15 min, 24 h | when new signups close |
 | `-trusted-proxies` | | the edge proxy's IPs |
 
-Trust job (`./trust -h`): `-share` (0.2) is the part of each payer's payments
-that funds their follows, `-min-allowance` (10 sats per 30 days) the least a
-follow needs to become T2.
+Sponsoring: `-sponsor-share` (0.5) is the part of every payment that goes to
+the payer's sponsor pool, `-sponsor-max-draw` (0.1) the most one follow may
+draw from a sponsor, as a share of all the sponsor put into its pool. A pool
+does not expire and outlasts its payer's own balance. The trust job
+(`./trust -h`) only finds out who follows whom.
 
 ## Operations
 
@@ -96,7 +101,7 @@ State lives in the working directory (paths are flags):
 | `notify.json` | relay | how each member wants to be told (contains email addresses) |
 | `capacity.json` | relay | closed-signups state |
 | `lane.json` | relay | stranger notes of the last 7 days: who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
-| `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | T1/T2 member file and sponsor shares; the relay reloads them every minute and on SIGHUP |
+| `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | T1/T2 member file and who sponsors whom; the relay reloads them every minute and on SIGHUP |
 
 - **Stop** with SIGTERM: the relay prices the last minute of use and saves the
   ledger before exiting. SIGKILL loses up to one flush of debits.
@@ -138,7 +143,7 @@ Layout:
 | path | what |
 |---|---|
 | `cmd/relay` | the relay |
-| `cmd/trust` | trust job: sponsor pools from payers' follow lists, writes the member file |
+| `cmd/trust` | trust job: who sponsors whom from payers' follow lists, writes the member file |
 | `cmd/flood`, `cmd/seed`, `bench.sh` | load tests |
 | `cmd/authprobe` | records what a relay answers to a NIP-42 AUTH |
 | `internal/gate` | admission, tiers, stranger allotment, load shedding |

@@ -1,6 +1,7 @@
 package billing
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ func key() nostr.PubKey { return nostr.GetPublicKey(nostr.Generate()) }
 func newTestLedger() (*Ledger, *time.Time) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	l := NewLedger(testPrices())
+	l.Share = 0 // payments are all balance, unless a test is about the pool
 	l.Now = func() time.Time { return now }
 	l.BTCUSD = func() float64 { return 100_000 } // $1 = 1e6 msat
 	return l, &now
@@ -78,59 +80,233 @@ func TestT1PaysOwnUseAndLapses(t *testing.T) {
 	}
 }
 
-func TestT2DrawsFromSponsorsProRata(t *testing.T) {
-	l, now := newTestLedger()
-	alice, bob, f := key(), key(), key()
-	l.Credit(alice, 100_000)
-	l.Credit(bob, 100_000)
-	// 30 sats allowance: 20 from alice, 10 from bob
-	l.SetMembers([]nostr.PubKey{f}, Sponsors{f: {alice: 20, bob: 10}})
-	if l.Tier(f) != gate.T2 {
-		t.Fatal("sponsored follow not T2")
+// Leo's rule: of 1000 sats paid, 500 are the payer's and 500 sponsor its
+// follows, none of whom may take more than 50.
+func TestPaymentSplitsBetweenBalanceAndPool(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Share, l.MaxDraw = DefaultShare, DefaultMaxDraw
+	alice, f := key(), key()
+	l.Credit(alice, 1_000_000)
+	a, _ := l.Account(alice)
+	if a.Balance != 500_000 || a.Pool != 500_000 || a.PoolIn != 500_000 {
+		t.Fatalf("1000 sats paid: %+v", a)
 	}
-	l.Use(f, Usage{Queries: 900}) // 9000 msat
+	l.SetSponsors(Sponsors{f: {alice}})
+	if l.Tier(f) != gate.T2 {
+		t.Fatal("a payer's follow is not T2")
+	}
+	l.Use(f, Usage{Queries: 4000}) // 40 sats
+	if cs := l.Flush(); cs[0].Paid[alice] != 40_000 || cs[0].Unpaid != 0 {
+		t.Fatalf("draw %+v", cs[0])
+	}
+	// the follow's use comes out of the pool, never out of the payer's balance
+	if a, _ := l.Account(alice); a.Balance != 500_000 || a.Pool != 460_000 || a.PoolIn != 500_000 {
+		t.Fatalf("after the draw: %+v", a)
+	}
+	l.Use(f, Usage{Queries: 4000}) // 40 more: only 10 are left of its 50
+	if cs := l.Flush(); cs[0].Paid[alice] != 10_000 || cs[0].Unpaid != 30_000 {
+		t.Fatalf("capped draw %+v", cs[0])
+	}
+	if l.Tier(f) != gate.T3 {
+		t.Fatal("a follow that drew its 10% is not T3")
+	}
+	// time does not renew the cap, a new payment does: 10% of 1000 in the pool
+	l.Now = func() time.Time { return time.Date(2028, 1, 1, 0, 0, 0, 0, time.UTC) }
+	if l.Tier(f) != gate.T3 {
+		t.Fatal("the cap came back with time")
+	}
+	l.Credit(alice, 1_000_000)
+	if l.Tier(f) != gate.T2 {
+		t.Fatal("a top-up did not raise the follow's cap")
+	}
+	l.Use(f, Usage{Queries: 9000}) // 90 sats: 50 more fit
+	if cs := l.Flush(); cs[0].Paid[alice] != 50_000 || cs[0].Unpaid != 40_000 {
+		t.Fatalf("draw after the top-up %+v", cs[0])
+	}
+	if fa, _ := l.Account(f); fa.From[alice.Hex()] != 100_000 || fa.Balance != 0 {
+		t.Fatalf("follow %+v", fa)
+	}
+}
+
+// every follow draws on the same pool, and together they cannot take more
+// than is in it
+func TestAllFollowsShareOnePool(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Share, l.MaxDraw = 0.5, 0.1
+	alice := key()
+	l.Credit(alice, 1_000_000) // pool 500 sats, 50 per follow
+	fs := make([]nostr.PubKey, 12)
+	sp := Sponsors{}
+	for i := range fs {
+		fs[i] = key()
+		sp[fs[i]] = []nostr.PubKey{alice}
+	}
+	l.SetSponsors(sp)
+	for _, f := range fs {
+		l.Use(f, Usage{Queries: 6000}) // 60 sats each, 720 in all
+	}
+	var paid, unpaid int64
+	for _, c := range l.Flush() {
+		if c.Paid[alice] > 50_000 {
+			t.Errorf("one follow drew %d msat, over its 10%%", c.Paid[alice])
+		}
+		paid += c.Paid[alice]
+		unpaid += c.Unpaid
+	}
+	if paid != 500_000 || unpaid != 220_000 {
+		t.Fatalf("paid %d unpaid %d", paid, unpaid)
+	}
+	if a, _ := l.Account(alice); a.Pool != 0 || a.Balance != 500_000 {
+		t.Fatalf("payer %+v", a)
+	}
+	for _, f := range fs {
+		if l.Tier(f) != gate.T3 {
+			t.Fatal("a follow of an empty pool is not T3")
+		}
+	}
+}
+
+// a key several payers follow draws on all their pools, by the room each
+// has for it
+func TestT2DrawsFromSeveralPools(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Share, l.MaxDraw = 0.5, 0.1
+	alice, bob, f := key(), key(), key()
+	l.Credit(alice, 400_000) // pool 200 sats, 20 for f
+	l.Credit(bob, 200_000)   // pool 100 sats, 10 for f
+	l.SetSponsors(Sponsors{f: {alice, bob, alice}})
+	l.Use(f, Usage{Queries: 900}) // 9 sats
 	cs := l.Flush()
 	if cs[0].Paid[alice] != 6000 || cs[0].Paid[bob] != 3000 || cs[0].Unpaid != 0 {
 		t.Fatalf("split %+v", cs[0])
 	}
-	if a, _ := l.Account(alice); a.Balance != 94_000 {
-		t.Fatalf("alice %d", a.Balance)
-	}
-	// the allowance caps the draws: 21000 left of 30000
-	l.Use(f, Usage{Queries: 3000}) // 30000 msat
+	l.Use(f, Usage{Queries: 3000}) // 30 sats: 21 are left
 	cs = l.Flush()
-	if got := cs[0].Paid[alice] + cs[0].Paid[bob]; got != 21_000 || cs[0].Unpaid != 9_000 {
+	if cs[0].Paid[alice] != 14_000 || cs[0].Paid[bob] != 7_000 || cs[0].Unpaid != 9_000 {
 		t.Fatalf("capped draw %+v", cs[0])
 	}
 	if l.Tier(f) != gate.T3 {
-		t.Fatal("T2 with its allowance drawn is not T3")
-	}
-	// the draws age out of the period and the allowance comes back
-	*now = now.Add(Period + 24*time.Hour)
-	if l.Tier(f) != gate.T2 {
-		t.Fatal("allowance did not renew after the period")
+		t.Fatal("T2 with its caps drawn is not T3")
 	}
 }
 
-func TestT2LapsesWhenSponsorsAreBroke(t *testing.T) {
+// odd amounts: nothing is lost to rounding and no pool goes below zero
+func TestDrawRoundingStaysInsideTheRooms(t *testing.T) {
 	l, _ := newTestLedger()
-	alice, bob, f := key(), key(), key()
-	l.Credit(alice, 5)
-	l.Credit(bob, 100_000)
-	l.SetMembers([]nostr.PubKey{f}, Sponsors{f: {alice: 20, bob: 10}})
-	l.Queried(alice, 0) // 10 msat: alice is overdrawn
-	l.Flush()
-	// only bob's 10 sats remain, and only bob pays
-	l.Use(f, Usage{Queries: 2000}) // 20000 msat
+	l.Share, l.MaxDraw = 0.5, 0.1
+	a, b, c, f := key(), key(), key(), key()
+	l.Credit(a, 60)  // pool 30, 3 for f
+	l.Credit(b, 60)  // pool 30, 3 for f
+	l.Credit(c, 140) // pool 70, 7 for f
+	l.SetSponsors(Sponsors{f: {a, b, c}})
+	l.Served(f, 5000) // 10 msat of 13 msat room
 	cs := l.Flush()
-	if cs[0].Paid[bob] != 10_000 || cs[0].Paid[alice] != 0 || cs[0].Unpaid != 10_000 {
-		t.Fatalf("draw with alice broke: %+v", cs[0])
+	sum := cs[0].Paid[a] + cs[0].Paid[b] + cs[0].Paid[c]
+	if sum != 10 || cs[0].Unpaid != 0 || cs[0].Paid[a] > 3 || cs[0].Paid[b] > 3 || cs[0].Paid[c] > 7 {
+		t.Fatalf("%+v", cs[0])
+	}
+	l.Served(f, 5000) // 10 more: 3 fit
+	cs = l.Flush()
+	if got := cs[0].Paid[a] + cs[0].Paid[b] + cs[0].Paid[c]; got != 3 || cs[0].Unpaid != 7 {
+		t.Fatalf("%+v", cs[0])
+	}
+	for _, pk := range []nostr.PubKey{a, b, c} {
+		if acct, _ := l.Account(pk); acct.Pool < 0 || acct.Pool+7 < acct.PoolIn-acct.PoolIn/10 {
+			t.Fatalf("pool %+v", acct)
+		}
+	}
+}
+
+// a pool was paid for, so it sponsors on when its payer's own balance is
+// gone; and a payer with a balance pays its own use, never from a pool
+func TestPoolOutlastsItsPayersBalance(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Share, l.MaxDraw = 0.5, 0.1
+	alice, bob := key(), key()
+	l.Credit(alice, 100_000) // 50 sats balance, 50 pool
+	l.Credit(bob, 20)        // 10 msat balance
+	l.SetSponsors(Sponsors{bob: {alice}, alice: {alice}})
+	l.Queried(bob, 0) // 10 msat from bob's own balance
+	if cs := l.Flush(); cs[0].Paid[bob] != 10 || len(cs[0].Paid) != 1 {
+		t.Fatalf("a payer's own use: %+v", cs[0])
+	}
+	if l.Tier(bob) != gate.T2 {
+		t.Fatal("a lapsed payer a member follows is not T2")
+	}
+	l.Served(alice, 30_000_000) // 60 sats: alice is overdrawn
+	l.Flush()
+	if l.Tier(alice) != gate.T3 {
+		t.Fatal("a key drew on its own pool")
+	}
+	if l.Tier(bob) != gate.T2 {
+		t.Fatal("the pool died with its payer's balance")
 	}
 	l.Queried(bob, 0)
-	l.Credit(bob, -100_000+10_000+10) // bob at 0 after this flush
-	l.Flush()
+	cs := l.Flush()
+	if len(cs) != 1 || cs[0].Paid[alice] != 10 {
+		t.Fatalf("draw on a lapsed payer's pool: %+v", cs)
+	}
+	if a, _ := l.Account(alice); a.Pool != 50_000-10 || a.Balance >= 0 {
+		t.Fatalf("alice %+v", a)
+	}
+}
+
+// with no share, payments are all balance and nobody is sponsored
+func TestNoShareNoSponsoring(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Share = 0
+	alice, f := key(), key()
+	l.Credit(alice, 1000)
+	l.SetSponsors(Sponsors{f: {alice}})
+	if a, _ := l.Account(alice); a.Balance != 1000 || a.Pool != 0 {
+		t.Fatalf("%+v", a)
+	}
 	if l.Tier(f) != gate.T3 {
-		t.Fatal("T2 with no sponsor able to pay is not T3")
+		t.Fatal("sponsored without a pool")
+	}
+}
+
+func TestSaveLoadKeepsPoolsAndDraws(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Share, l.MaxDraw = 0.5, 0.1
+	alice, f := key(), key()
+	l.Credit(alice, 100_000)
+	l.SetSponsors(Sponsors{f: {alice}})
+	l.Use(f, Usage{Queries: 300}) // 3 sats
+	l.Flush()
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	if err := l.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	l2, _ := newTestLedger()
+	l2.Share, l2.MaxDraw = 0.5, 0.1
+	if err := l2.Load(path); err != nil {
+		t.Fatal(err)
+	}
+	l2.SetSponsors(Sponsors{f: {alice}})
+	if a, _ := l2.Account(alice); a.Pool != 47_000 || a.PoolIn != 50_000 || a.Balance != 50_000 {
+		t.Fatalf("payer %+v", a)
+	}
+	l2.Use(f, Usage{Queries: 300}) // 3 more: 2 are left of its 5
+	if cs := l2.Flush(); cs[0].Paid[alice] != 2000 || cs[0].Unpaid != 1000 {
+		t.Fatalf("the cap forgot the draws before the restart: %+v", cs[0])
+	}
+}
+
+func TestLoadSponsors(t *testing.T) {
+	alice, f := key(), key()
+	path := filepath.Join(t.TempDir(), "sponsors.json")
+	if err := os.WriteFile(path, []byte(`{"`+f.Hex()+`": ["`+alice.Hex()+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadSponsors(path)
+	if err != nil || len(s) != 1 || len(s[f]) != 1 || s[f][0] != alice {
+		t.Fatalf("%v %v", s, err)
+	}
+	// the format before pools ({follow: {sponsor: sats}}) must not load as nobody
+	os.WriteFile(path, []byte(`{"`+f.Hex()+`": {"`+alice.Hex()+`": 20}}`), 0o600)
+	if _, err := LoadSponsors(path); err == nil {
+		t.Fatal("the old format loaded")
 	}
 }
 
@@ -189,7 +365,7 @@ func TestInviterWording(t *testing.T) {
 	if s := iv.Text(lapsed); !strings.Contains(s, "has run out") {
 		t.Fatalf("lapsed: %q", s)
 	}
-	l.SetMembers([]nostr.PubKey{sponsored}, Sponsors{})
+	l.SetSponsors(Sponsors{sponsored: {lapsed}})
 	if s := iv.Text(sponsored); !strings.Contains(s, "sponsor") || !strings.Contains(s, "used up") {
 		t.Fatalf("sponsored: %q", s)
 	}
@@ -209,28 +385,13 @@ func TestInviterWording(t *testing.T) {
 	}
 }
 
-// review fix: a sponsor pays at most its balance for another key's use
-func TestSponsorNotOverdrawn(t *testing.T) {
-	l, _ := newTestLedger()
-	alice, f := key(), key()
-	l.Credit(alice, 1)
-	l.SetMembers([]nostr.PubKey{f}, Sponsors{f: {alice: 200}})
-	l.Served(f, 50_000_000) // 100000 msat
-	cs := l.Flush()
-	if cs[0].Paid[alice] != 1 || cs[0].Unpaid != 99_999 {
-		t.Fatalf("%+v", cs[0])
-	}
-	if a, _ := l.Account(alice); a.Balance != 0 {
-		t.Fatalf("sponsor balance %d", a.Balance)
-	}
-}
-
 // review fix: Save must not encode maps Flush and Credit are writing (-race)
 func TestSaveConcurrentWithFlush(t *testing.T) {
 	l, _ := newTestLedger()
+	l.Share, l.MaxDraw = 0.5, 1 // the follow's draws write the From map Save encodes
 	alice, f := key(), key()
 	l.Credit(alice, 1e12)
-	l.SetMembers([]nostr.PubKey{f}, Sponsors{f: {alice: 1e9}})
+	l.SetSponsors(Sponsors{f: {alice}})
 	path := filepath.Join(t.TempDir(), "ledger.json")
 	done := make(chan struct{})
 	stop := time.Now().Add(300 * time.Millisecond)

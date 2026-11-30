@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,7 +29,7 @@ var pages embed.FS
 //go:embed alfa-slab-one.woff2
 var displayFont []byte
 
-var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num, "size": size}).ParseFS(pages, "*.html"))
+var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num, "size": size, "pct": pct}).ParseFS(pages, "*.html"))
 
 // Source is where the relay software lives; the pages link it.
 const Source = "https://github.com/Giszmo/payrelay"
@@ -75,6 +76,10 @@ type sheet struct {
 	Max     int64     `json:"max_sats"`
 	Ex      []example `json:"examples"`
 	Email   bool      `json:"email"`
+	// Share of every payment goes to the payer's sponsor pool, not its
+	// balance; MaxDraw of the pool is the most one follow may draw.
+	Share   float64 `json:"sponsor_share"`
+	MaxDraw float64 `json:"sponsor_max_draw"`
 }
 
 func (s *Server) sheet() sheet {
@@ -103,8 +108,13 @@ func (s *Server) sheet() sheet {
 		Max:     s.Book.MaxSats,
 		Ex:      ex,
 		Email:   s.Email,
+		Share:   s.Ledger.Share,
+		MaxDraw: s.Ledger.MaxDraw,
 	}
 }
+
+// pct prints a share as a percentage.
+func pct(v float64) string { return num(v*100, 1) + "%" }
 
 // num prints v with thousands separators and at most digits decimals.
 func num(v any, digits int) string {
@@ -183,8 +193,10 @@ type view struct {
 	Card      string // twitter card type
 	Source    string
 	Sheet     sheet
-	Median    float64 // sats a month for the median example member
-	Lasts     string  // how long the suggested top-up lasts that member
+	Median    float64 // sats a month the median example member uses
+	Own       float64 // sats of the suggested top-up that reach the balance
+	Pool      float64 // sats of it that go to the sponsor pool
+	Lasts     string  // how long the suggested top-up's balance lasts that member
 	LaneFor   string  // how long a stranger's reply is kept
 	FAQ       []qa
 	LD        any // JSON-LD
@@ -220,10 +232,12 @@ func (s *Server) view(r *http.Request) view {
 	} else {
 		v.Image = v.Icon
 	}
+	v.Pool = float64(int64(v.Sheet.Share * float64(v.Sheet.Default)))
+	v.Own = float64(v.Sheet.Default) - v.Pool
 	if len(v.Sheet.Ex) > 0 {
 		v.Median = v.Sheet.Ex[0].MonthSats
 		if v.Median > 0 {
-			v.Lasts = span(float64(v.Sheet.Default) / v.Median * 30)
+			v.Lasts = span(v.Own / v.Median * 30)
 		}
 	}
 	return v
@@ -233,9 +247,18 @@ func (s *Server) view(r *http.Request) view {
 // markup, so they are plain text.
 func (v view) faq() []qa {
 	n := v.Name
-	writers := "a paying member or someone members sponsor by following them"
+	who := []string{"a paying member"}
+	if v.Sheet.Share > 0 {
+		who = append(who, "someone members sponsor by following them")
+	}
 	if v.LaneChars > 0 {
-		writers = "a paying member, someone members sponsor by following them, or a visitor sending a short reply to a member"
+		who = append(who, "a visitor sending a short reply to a member")
+	}
+	writers := who[0]
+	if n := len(who); n == 2 {
+		writers += " or " + who[1]
+	} else if n > 2 {
+		writers = strings.Join(who[:n-1], ", ") + ", or " + who[n-1]
 	}
 	amount := "any amount from " + num(v.Sheet.Min, 0) + " sats"
 	if v.Sheet.Max > 0 {
@@ -245,13 +268,21 @@ func (v view) faq() []qa {
 	if v.Strangers {
 		left = "you can still read, but you can't publish or delete"
 	}
+	if v.Sheet.Share > 0 {
+		left += " until you top up, unless a member who follows you has room for you in their sponsor pool"
+	} else {
+		left += " until you top up"
+	}
 	out := []qa{
 		{"Why pay for a Nostr relay?", "A free relay pays for its storage and traffic out of someone's pocket and keeps spam out with filters. On " + n + " everyone who writes is " + writers + ". Spam has no cheap way in, and the relay's income grows with its load."},
 		{"Is it a subscription?", "No. You prepay a balance in sats, and what you use is charged to it as you go. Top up whenever you like, with " + amount + "."},
-		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + " until you top up. If you picked a notification on the pay page, the relay messages you when your balance is running low and again when it is empty."},
+		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + ". If you picked a notification on the pay page, the relay messages you when your balance is running low and again when it is empty."},
 		{"Can I pay for someone else?", "Yes. The pay page takes any npub, so you can top up a friend's balance as easily as your own."},
-		{"How do the people I follow get access?", "A share of what you paid in during the last 30 days is split evenly among the people you follow. Someone whose shares from all the members following them add up to the minimum allowance can publish here without paying. Their use is charged to those members, never beyond the allowance. A small top-up spread over hundreds of follows is too thin to sponsor anyone, and your shares lapse once your last payment is more than 30 days old."},
 		{"Why do the prices in sats change?", "The server is paid for in dollars, so prices are set in dollars and converted at the current Bitcoin price each time use is charged. When Bitcoin rises, the price in sats falls."},
+	}
+	if sh := v.Sheet.Share; sh > 0 {
+		def := float64(v.Sheet.Default)
+		out = slices.Insert(out, 4, qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. Everyone you follow can publish here, and what they use is charged to that pool instead of to them. One person can draw at most " + pct(v.Sheet.MaxDraw) + " of what you put into the pool: of a " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody takes more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + ". The pool does not expire and keeps working when your own balance is empty. What the people you follow never use stays with the relay."})
 	}
 	if v.FreeAge > 0 {
 		out = append(out, qa{"Do I pay forever for a note that many people read?", "No. Once an event is older than " + span(v.FreeAge.Hours()/24) + " and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."})
@@ -274,7 +305,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	v.Title = v.Name + ": a paid Nostr relay, billed by use in sats"
 	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning and pay only for what you store, download and query."
 	if v.Median > 0 {
-		v.Desc += fmt.Sprintf(" We estimate a typical member at about %s sats a month.", num(v.Median, 0))
+		v.Desc += fmt.Sprintf(" We estimate a typical member's use at about %s sats a month.", num(v.Median, 0))
 	}
 	v.FAQ = v.faq()
 	var qs []any

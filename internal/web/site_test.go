@@ -45,7 +45,10 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 		`href="https://pay.example/pay"`,
 		`<title>test: a paid Nostr relay`,
 		`up to 32 MB`, `up to 512 kB`, `up to 280 characters`, `after 7 days`, `older than 30 days`, `Everyone can read`,
-		`lasts about 17 months`,
+		`puts 500 on your balance, which lasts about 8 months`, // 500 of the 1,000 sat top-up are the member's
+		`50% goes into the member's sponsor pool`, `up to 10% of what the member put into the pool`,
+		`500 sats sponsor the people you follow and nobody takes more than 50.`,
+		`"sponsor_share":0.5`,
 		`16.67 sats`, // storage per MB-month at $60,000
 		`59 sats`,    // the median member's month
 		`NIP-01, 09, 42`,
@@ -79,7 +82,7 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 // must not promise what is switched off: reading for strangers, the reply
 // lane, free old events.
 func TestHomePageDefaults(t *testing.T) {
-	srv, _, _, s := newSite(t)
+	srv, l, _, s := newSite(t)
 	s.Site = Site{T1Bytes: 500_000, MaxBytes: 64_000}
 	_, body := get(t, srv.URL+"/")
 	host := strings.TrimPrefix(srv.URL, "http://")
@@ -90,6 +93,17 @@ func TestHomePageDefaults(t *testing.T) {
 		if regexp.MustCompile(no).MatchString(body) {
 			t.Errorf("says %q though that is off", no)
 		}
+	}
+	if !strings.Contains(body, "sponsor") {
+		t.Error("sponsoring is on by default and the page does not say so")
+	}
+	l.Share = 0
+	_, plain := get(t, srv.URL+"/")
+	if regexp.MustCompile(`(?i)sponsor[^_]|vouch`).MatchString(plain) || !strings.Contains(plain, "lasts about 17 months") {
+		t.Error("with no sponsor share the page still talks of sponsoring, or the top-up is not all balance")
+	}
+	if _, pay := get(t, srv.URL+"/pay"); strings.Contains(pay, "sponsor pool instead") {
+		t.Error("with no sponsor share the pay page still splits the top-up")
 	}
 	if !strings.Contains(body, "up to 500 kB") || !strings.Contains(body, "up to 64 kB") {
 		t.Error("limits under 1 MB are not shown in kB")

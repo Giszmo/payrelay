@@ -87,7 +87,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
   <div class="wrap hero-grid">
     <div>
       <h1>The Nostr relay you pay for by use</h1>
-      <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance in sats over Lightning, and it is charged for what you store, download and query.{{if .Median}} We estimate a typical member at about {{num .Median 0}} sats a month.{{end}} A share of what you pay in sponsors the people you follow.</p>
+      <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance in sats over Lightning, and it is charged for what you store, download and query.{{if .Median}} We estimate a typical member's use at about {{num .Median 0}} sats a month.{{end}}{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} sponsors the people you follow, so they can publish here too.{{end}}</p>
       <div class="addr"><code id="relay">{{.RelayURL}}</code><button type="button" id="copy">Copy address</button></div>
       <p class="actions"><a class="btn" href="{{.PayURL}}">Become a member</a> <span>From {{num .Sheet.Min 0}} sats. No subscription.</span></p>
     </div>
@@ -99,18 +99,18 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
 <main>
 <section id="access" class="wrap sec">
   <h2>Who can do what</h2>
-  <p class="intro">{{if .Strangers}}Everyone can read. {{end}}Writing is for people who pay and the people they vouch for by following them, which is what keeps spam out.</p>
+  <p class="intro">{{if .Strangers}}Everyone can read. {{end}}Writing is for people who pay{{if .Sheet.Share}} and the people they vouch for by following them{{end}}, which is what keeps spam out.</p>
   <div class="tiers">
     <div class="tier">
       <h3>Members</h3>
       <p>Anyone with a balance. Publish any kind of event up to {{size .T1Bytes}}, and ask for as many results as you want.</p>
       <p class="pays"><b>Who pays</b> You, for what you use.</p>
     </div>
-    <div class="tier">
+    {{if .Sheet.Share}}<div class="tier">
       <h3>People members follow</h3>
-      <p>A share of what each member paid in over the last 30 days is split evenly among the people they follow. Someone whose shares add up to the minimum allowance can publish events up to {{size .MaxBytes}} without paying anything.</p>
-      <p class="pays"><b>Who pays</b> The members following them, up to that allowance.</p>
-    </div>
+      <p>Of every top-up, {{pct .Sheet.Share}} goes into the member's sponsor pool. Everyone the member follows can publish events up to {{size .MaxBytes}} without paying anything. Each of them can draw up to {{pct .Sheet.MaxDraw}} of what the member put into the pool.</p>
+      <p class="pays"><b>Who pays</b> The pools of the members following them. What nobody draws stays with the relay.</p>
+    </div>{{end}}
     {{if .Strangers}}<div class="tier">
       <h3>Everyone else</h3>
       <p>Read for free while the relay has room. When it gets busy, visitors are turned away first.{{if .LaneChars}} You can also reply to a member with a text note of up to {{.LaneChars}} characters, without links. Replies are deleted after {{.LaneFor}} unless you become a member.{{end}}</p>
@@ -127,7 +127,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
     <div class="est">
       <h3>Estimate your month</h3>
       <p class="est-out"><output id="estSats">{{num .Median 0}}</output><small>sats a month</small></p>
-      <p class="est-sub" id="estSub">{{if .Lasts}}A top-up of {{num .Sheet.Default 0}} sats lasts about {{.Lasts}}.{{end}}</p>
+      <p class="est-sub" id="estSub">{{if .Lasts}}A top-up of {{num .Sheet.Default 0}} sats puts {{num .Own 0}} on your balance, which lasts about {{.Lasts}}.{{end}}</p>
       <div id="estControls" hidden>
         <label for="st">Stored <output id="stOut"></output></label>
         <input type="range" id="st" min="0" max="100" step="0.1">
@@ -159,7 +159,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
   <h2>Join in three steps</h2>
   <ol class="steps">
     <li><h3>Add the relay</h3><p>Put <code>{{.RelayURL}}</code> into the relay list of your Nostr client.</p></li>
-    <li><h3>Top up</h3><p>Pay a Lightning invoice for any amount from {{num .Sheet.Min 0}} sats. Your balance is there as soon as the payment arrives.</p></li>
+    <li><h3>Top up</h3><p>Pay a Lightning invoice for any amount from {{num .Sheet.Min 0}} sats. {{if .Sheet.Share}}{{pct .Sheet.Share}} of it sponsors the people you follow; the rest is your balance, there as soon as the payment arrives.{{else}}Your balance is there as soon as the payment arrives.{{end}}</p></li>
     <li><h3>Publish</h3><p>Your client signs in when the relay asks for it (NIP-42). Amethyst shows the invoice in the app if you connect without a balance.</p></li>
   </ol>
   <p class="join"><a class="btn" href="{{.PayURL}}">Become a member</a></p>
@@ -201,6 +201,7 @@ if (P.btc_usd && $('estControls')) {
   const unit = (v, one, many) => fmt(v) === '1' ? '1 ' + one : fmt(v) + ' ' + many;
   const span = (days) => days >= 730 ? unit(days / 365, 'year', 'years') : days >= 60 ? unit(days / 30, 'month', 'months')
     : days >= 2 ? unit(days, 'day', 'days') : unit(days * 24, 'hour', 'hours');
+  const own = P.default_topup_sats - Math.floor(P.default_topup_sats * P.sponsor_share);
   const show = () => {
     const st = +$('st').value, dl = +$('dl').value;
     const sats = st * P.sats_per_mb_month + dl / 1000 * P.sats_per_gb_served + work(dl);
@@ -208,7 +209,7 @@ if (P.btc_usd && $('estControls')) {
     $('dlOut').textContent = fmt(dl) + ' MB';
     $('estSats').textContent = fmt(sats);
     $('estSub').textContent = sats >= 1
-      ? `About $${(sats / 1e8 * P.btc_usd).toFixed(2)}. A top-up of ${fmt(P.default_topup_sats)} sats lasts about ${span(P.default_topup_sats / sats * 30)}.`
+      ? `About $${(sats / 1e8 * P.btc_usd).toFixed(2)}. A top-up of ${fmt(P.default_topup_sats)} sats puts ${fmt(own)} on your balance, which lasts about ${span(own / sats * 30)}.`
       : 'Next to nothing.';
     document.querySelectorAll('.presets button').forEach(b => {
       const e = P.examples[b.dataset.i];

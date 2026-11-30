@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,44 +25,53 @@ func keys(n int) []nostr.PubKey {
 	return out
 }
 
-func TestPoolsAddUpAndSplit(t *testing.T) {
+func TestFollowsOfPayersWithAPoolAreSponsored(t *testing.T) {
 	k := keys(6)
 	alice, bob, broke, f1, f2, f3 := k[0], k[1], k[2], k[3], k[4], k[5]
 	l := Ledger{
-		alice: {Balance: 500_000, Paid: 1_000_000}, // pool 200 sats
-		bob:   {Balance: 10_000, Paid: 100_000},    // pool 20
-		broke: {Balance: 0, Paid: 5_000_000},       // empty balance: T3, sponsors nobody
+		alice: {Balance: 500_000, Pool: 500_000},
+		bob:   {Balance: 0, Pool: 10_000}, // own balance gone, pool not: still sponsors, and is sponsored
+		broke: {Balance: 5_000, Pool: 0},  // empty pool: sponsors nobody
 	}
 	follows := map[nostr.PubKey][]nostr.PubKey{
-		alice: {f1, f2, bob, alice, f1}, // dup and self dropped: 3 follows, 66.7 each
-		bob:   {f1, f3},                 // 10 each
+		alice: {f1, f2, bob, alice, f1}, // dup and self dropped
+		bob:   {f1, alice},
 		broke: {f3},
 	}
-	r := Compute(l, follows, Params{Share: 0.2, MinAllowance: 15})
-	want := map[nostr.PubKey]gate.Tier{alice: gate.T1, bob: gate.T1, f1: gate.T2, f2: gate.T2}
+	r := Compute(l, follows, Params{})
+	want := map[nostr.PubKey]gate.Tier{alice: gate.T1, broke: gate.T1, bob: gate.T2, f1: gate.T2, f2: gate.T2}
 	for pk, tier := range want {
 		if r.Tiers[pk] != tier {
 			t.Errorf("%s: %v, want %v", pk.Hex()[:8], r.Tiers[pk], tier)
 		}
 	}
 	if len(r.Tiers) != len(want) {
-		t.Errorf("%d tiers, want %d (f3 has 10 < 15, broke is empty)", len(r.Tiers), len(want))
+		t.Errorf("%d tiers, want %d (f3's only sponsor has no pool)", len(r.Tiers), len(want))
 	}
-	if a := r.Allowance(f1); a < 76.6 || a > 76.7 {
-		t.Errorf("f1 allowance %.2f, want 200/3 + 10", a)
+	if got := r.Sponsors[f1]; len(got) != 2 || !slices.Contains(got, alice) || !slices.Contains(got, bob) {
+		t.Errorf("f1 sponsors %v, want alice and bob", got)
 	}
-	if _, ok := r.Sponsors[bob]; ok {
-		t.Error("a T1 key got a sponsor share")
+	// a payer is listed too: it falls back on its sponsors when its balance runs out
+	if got := r.Sponsors[alice]; len(got) != 1 || got[0] != bob {
+		t.Errorf("alice sponsors %v, want bob", got)
+	}
+	if len(r.Sponsors[alice]) > 0 && slices.Contains(r.Sponsors[alice], alice) {
+		t.Error("a key sponsors itself")
+	}
+	b, err := r.SponsorsJSON()
+	if err != nil || !strings.Contains(string(b), `"`+f2.Hex()+`": [`) {
+		t.Errorf("sponsors.json: %s %v", b, err)
 	}
 }
 
-// one payer following 10k throwaway keys sponsors none of them
-func TestSybilFollowsSplitThePool(t *testing.T) {
+// the ledger caps what follows draw, so a payer following 10k throwaway keys
+// sponsors all of them, for its pool at most
+func TestManyFollowsAreAllListed(t *testing.T) {
 	payer := nostr.GetPublicKey(nostr.Generate())
-	l := Ledger{payer: {Balance: 1_000_000, Paid: 10_000_000}}
-	r := Compute(l, map[nostr.PubKey][]nostr.PubKey{payer: keys(10000)}, DefaultParams())
-	if len(r.Tiers) != 1 {
-		t.Fatalf("%d tiers, want only the payer", len(r.Tiers))
+	l := Ledger{payer: {Balance: 1_000_000, Pool: 1_000_000}}
+	r := Compute(l, map[nostr.PubKey][]nostr.PubKey{payer: keys(10000)}, Params{})
+	if len(r.Tiers) != 10001 || len(r.Sponsors) != 10000 {
+		t.Fatalf("%d tiers, %d sponsored", len(r.Tiers), len(r.Sponsors))
 	}
 }
 
@@ -135,28 +145,30 @@ func TestFetchNewestListAnywhere(t *testing.T) {
 	}
 }
 
-// a blacklisted payer sponsors nobody, and a blacklisted follow's share goes
-// to the payer's other follows
+// a blacklisted payer sponsors nobody, and a blacklisted follow is not sponsored
 func TestBannedKeysNeitherSponsorNorGetSponsored(t *testing.T) {
 	k := keys(4)
 	alice, mallory, f1, f2 := k[0], k[1], k[2], k[3]
 	l := Ledger{
-		alice:   {Balance: 500_000, Paid: 100_000}, // pool 20 sats
-		mallory: {Balance: 500_000, Paid: 1_000_000},
+		alice:   {Balance: 500_000, Pool: 100_000},
+		mallory: {Balance: 500_000, Pool: 1_000_000},
 	}
 	follows := map[nostr.PubKey][]nostr.PubKey{
 		alice:   {f1, mallory},
 		mallory: {f2},
 	}
 	banned := func(pk nostr.PubKey) bool { return pk == mallory }
-	r := Compute(l, follows, Params{Share: 0.2, MinAllowance: 15, Banned: banned})
+	r := Compute(l, follows, Params{Banned: banned})
 	if _, ok := r.Tiers[mallory]; ok {
 		t.Error("a banned payer got a tier")
 	}
 	if _, ok := r.Tiers[f2]; ok {
 		t.Error("a banned payer sponsored a follow")
 	}
-	if a := r.Allowance(f1); a != 20 {
-		t.Errorf("f1 allowance %.2f, want all of alice's 20", a)
+	if _, ok := r.Sponsors[mallory]; ok {
+		t.Error("a banned follow is sponsored")
+	}
+	if r.Tiers[f1] != gate.T2 || len(r.Sponsors[f1]) != 1 {
+		t.Errorf("f1: %v %v", r.Tiers[f1], r.Sponsors[f1])
 	}
 }

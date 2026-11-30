@@ -91,11 +91,12 @@ func TestPayFlowCreditsAndAccountShowsIt(t *testing.T) {
 	if _, st := do(t, req); st["paid"] != true {
 		t.Fatalf("paid status %v", st)
 	}
-	if a, _ := l.Account(pk); a.Balance != 2_000_000 {
-		t.Fatalf("balance %d", a.Balance)
+	// half of a payment is the payer's balance, half its sponsor pool
+	if a, _ := l.Account(pk); a.Balance != 1_000_000 || a.Pool != 1_000_000 {
+		t.Fatalf("balance %d, pool %d", a.Balance, a.Pool)
 	}
 	code, acct := do(t, signed(t, sk, "GET", srv.URL+"/api/account", nil, nil))
-	if code != 200 || acct["balance_sats"] != 2000.0 || acct["tier"] != "t1" {
+	if code != 200 || acct["balance_sats"] != 1000.0 || acct["pool_sats"] != 1000.0 || acct["tier"] != "t1" {
 		t.Fatalf("account: %d %v", code, acct)
 	}
 	resp, _ := http.Get(srv.URL + "/api/invoice/" + hash + "/qr.png")

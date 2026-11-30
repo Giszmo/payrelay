@@ -2,9 +2,12 @@
 // debits it from the ledger, and it decides tiers live from the ledger so a
 // key that runs out of funding drops to T3 at its next AUTH.
 //
-// T1 keys pay their own use from their balance. A T2 key's use is split over
-// its sponsors' balances in proportion to their shares (sponsors.json from the
-// trust job), up to its allowance per period. Strangers are not metered.
+// T1 keys pay their own use from their balance. Half of every payment (Share)
+// goes to the payer's sponsor pool instead of its balance, and the keys the
+// payer follows (sponsors.json from the trust job) pay their use from that
+// pool: each of them a tenth of what the payer put in at most (MaxDraw), all
+// of them together what is in it. What they never draw stays with the relay.
+// Strangers are not metered.
 //
 // The relay process owns the ledger: it debits it every flush and phase 4's
 // pay flow credits it. The trust job only reads the saved copy.
@@ -26,7 +29,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/gate"
 )
 
-// Period is the rolling window payments and T2 draws are summed over.
+// Period is the rolling window the per-day sums (payments, draws, use) cover.
 const Period = 30 * 24 * time.Hour
 
 // Prices follow the operator's marginal costs: each resource a key uses is
@@ -155,6 +158,14 @@ type Account struct {
 	Balance  int64 `json:"balance_msat"`
 	Payments Days  `json:"payments,omitempty"` // credited per day
 	Drawn    Days  `json:"drawn,omitempty"`    // T2 use paid by sponsors, per day
+	// Pool is what is left of the key's sponsor pool for the keys it
+	// follows, PoolIn all it ever put in: a follow's cap is a share of PoolIn.
+	Pool   int64 `json:"pool_msat,omitempty"`
+	PoolIn int64 `json:"pool_in_msat,omitempty"`
+	// From is what the key drew from each sponsor's pool, all time, by the
+	// sponsor's hex key. It never shrinks, so unfollowing and following
+	// again does not renew a cap.
+	From map[string]int64 `json:"drawn_from,omitempty"`
 	Spent    int64 `json:"spent_msat"`         // own use, all time
 	Used     Days  `json:"used,omitempty"`     // own use per day, for the burn rate
 	// StoredBytes is what the key's uploads keep stored, billed by the month.
@@ -179,16 +190,16 @@ func (a Account) DaysLeft(now time.Time) float64 {
 	return float64(a.Balance) / (float64(week) / 7)
 }
 
-// Sponsors is the trust job's output: for each T2 key, the sats per period
-// each sponsor funds.
-type Sponsors map[nostr.PubKey]map[nostr.PubKey]float64
+// Sponsors is the trust job's output: for each followed key, the payers
+// following it.
+type Sponsors map[nostr.PubKey][]nostr.PubKey
 
 func LoadSponsors(path string) (Sponsors, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var m map[string]map[string]float64
+	var m map[string][]string
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
 	}
@@ -198,22 +209,33 @@ func LoadSponsors(path string) (Sponsors, error) {
 		if err != nil {
 			return nil, fmt.Errorf("sponsors key %q: %w", th, err)
 		}
-		s[t] = map[nostr.PubKey]float64{}
-		for ph, v := range sp {
+		for _, ph := range sp {
 			p, err := nostr.PubKeyFromHex(ph)
 			if err != nil {
 				return nil, fmt.Errorf("sponsor key %q: %w", ph, err)
 			}
-			s[t][p] = v
+			s[t] = append(s[t], p)
 		}
 	}
 	return s, nil
 }
 
+// Leo's rule: of 1000 sats paid, 500 are the payer's and 500 sponsor its
+// follows, none of whom may take more than 50.
+const (
+	DefaultShare   = 0.5
+	DefaultMaxDraw = 0.1
+)
+
 // Ledger holds every account, the pending meter and the sponsor shares. It
 // implements gate.Members and gate.Meter.
 type Ledger struct {
 	Prices Prices
+	// Share of every payment goes to the payer's sponsor pool, the rest to
+	// its balance. MaxDraw is the most one follow may draw from a sponsor,
+	// as a share of all the sponsor ever put into its pool.
+	Share   float64
+	MaxDraw float64
 	Now    func() time.Time
 	// BTCUSD is the current BTC price in USD; a flush with no price (0)
 	// keeps the use metered for the next one.
@@ -229,7 +251,6 @@ type Ledger struct {
 	mu       sync.Mutex
 	accounts map[nostr.PubKey]*Account
 	sponsors Sponsors
-	t2       map[nostr.PubKey]bool // keys the member file lists as t2
 	meter    map[nostr.PubKey]*Usage
 	carry    map[nostr.PubKey]int64 // sub-millisat remainders, in millionths
 	accrued  time.Time              // storage is billed up to here
@@ -239,58 +260,61 @@ type Ledger struct {
 func NewLedger(p Prices) *Ledger {
 	return &Ledger{
 		Prices:   p,
+		Share:    DefaultShare,
+		MaxDraw:  DefaultMaxDraw,
 		Now:      time.Now,
 		BTCUSD:   func() float64 { return 0 },
 		LowDays:  7,
 		accounts: map[nostr.PubKey]*Account{},
 		sponsors: Sponsors{},
-		t2:       map[nostr.PubKey]bool{},
 		meter:    map[nostr.PubKey]*Usage{},
 		carry:    map[nostr.PubKey]int64{},
 	}
 }
 
-// Tier is decided from live balances: a key with a positive balance is T1
-// whatever the member file says, so a payment counts at once. A key the
-// trust job made T2 stays T2 while its allowance is not drawn down and a
-// sponsor still has a balance.
+// Tier is decided from the live ledger: a key with a positive balance is T1
+// whatever the member file says, so a payment counts at once. A key a payer
+// follows is T2 while one of its sponsors' pools has room for it. A sponsor
+// whose own balance ran out still sponsors: its pool was paid for.
 func (l *Ledger) Tier(pk nostr.PubKey) gate.Tier {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if a := l.accounts[pk]; a != nil && a.Balance > 0 {
 		return gate.T1
 	}
-	if l.t2[pk] && l.t2RoomLocked(pk, l.Now()) > 0 {
-		return gate.T2
+	for _, sp := range l.sponsors[pk] {
+		if l.roomLocked(pk, sp) > 0 {
+			return gate.T2
+		}
 	}
 	return gate.T3
 }
 
-// t2RoomLocked is what pk may still draw this period, in millisats, from
-// sponsors that can pay.
-func (l *Ledger) t2RoomLocked(pk nostr.PubKey, now time.Time) int64 {
-	var allowance float64
-	for sp, sats := range l.sponsors[pk] {
-		if a := l.accounts[sp]; a != nil && a.Balance > 0 {
-			allowance += sats
-		}
+// roomLocked is what pk may still draw from sp's pool, in millisats: what is
+// left in the pool, and no more than MaxDraw of all sp put in, less what pk
+// drew from it before.
+func (l *Ledger) roomLocked(pk, sp nostr.PubKey) int64 {
+	s := l.accounts[sp]
+	if s == nil || s.Pool <= 0 || sp == pk {
+		return 0
 	}
-	var drawn int64
+	limit := int64(l.MaxDraw * float64(s.PoolIn))
 	if a := l.accounts[pk]; a != nil {
-		drawn = a.Drawn.Sum(now)
+		limit -= a.From[sp.Hex()]
 	}
-	return int64(allowance*1000) - drawn
+	return max(min(s.Pool, limit), 0)
 }
 
-// SetMembers takes the trust job's output: the t2 keys from the member file
-// and their sponsor shares.
-func (l *Ledger) SetMembers(t2 []nostr.PubKey, s Sponsors) {
-	m := make(map[nostr.PubKey]bool, len(t2))
-	for _, pk := range t2 {
-		m[pk] = true
+// SetSponsors takes the trust job's output: who follows whom.
+func (l *Ledger) SetSponsors(s Sponsors) {
+	sorted := make(Sponsors, len(s))
+	for f, sps := range s {
+		sps = slices.Clone(sps)
+		slices.SortFunc(sps, comparePK) // draws must not depend on the file's order
+		sorted[f] = slices.Compact(sps)
 	}
 	l.mu.Lock()
-	l.t2, l.sponsors = m, s
+	l.sponsors = sorted
 	l.mu.Unlock()
 }
 
@@ -318,12 +342,22 @@ func (l *Ledger) Queried(pk nostr.PubKey, work time.Duration) {
 func (l *Ledger) Credit(pk nostr.PubKey, msat int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	a := l.accountLocked(pk)
-	a.Balance += msat
-	a.Payments.Add(l.Now(), msat)
+	l.creditLocked(l.accountLocked(pk), msat)
+}
+
+// creditLocked splits a payment between the balance and the sponsor pool.
+// The pool's part is rounded down, so the payer never gets less than its
+// share. A negative amount (a correction) comes off the balance alone.
+func (l *Ledger) creditLocked(a *Account, msat int64) {
+	var pool int64
 	if msat > 0 {
+		pool = int64(l.Share * float64(msat))
 		a.Warned = ""
 	}
+	a.Balance += msat - pool
+	a.Pool += pool
+	a.PoolIn += pool
+	a.Payments.Add(l.Now(), msat)
 	l.dirty = true
 }
 
@@ -340,12 +374,7 @@ func (l *Ledger) CreditInvoice(pk nostr.PubKey, msat int64, hash string) bool {
 	if len(a.Invoices) > keepInvoices {
 		a.Invoices = a.Invoices[len(a.Invoices)-keepInvoices:]
 	}
-	a.Balance += msat
-	a.Payments.Add(l.Now(), msat)
-	if msat > 0 {
-		a.Warned = ""
-	}
-	l.dirty = true
+	l.creditLocked(a, msat)
 	return true
 }
 
@@ -372,13 +401,14 @@ type Charge struct {
 	Key    nostr.PubKey
 	Usage  Usage
 	Msat   int64                  // priced use
-	Paid   map[nostr.PubKey]int64 // who paid it: the key itself, or its sponsors
-	Unpaid int64                  // what nobody could pay (allowance or balances ran out)
+	Paid   map[nostr.PubKey]int64 // who paid it: the key itself, or its sponsors' pools
+	Unpaid int64                  // what nobody could pay (no balance, and no room in a pool)
 }
 
 // Flush prices the meter and the storage kept since the last flush, and
 // debits it. A T1 balance may end below zero by one flush's use; a T2 draw
-// stops at its allowance and the rest goes unpaid. Either way the key is T3
+// stops where its sponsors' pools have no more room for it and the rest goes
+// unpaid. Either way the key is T3
 // at its next AUTH. With no BTC price, nothing is debited and the use waits
 // for the next flush.
 func (l *Ledger) Flush() []Charge {
@@ -474,39 +504,45 @@ func (l *Ledger) warnStateLocked(a *Account, now time.Time) string {
 	return ""
 }
 
-// drawLocked debits up to msat of pk's T2 use from its sponsors that can pay,
-// in proportion to their shares, and returns what was debited.
+// drawLocked debits up to msat of pk's use from its sponsors' pools, in
+// proportion to the room each has for pk, and returns what was debited.
 func (l *Ledger) drawLocked(pk nostr.PubKey, msat int64, now time.Time, paid map[nostr.PubKey]int64) int64 {
-	if !l.t2[pk] {
-		return 0
+	sps := l.sponsors[pk]
+	rooms := make([]int64, len(sps))
+	var total int64
+	for i, sp := range sps {
+		rooms[i] = l.roomLocked(pk, sp)
+		total += rooms[i]
 	}
-	msat = min(msat, l.t2RoomLocked(pk, now))
+	msat = min(msat, total)
 	if msat <= 0 {
 		return 0
 	}
-	var payers []nostr.PubKey
-	var total float64
-	for sp, sats := range l.sponsors[pk] {
-		if a := l.accounts[sp]; a != nil && a.Balance > 0 && sats > 0 {
-			payers = append(payers, sp)
-			total += sats
-		}
+	parts := make([]int64, len(sps))
+	left := msat
+	for i := range sps {
+		parts[i] = min(int64(float64(msat)*float64(rooms[i])/float64(total)), rooms[i], left)
+		left -= parts[i]
 	}
-	slices.SortFunc(payers, comparePK)
-	var debited int64
-	for i, sp := range payers {
-		part := int64(float64(msat) * l.sponsors[pk][sp] / total)
-		if i == len(payers)-1 {
-			part = msat - debited // the rounding remainder goes to the last
-		}
-		a := l.accounts[sp]
-		part = min(part, a.Balance) // a sponsor pays at most what it holds; the rest is unpaid
-		a.Balance -= part
-		paid[sp] = part
-		debited += part
+	for i := range sps { // what rounding left over, from whoever has room
+		more := min(left, rooms[i]-parts[i])
+		parts[i] += more
+		left -= more
 	}
-	l.accountLocked(pk).Drawn.Add(now, debited)
-	return debited
+	a := l.accountLocked(pk)
+	if a.From == nil {
+		a.From = map[string]int64{}
+	}
+	for i, sp := range sps {
+		if parts[i] == 0 {
+			continue
+		}
+		l.accounts[sp].Pool -= parts[i]
+		a.From[sp.Hex()] += parts[i]
+		paid[sp] = parts[i]
+	}
+	a.Drawn.Add(now, msat-left)
+	return msat - left
 }
 
 // Account returns a copy of pk's account.
@@ -522,17 +558,17 @@ func (l *Ledger) Account(pk nostr.PubKey) (Account, bool) {
 
 func (l *Ledger) copyLocked(a *Account) Account {
 	c := *a
-	c.Payments, c.Drawn, c.Used = maps.Clone(a.Payments), maps.Clone(a.Drawn), maps.Clone(a.Used)
+	c.Payments, c.Drawn, c.Used, c.From = maps.Clone(a.Payments), maps.Clone(a.Drawn), maps.Clone(a.Used), maps.Clone(a.From)
 	c.Invoices = slices.Clone(a.Invoices)
 	return c
 }
 
-// Paid is what pk paid in the trailing period, for the trust job's pools.
+// Paid is what pk paid in the trailing period.
 func (a Account) Paid(now time.Time) int64 { return a.Payments.Sum(now) }
 
 type savedAccount struct {
 	Account
-	Paid int64 `json:"paid_msat"` // trailing-period payments, for the trust job
+	Paid int64 `json:"paid_msat"` // trailing-period payments, for whoever reads the file
 }
 
 // Save writes the ledger atomically, {hex: account}, if it changed. Saves are
@@ -638,5 +674,5 @@ func (l *Ledger) Known(pk nostr.PubKey) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	a := l.accounts[pk]
-	return a != nil && (a.Balance != 0 || a.Spent > 0 || len(a.Payments) > 0)
+	return a != nil && (a.Balance != 0 || a.Spent > 0 || len(a.Payments) > 0 || a.PoolIn > 0)
 }

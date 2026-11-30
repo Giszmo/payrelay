@@ -72,10 +72,15 @@ At $59,809 per BTC and the defaults, a month costs:
 | sats per month | 60 | 333 | 680 |
 | of which storage | 47 | 268 | 552 |
 
-A 90th-percentile member pays about 12,000 sats over three years, about 64%
+A 90th-percentile member uses about 12,000 sats over three years, about 64%
 of nostr.wine's one-time fee. `TestDefaultPricesUndercutWine` holds the
 defaults to that. Since nostr.wine's fee is in sats and ours follows USD, a
 falling BTC price narrows the gap.
+
+These are prices for use, charged to the balance. Half of every payment goes
+to the payer's sponsor pool (`-sponsor-share`), so covering 12,000 sats of
+own use takes 24,000 sats of top-ups, about 127% of nostr.wine's fee; the
+other 12,000 sponsor the member's follows or stay with the relay.
 
 ## Recalibrating
 

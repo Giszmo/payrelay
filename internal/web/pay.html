@@ -36,7 +36,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
   </nav>
   <div class="wrap top">
     <h1>Top up your balance</h1>
-    <p class="lede">Your first top-up makes you a member of {{.Name}}. The balance is charged for what you keep stored, what you download and the work your queries take. A share of what you pay in sponsors the people you follow.</p>
+    <p class="lede">Your first top-up makes you a member of {{.Name}}. The balance is charged for what you keep stored, what you download and the work your queries take.{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} goes into your sponsor pool instead of your balance: the people you follow publish here on it, each drawing up to {{pct .Sheet.MaxDraw}} of what you put in. What they never use stays with the relay.{{end}}</p>
   </div>
   {{template "shelf"}}
 </header>
@@ -47,7 +47,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
     <tr><th scope="row">Download, per GB</th><td>{{num .Sheet.GB 2}} sats</td></tr>
     <tr><th scope="row">Query and connection work, per CPU second</th><td>{{num .Sheet.CPUSec 4}} sats</td></tr>
   {{else}}<tr><td>Prices are unavailable until the relay knows the BTC price.</td><td></td></tr>{{end}}</table>
-  <p id="examples" style="margin-top:1rem">{{if .Median}}We estimate a typical member at about {{num .Median 0}} sats a month.{{end}}</p>
+  <p id="examples" style="margin-top:1rem">{{if .Median}}We estimate a typical member's use at about {{num .Median 0}} sats a month.{{end}}</p>
 
   <h2>Top up</h2>
   <div class="row">
@@ -128,7 +128,8 @@ async function getInvoice() {
     const s = await (await fetch('/api/invoice/' + j.hash)).json();
     if (s.paid) {
       clearInterval(pollTimer);
-      $('payState').textContent = `Paid. ${fmt(j.sats, 0)} sats are on your balance.` + (window.nostr ? ' Sign in below to choose how we tell you when it runs low.' : '');
+      const pool = Math.floor(j.sats * ((prices && prices.sponsor_share) || 0));
+      $('payState').textContent = (pool ? `Paid. ${fmt(j.sats - pool, 0)} sats are on your balance and ${fmt(pool, 0)} in your sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on your balance.`) + (window.nostr ? ' Sign in below to choose how we tell you when it runs low.' : '');
       $('payState').className = 'ok';
       if (window.nostr) $('signin').scrollIntoView({ behavior: 'smooth' });
     } else if (Date.now() > Date.parse(s.expires)) {
@@ -160,8 +161,9 @@ async function signin() {
   const days = a.days_left < 0 ? 'no use this week' : fmt(a.days_left, 1) + ' days at this week’s use';
   $('acctTable').innerHTML = [
     ['Tier', a.tier.toUpperCase()], ['Balance', fmt(a.balance_sats, 0) + ' sats'], ['Lasts', days],
+    ['Sponsor pool', fmt(a.pool_sats, 0) + ' sats left for the people you follow'],
     ['Spent, last 30 days', fmt(a.spent_30d, 1) + ' sats'], ['Stored', fmt(a.stored_mb, 2) + ' MB'],
-  ].map(([k, v]) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`).join('');
+  ].filter(([k]) => k !== 'Sponsor pool' || a.pool_sats > 0 || (prices && prices.sponsor_share > 0)).map(([k, v]) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`).join('');
   const m = a.notify.method || 'none';
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
   $('email').value = a.notify.email || '';
