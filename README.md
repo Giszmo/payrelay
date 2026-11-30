@@ -21,6 +21,11 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
 
 - Members prepay over lightning on the relay's `/pay` page or straight from
   the invitation, and pay for what they use: see [PRICING.md](PRICING.md).
+- The relay serves its own website: a home page at `/` that explains the
+  tiers and shows the live prices in sats with an estimator, and the pay
+  page. Both are rendered on the server, so search engines and link
+  previews see the prices, and come with canonical URLs, Open Graph and
+  FAQ markup, `/robots.txt` and `/sitemap.xml`.
 
 ## Run it
 
@@ -36,7 +41,10 @@ echo "<64 hex chars>" > relay.sk   # the relay's own key: signs DMs to members a
 
 Put TLS in front (Caddy, nginx) and pass `-trusted-proxies <proxy IP>` so bans
 and limits see the client's address from `X-Forwarded-For`. The proxy must
-forward both the websocket and plain HTTP (`/pay`, `/api/...`) on the same host.
+forward both the websocket and plain HTTP (`/`, `/pay`, `/api/...`,
+`/assets/...`, `/robots.txt`, `/sitemap.xml`) on the same host, and should
+compress responses. A second host that serves only the pay page needs
+`/pay`, `/api/...`, `/assets/...` and `/robots.txt`.
 
 Try it without a node: `-lightning fake -btc-usd 60000` issues unpayable
 invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<hash>`.
@@ -49,6 +57,8 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 |---|---|---|
 | `-name` | `this relay` | display name in invitations, invoices and DMs |
 | `-public-url` | | `https://` base of the relay; the pay link is `<url>/pay` |
+| `-relay-url` | the request's host | `wss://` URL clients connect to, shown on the home page and used for its canonical URL. Set it when the pay page lives on another host than the relay |
+| `-icon`, `-social-image` | | URLs of the relay's icon (NIP-11 and the pages) and of a 1200x630 image for link previews |
 | `-relay-key` | | file with the relay's hex secret key; signs member DMs and the admin alert |
 | `-admin-npub` | | gets a NIP-17 DM when members alone keep the relay at capacity |
 | `-lightning` | `none` | `phoenixd`, `fake` or `none` (no invoices, no pay page) |
@@ -136,7 +146,7 @@ Layout:
 | `internal/capacity` | capacity detector |
 | `internal/pay` | invoices and crediting (phoenixd, fake) |
 | `internal/notify` | member notification preferences, DMs and email |
-| `internal/web` | `/pay` page and its API |
+| `internal/web` | home page, `/pay` page and its API, robots.txt, sitemap |
 | `cmd/usage` | measures what a relay's members store and pull (pricing calibration) |
 | `third_party/nostr` | vendored fiatjaf.com/nostr with two small khatru patches (refusing an AUTH, OnAuth before OK) |
 

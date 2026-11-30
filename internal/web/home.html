@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+{{template "head" .}}
+<script type="application/ld+json">{{.LD}}</script>
+<style>{{template "css" .}}
+.hero-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(14rem, 24rem); gap: 3rem; align-items: center; padding-top: clamp(1.5rem, 5vw, 4rem); padding-bottom: clamp(1.5rem, 4vw, 3rem); }
+h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tusk); max-width: 12em; text-wrap: balance; }
+.lede { font-size: clamp(1.125rem, 2.1vw, 1.3125rem); line-height: 1.5; max-width: 34rem; margin: 1.5rem 0 2rem; }
+.addr { display: flex; max-width: 34rem; border: 2px solid var(--night-rim); border-radius: .6rem; background: #081d24; }
+.addr code { flex: 1; min-width: 0; font: 1.0625rem/1.2 var(--mono); color: var(--tusk); padding: 1rem 1.1rem; overflow-wrap: anywhere; }
+.addr button { font: 600 .95rem/1 var(--body); color: var(--tusk); background: var(--night-rim); border: 0; border-radius: 0 .4rem .4rem 0; padding: 0 1.1rem; cursor: pointer; min-width: 7.5rem; }
+.addr button:hover { background: #26606f; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.25rem; margin: 1.5rem 0 0; }
+.badge { justify-self: end; width: 100%; }
+
+.intro { color: var(--slate); max-width: 40rem; margin-top: 1rem; }
+
+.tiers { margin-top: 2rem; border-bottom: 1px solid var(--line); }
+.tier { display: grid; grid-template-columns: 15rem minmax(0, 1fr) 17rem; gap: 1rem 2.5rem; padding: 1.6rem 0; border-top: 1px solid var(--line); }
+.tier h3 { font: 400 1.5rem/1.15 var(--display); }
+.tier p { margin: 0; max-width: 36rem; }
+.pays { color: var(--slate); }
+.pays b { display: block; color: var(--ink); font-weight: 600; }
+
+.cost { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 3rem 4rem; margin-top: 2.25rem; align-items: start; }
+.est { background: var(--snow); border: 1px solid var(--line); border-radius: .9rem; padding: 1.75rem; }
+.est-out { font: 400 clamp(2.2rem, 5vw, 3.1rem)/1 var(--display); margin: 1rem 0 .5rem; }
+.est-out small { font: 400 1.0625rem/1 var(--body); color: var(--slate); margin-left: .35rem; }
+.est-sub { color: var(--slate); }
+.est label { display: flex; justify-content: space-between; gap: 1rem; margin-top: 1.25rem; font-weight: 600; }
+.est label output { font-weight: 400; font-variant-numeric: tabular-nums; }
+.est input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 1.5rem; margin: .25rem 0 0; background: transparent; cursor: pointer; }
+.est input[type=range]::-webkit-slider-runnable-track { height: .375rem; border-radius: 99px; background: var(--line); }
+.est input[type=range]::-moz-range-track { height: .375rem; border-radius: 99px; background: var(--line); }
+.est input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 1.4rem; height: 1.4rem; margin-top: -.5125rem; border-radius: 50%; background: var(--ochre); border: 3px solid var(--snow); box-shadow: 0 0 0 1px var(--wool); }
+.est input[type=range]::-moz-range-thumb { width: 1rem; height: 1rem; border-radius: 50%; background: var(--ochre); border: 3px solid var(--snow); box-shadow: 0 0 0 1px var(--wool); }
+.presets { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: 1.5rem 0 0; color: var(--slate); }
+.presets button { font: inherit; color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: 99px; padding: .25rem .8rem; cursor: pointer; }
+.presets button[aria-pressed=true] { background: var(--ink); color: var(--snow); border-color: var(--ink); }
+.note { color: var(--slate); font-size: .95rem; margin: 1.25rem 0 0; }
+.sheets table + table { margin-top: 2.25rem; }
+
+.steps { list-style: none; counter-reset: step; margin: 2rem 0 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.5rem; }
+.steps li { counter-increment: step; }
+.steps li::before { content: counter(step); display: block; font: 400 3rem/1 var(--display); color: var(--ochre); margin-bottom: .75rem; }
+.steps p { margin: .4rem 0 0; color: var(--slate); }
+.steps code { font: .92em var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+.join { margin-top: 2.5rem; }
+
+.faq { margin-top: 1.5rem; max-width: 46rem; border-bottom: 1px solid var(--line); }
+.faq details { border-top: 1px solid var(--line); }
+.faq summary { font-weight: 700; padding: 1rem 2rem 1rem 0; cursor: pointer; list-style: none; position: relative; }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after { content: "+"; position: absolute; right: .25rem; top: .8rem; font: 400 1.5rem/1 var(--body); color: var(--slate); }
+.faq details[open] summary::after { content: "\2212"; }
+.faq details p { margin: 0 0 1.25rem; max-width: 40rem; overflow-wrap: anywhere; }
+
+@media (max-width: 60rem) {
+  .tier { grid-template-columns: 1fr; gap: .6rem; }
+  .cost { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 46rem) {
+  .hero-grid { grid-template-columns: 1fr; gap: 1.5rem; }
+  .badge { order: -1; justify-self: start; width: 8.5rem; }
+  .addr { flex-direction: column; }
+  .addr button { border-radius: 0 0 .4rem .4rem; padding: .8rem; }
+  .steps { grid-template-columns: 1fr; gap: 1.75rem; }
+  .est { padding: 1.25rem; }
+  .sheets table { font-size: .9375rem; }
+  .sheets th + td, .sheets td + td, .sheets th + th { padding-left: .6rem; }
+}
+</style>
+</head>
+<body>
+<header class="hero">
+  <nav class="bar wrap" aria-label="Main">
+    <a class="brand" href="/">{{if .Icon}}<img src="{{.Icon}}" width="42" height="42" alt="">{{end}}{{.Name}}</a>
+    <ul>
+      <li><a href="#access">Access</a></li>
+      <li><a href="#prices">Prices</a></li>
+      <li><a href="#join">Join</a></li>
+      <li><a href="#questions">Questions</a></li>
+    </ul>
+    <a class="btn small" href="{{.PayURL}}">Top up</a>
+  </nav>
+  <div class="wrap hero-grid">
+    <div>
+      <h1>The Nostr relay you pay for by use</h1>
+      <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance in sats over Lightning, and it is charged for what you store, download and query.{{if .Median}} A typical member spends about {{num .Median 0}} sats a month.{{end}} The people you follow can post here too.</p>
+      <div class="addr"><code id="relay">{{.RelayURL}}</code><button type="button" id="copy">Copy address</button></div>
+      <p class="actions"><a class="btn" href="{{.PayURL}}">Become a member</a> <span>From {{num .Sheet.Min 0}} sats. No subscription.</span></p>
+    </div>
+    {{if .Icon}}<img class="badge" src="{{.Icon}}" width="512" height="512" alt="{{.Name}} logo" fetchpriority="high">{{end}}
+  </div>
+  {{template "shelf"}}
+</header>
+
+<main>
+<section id="access" class="wrap sec">
+  <h2>Who can do what</h2>
+  <p class="intro">Everyone can read. Writing is for people who pay and the people they vouch for by following them, which is what keeps spam out.</p>
+  <div class="tiers">
+    <div class="tier">
+      <h3>Members</h3>
+      <p>Anyone with a balance. Publish any kind of event up to {{.T1MB}} MB, ask for as many results as you want, and keep your events stored for as long as you pay for them.</p>
+      <p class="pays"><b>Who pays</b> You, for what you use.</p>
+    </div>
+    <div class="tier">
+      <h3>People members follow</h3>
+      <p>A share of what each member pays is split among the people they follow. Whoever gets enough of it can publish events up to {{.MaxKB}} kB without paying anything.</p>
+      <p class="pays"><b>Who pays</b> The members following them, up to a monthly allowance.</p>
+    </div>
+    <div class="tier">
+      <h3>Everyone else</h3>
+      <p>Read for free while the relay has room. When it gets busy, visitors are the first to wait, so members never do.{{if .LaneChars}} You can also reply to a member with a text note of up to {{.LaneChars}} characters, without links. Replies are deleted after {{.LaneDays}} days unless you become a member.{{end}}</p>
+      <p class="pays"><b>Who pays</b> Nobody. The relay covers it.</p>
+    </div>
+  </div>
+</section>
+
+<section id="prices" class="wrap sec">
+  <h2>What it costs</h2>
+  <p class="intro">Prices follow what the server costs to run. They are set in US dollars and converted to sats at the current Bitcoin price. You pay for three things: the events you keep stored, the data you download, and the work your queries take.</p>
+  {{if .Sheet.BTCUSD}}
+  <div class="cost">
+    <div class="est">
+      <h3>Estimate your month</h3>
+      <p class="est-out"><output id="estSats">{{num .Median 0}}</output><small>sats a month</small></p>
+      <p class="est-sub" id="estSub">{{if .Months}}A top-up of {{num .Sheet.Default 0}} sats lasts about {{num .Months 0}} months.{{end}}</p>
+      <div id="estControls" hidden>
+        <label for="st">Stored <output id="stOut"></output></label>
+        <input type="range" id="st" min="0" max="100" step="0.1">
+        <label for="dl">Downloaded a month <output id="dlOut"></output></label>
+        <input type="range" id="dl" min="0" max="2000" step="1">
+        <p class="presets">Measured: <button type="button" data-i="0">median</button> <button type="button" data-i="1">heavy</button> <button type="button" data-i="2">heaviest</button></p>
+      </div>
+      <p class="note">The estimate includes the query work that usually comes with that much downloading. A text note is about half a kilobyte, so 1 MB holds roughly 2,000 of them.</p>
+    </div>
+    <div class="sheets">
+      <table>
+        <caption>Prices right now, at ${{num .Sheet.BTCUSD 0}} per bitcoin</caption>
+        <tr><th scope="row">Storage, per MB per month</th><td>{{num .Sheet.MBMonth 2}} sats</td></tr>
+        <tr><th scope="row">Download, per GB</th><td>{{num .Sheet.GB 1}} sats</td></tr>
+        <tr><th scope="row">Query and connection work, per CPU second</th><td>{{num .Sheet.CPUSec 3}} sats</td></tr>
+      </table>
+      <table>
+        <caption>A month for active members of another paid relay, as we measured their use</caption>
+        <tr><th scope="col">Member</th><th scope="col">Stored</th><th scope="col">Downloaded</th><th scope="col">A month</th></tr>
+        {{range .Sheet.Ex}}<tr><th scope="row">{{.Name}}</th><td>{{num .StoredMB 1}} MB</td><td>{{num .ServedMB 0}} MB</td><td>{{num .MonthSats 0}} sats</td></tr>
+        {{end}}
+      </table>
+    </div>
+  </div>
+  {{else}}<p class="intro">Prices in sats appear here as soon as the relay knows the Bitcoin price. Reload in a minute.</p>{{end}}
+</section>
+
+<section id="join" class="wrap sec">
+  <h2>Join in three steps</h2>
+  <ol class="steps">
+    <li><h3>Add the relay</h3><p>Put <code>{{.RelayURL}}</code> into the relay list of your Nostr client.</p></li>
+    <li><h3>Top up</h3><p>Pay a Lightning invoice for any amount from {{num .Sheet.Min 0}} sats. Your balance is there as soon as the payment arrives.</p></li>
+    <li><h3>Publish</h3><p>Your client signs in to the relay by itself. Amethyst even shows the invoice in the app when you connect without a balance.</p></li>
+  </ol>
+  <p class="join"><a class="btn" href="{{.PayURL}}">Become a member</a></p>
+</section>
+
+<section id="questions" class="wrap sec">
+  <h2>Questions</h2>
+  <div class="faq">
+    {{range .FAQ}}<details><summary>{{.Q}}</summary><p>{{.A}}</p></details>
+    {{end}}
+  </div>
+</section>
+</main>
+
+{{template "foot" .}}
+<script>
+const P = {{.Sheet}};
+const $ = (id) => document.getElementById(id);
+const fmt = (n, d = 0) => Number(n).toLocaleString('en-US', { maximumFractionDigits: d });
+
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('relay').textContent); $('copy').textContent = 'Copied'; }
+  catch { getSelection().selectAllChildren($('relay')); $('copy').textContent = 'Press Ctrl+C'; }
+  setTimeout(() => { $('copy').textContent = 'Copy address'; }, 2000);
+};
+
+if (P.btc_usd && $('estControls')) {
+  // Query and connection work is not something a person knows about their
+  // own use, so it follows the download volume along the measured members.
+  const pts = [[0, 0]].concat(P.examples.map(e =>
+    [e.served_mb, Math.max(0, e.month_sats - e.stored_mb * P.sats_per_mb_month - e.served_mb / 1000 * P.sats_per_gb_served)]));
+  const work = (dl) => {
+    for (let i = 1; i < pts.length; i++) {
+      const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+      if (dl <= x1 || i === pts.length - 1) return Math.max(0, y0 + (dl - x0) * (y1 - y0) / (x1 - x0));
+    }
+    return 0;
+  };
+  const span = (months) => months >= 24 ? fmt(months / 12, 0) + ' years' : months >= 2 ? fmt(months, 0) + ' months' : fmt(months * 30, 0) + ' days';
+  const show = () => {
+    const st = +$('st').value, dl = +$('dl').value;
+    const sats = st * P.sats_per_mb_month + dl / 1000 * P.sats_per_gb_served + work(dl);
+    $('stOut').textContent = fmt(st, 1) + ' MB';
+    $('dlOut').textContent = fmt(dl) + ' MB';
+    $('estSats').textContent = fmt(sats);
+    $('estSub').textContent = sats >= 1
+      ? `About $${(sats / 1e8 * P.btc_usd).toFixed(2)}. A top-up of ${fmt(P.default_topup_sats)} sats lasts about ${span(P.default_topup_sats / sats)}.`
+      : 'Next to nothing.';
+    document.querySelectorAll('.presets button').forEach(b => {
+      const e = P.examples[b.dataset.i];
+      b.setAttribute('aria-pressed', e.stored_mb === st && e.served_mb === dl);
+    });
+  };
+  document.querySelectorAll('.presets button').forEach(b => b.onclick = () => {
+    const e = P.examples[b.dataset.i];
+    $('st').value = e.stored_mb; $('dl').value = e.served_mb; show();
+  });
+  $('st').oninput = $('dl').oninput = show;
+  $('st').value = P.examples[0].stored_mb; $('dl').value = P.examples[0].served_mb;
+  $('estControls').hidden = false;
+  show();
+}
+</script>
+</body>
+</html>

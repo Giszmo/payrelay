@@ -1,0 +1,314 @@
+package web
+
+import (
+	"bytes"
+	"embed"
+	"encoding/xml"
+	"fmt"
+	"html/template"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Giszmo/payrelay/internal/billing"
+)
+
+// The pages are rendered on the server with the live prices in them, so a
+// search engine, a link preview and a browser without JavaScript all see
+// what the relay costs.
+
+//go:embed base.html home.html pay.html
+var pages embed.FS
+
+// Alfa Slab One, SIL Open Font License 1.1 (alfa-slab-one.OFL.txt): the
+// latin subset as Google Fonts serves it, unmodified.
+//
+//go:embed alfa-slab-one.woff2
+var displayFont []byte
+
+var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num}).ParseFS(pages, "*.html"))
+
+// Source is where the relay software lives; the pages link it.
+const Source = "https://github.com/Giszmo/payrelay"
+
+// Site is what the home page says about the relay besides its prices.
+type Site struct {
+	// RelayURL is the wss URL clients connect to. Empty: each request's
+	// host, which is right when the relay and its pages share one host.
+	RelayURL string
+	Icon     string // URL of the relay's icon
+	Image    string // URL of a 1200x630 image for link previews; empty: the icon
+	T1Bytes  int64  // largest message from a paying member
+	MaxBytes int64  // largest message from anyone else
+	// The stranger reply lane. LaneChars 0: strangers are read-only.
+	LaneChars, LaneMentions, LaneDays int
+	NIPs                              func() []int // what NIP-11 lists
+}
+
+type example struct {
+	Name      string  `json:"name"`
+	StoredMB  float64 `json:"stored_mb"`
+	ServedMB  float64 `json:"served_mb"`
+	Queries   int64   `json:"queries"`
+	MonthSats float64 `json:"month_sats"`
+}
+
+// sheet is the price sheet: /api/prices as JSON, and the same numbers in
+// the pages. Prices are in sats at the current BTC price.
+type sheet struct {
+	Relay   string    `json:"relay"`
+	BTCUSD  float64   `json:"btc_usd"`
+	MBMonth float64   `json:"sats_per_mb_month"`
+	GB      float64   `json:"sats_per_gb_served"`
+	CPUSec  float64   `json:"sats_per_cpu_sec"`
+	QueryMS float64   `json:"query_cpu_ms"`
+	ConnMS  float64   `json:"connection_cpu_ms"`
+	Default int64     `json:"default_topup_sats"`
+	Min     int64     `json:"min_sats"`
+	Max     int64     `json:"max_sats"`
+	Ex      []example `json:"examples"`
+	Email   bool      `json:"email"`
+}
+
+func (s *Server) sheet() sheet {
+	btc := s.BTCUSD()
+	p := s.Ledger.Prices
+	sats := func(usd float64) float64 {
+		if btc <= 0 {
+			return 0
+		}
+		return usd * p.Markup / btc * 1e8
+	}
+	var ex []example
+	for _, pr := range billing.Profiles() {
+		ex = append(ex, example{pr.Name, float64(pr.StoredBytes) / 1e6, float64(pr.Usage.Served) / 1e6, pr.Usage.Queries, round(p.MonthSats(pr, btc), 1)})
+	}
+	return sheet{
+		Relay:   s.Name,
+		BTCUSD:  btc,
+		MBMonth: round(sats(p.StoredMBMonth), 4),
+		GB:      round(sats(p.ServedGB), 4),
+		CPUSec:  round(sats(p.CoreHour/3600), 6),
+		QueryMS: float64(p.QueryCPU) / float64(time.Millisecond),
+		ConnMS:  float64(p.ConnCPU) / float64(time.Millisecond),
+		Default: s.Default,
+		Min:     s.Book.MinSats,
+		Max:     s.Book.MaxSats,
+		Ex:      ex,
+		Email:   s.Email,
+	}
+}
+
+// num prints v with thousands separators and at most digits decimals.
+func num(v any, digits int) string {
+	var f float64
+	switch n := v.(type) {
+	case float64:
+		f = n
+	case int64:
+		f = float64(n)
+	case int:
+		f = float64(n)
+	}
+	s := strconv.FormatFloat(f, 'f', digits, 64)
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	}
+	whole, frac, _ := strings.Cut(s, ".")
+	neg := strings.HasPrefix(whole, "-")
+	whole = strings.TrimPrefix(whole, "-")
+	var b strings.Builder
+	for i, c := range whole {
+		if i > 0 && (len(whole)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(c)
+	}
+	s = b.String()
+	if frac != "" {
+		s += "." + frac
+	}
+	if neg && s != "0" {
+		s = "-" + s
+	}
+	return s
+}
+
+type qa struct{ Q, A string }
+
+type view struct {
+	Site
+	Name      string
+	RelayURL  string // wss://…
+	HomeURL   string // https://… of the relay's host, no trailing slash
+	PayURL    string
+	Canonical string
+	Title     string
+	Desc      string
+	Card      string // twitter card type
+	Source    string
+	Sheet     sheet
+	Median    float64 // sats a month for the median measured member
+	Months    float64 // how long the suggested top-up lasts that member
+	T1MB      int64
+	MaxKB     int64
+	FAQ       []qa
+	LD        any // JSON-LD
+}
+
+func (s *Server) view(r *http.Request) view {
+	home := ""
+	if u := strings.TrimSuffix(s.Site.RelayURL, "/"); u != "" {
+		home = "http" + strings.TrimPrefix(u, "ws") // wss -> https, ws -> http
+	} else {
+		scheme := "https"
+		if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
+			scheme = "http"
+		}
+		home = scheme + "://" + r.Host
+	}
+	v := view{
+		Site:     s.Site,
+		Name:     s.Name,
+		RelayURL: "ws" + strings.TrimPrefix(home, "http"),
+		HomeURL:  home,
+		PayURL:   home + "/pay",
+		Card:     "summary",
+		Source:   Source,
+		Sheet:    s.sheet(),
+		T1MB:     s.Site.T1Bytes / 1_000_000,
+		MaxKB:    s.Site.MaxBytes / 1000,
+	}
+	if s.PublicURL != "" {
+		v.PayURL = strings.TrimSuffix(s.PublicURL, "/") + "/pay"
+	}
+	if v.Image != "" {
+		v.Card = "summary_large_image"
+	} else {
+		v.Image = v.Icon
+	}
+	if len(v.Sheet.Ex) > 0 {
+		v.Median = v.Sheet.Ex[0].MonthSats
+		if v.Median > 0 {
+			v.Months = float64(v.Sheet.Default) / v.Median
+		}
+	}
+	return v
+}
+
+// faq is the home page's questions; the same text goes into its FAQPage
+// markup, so they are plain text.
+func (v view) faq() []qa {
+	n := v.Name
+	writers := "a paying member or someone a member follows"
+	if v.LaneChars > 0 {
+		writers = "a paying member, someone a member follows, or a visitor sending a short reply to a member"
+	}
+	out := []qa{
+		{"Why pay for a Nostr relay?", "A free relay pays for its storage and traffic out of someone's pocket and keeps spam out with filters. On " + n + " everyone who writes is " + writers + ". Spam has no cheap way in, and the relay's income grows with its load."},
+		{"Is it a subscription?", fmt.Sprintf("No. You prepay a balance in sats, and what you used is charged to it every minute. Top up whenever you like, with any amount from %s to %s sats.", num(v.Sheet.Min, 0), num(v.Sheet.Max, 0))},
+		{"What happens when my balance runs out?", "You become a visitor again: you can still read, but you can't publish until you top up. If you picked a notification on the pay page, the relay messages you when your balance is running low and again when it is empty."},
+		{"Can I pay for someone else?", "Yes. The pay page takes any npub, so you can top up a friend's balance as easily as your own."},
+		{"How do the people I follow get access?", "A share of what you paid in the last 30 days is split evenly among the people you follow. A person whose allowance from all the members following them reaches the minimum can publish here without paying. Their use is charged to those members, and never beyond that allowance."},
+		{"Why do the prices in sats change?", "The server is paid for in dollars, so prices are set in dollars and converted at the current Bitcoin price each time use is charged. When Bitcoin rises, the price in sats falls."},
+		{"Do I pay forever for a note that many people read?", "No. Once an event is older than a month and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."},
+		{"Does deleting work?", "Yes. Deletion requests (NIP-09) and expiration times (NIP-40) are honoured. A deleted event stops costing you at once, and the relay does not take it back."},
+	}
+	if v.NIPs != nil && len(v.NIPs()) > 0 {
+		var nips []string
+		for _, n := range v.NIPs() {
+			nips = append(nips, fmt.Sprintf("%02d", n))
+		}
+		out = append(out, qa{"Which NIPs does " + n + " support?", "NIP-" + strings.Join(nips, ", ") + ". Clients sign in with NIP-42, which every current client does on its own."})
+	}
+	out = append(out, qa{"Is the software open source?", n + " runs payrelay, which is free software under the MIT licence. You can read the code, check how use is metered, or run your own relay with it: " + Source})
+	return out
+}
+
+func (s *Server) home(w http.ResponseWriter, r *http.Request) {
+	v := s.view(r)
+	v.Canonical = v.HomeURL + "/"
+	v.Title = v.Name + ": a paid Nostr relay, billed by use in sats"
+	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning and pay only for what you store, download and query."
+	if v.Median > 0 {
+		v.Desc += fmt.Sprintf(" A typical member spends about %s sats a month.", num(v.Median, 0))
+	}
+	v.FAQ = v.faq()
+	var qs []any
+	for _, q := range v.FAQ {
+		qs = append(qs, map[string]any{"@type": "Question", "name": q.Q, "acceptedAnswer": map[string]any{"@type": "Answer", "text": q.A}})
+	}
+	org := map[string]any{"@type": "Organization", "@id": v.HomeURL + "/#relay", "name": v.Name, "url": v.Canonical}
+	if v.Icon != "" {
+		org["logo"] = v.Icon
+	}
+	v.LD = map[string]any{"@context": "https://schema.org", "@graph": []any{
+		map[string]any{"@type": "WebSite", "name": v.Name, "url": v.Canonical, "description": v.Desc, "publisher": map[string]any{"@id": v.HomeURL + "/#relay"}},
+		org,
+		map[string]any{"@type": "FAQPage", "mainEntity": qs},
+	}}
+	// the same URL answers NIP-11 and the websocket upgrade
+	w.Header().Set("Vary", "Accept, Upgrade")
+	s.render(w, "home.html", v)
+}
+
+func (s *Server) page(w http.ResponseWriter, r *http.Request) {
+	v := s.view(r)
+	v.Canonical = v.PayURL
+	v.Title = "Top up your " + v.Name + " balance: prices in sats"
+	v.Desc = "Pay a Lightning invoice to join " + v.Name + " or to top up your balance. Current prices in sats for storage, downloads and queries on this Nostr relay."
+	s.render(w, "pay.html", v)
+}
+
+func (s *Server) render(w http.ResponseWriter, name string, v view) {
+	var b bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&b, name, v); err != nil {
+		http.Error(w, "the page could not be rendered", http.StatusInternalServerError)
+		return
+	}
+	img := "'self'"
+	for _, u := range []string{v.Icon, v.Image} {
+		if p, err := url.Parse(u); err == nil && p.Host != "" && !strings.Contains(img, p.Scheme+"://"+p.Host) {
+			img += " " + p.Scheme + "://" + p.Host
+		}
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src "+img+"; base-uri 'none'")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	h.Set("Cache-Control", "public, max-age=300") // prices move with the BTC price, every 10 minutes at most
+	w.Write(b.Bytes())
+}
+
+func (s *Server) font(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "font/woff2")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Write(displayFont)
+}
+
+// robots keeps crawlers out of the API. It names the sitemap, which also
+// lets the sitemap list the pay page when that lives on a second host.
+func (s *Server) robots(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	fmt.Fprintf(w, "User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: %s/sitemap.xml\n", s.view(r).HomeURL)
+}
+
+func (s *Server) sitemap(w http.ResponseWriter, r *http.Request) {
+	v := s.view(r)
+	type loc struct {
+		Loc string `xml:"loc"`
+	}
+	set := struct {
+		XMLName xml.Name `xml:"urlset"`
+		NS      string   `xml:"xmlns,attr"`
+		URLs    []loc    `xml:"url"`
+	}{NS: "http://www.sitemaps.org/schemas/sitemap/0.9", URLs: []loc{{v.HomeURL + "/"}, {v.PayURL}}}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Write([]byte(xml.Header))
+	xml.NewEncoder(w).Encode(set)
+}

@@ -20,6 +20,11 @@ import (
 )
 
 func newServer(t *testing.T) (*httptest.Server, *billing.Ledger, *pay.Book) {
+	srv, l, b, _ := newSite(t)
+	return srv, l, b
+}
+
+func newSite(t *testing.T) (*httptest.Server, *billing.Ledger, *pay.Book, *Server) {
 	dir := t.TempDir()
 	l := billing.NewLedger(billing.DefaultPrices())
 	l.BTCUSD = func() float64 { return 60_000 }
@@ -33,7 +38,7 @@ func newServer(t *testing.T) (*httptest.Server, *billing.Ledger, *pay.Book) {
 	s.Register(mux)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return srv, l, b
+	return srv, l, b, s
 }
 
 func signed(t *testing.T, sk nostr.SecretKey, method, u string, body []byte, edit func(*nostr.Event)) *http.Request {

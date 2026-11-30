@@ -11,14 +11,17 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -111,7 +114,9 @@ func main() {
 		invExpiry   = flag.Duration("invoice-expiry", time.Hour, "invoice lifetime")
 		invRate     = flag.Int("invoices-per-minute", 30, "cap on invoices the pay page issues per minute")
 		inviteRate  = flag.Int("invite-invoices-per-minute", 10, "cap on invoices in NOTIFY invitations per minute (they go to any key that AUTHs); past it the invitation carries only the pay link")
-		relayIcon   = flag.String("icon", "", "URL of the relay's icon in NIP-11 (empty: none)")
+		relayIcon   = flag.String("icon", "", "URL of the relay's icon in NIP-11 and on its pages (empty: none)")
+		relayURL    = flag.String("relay-url", "", "wss URL clients connect to, shown on the home page, e.g. wss://relay.example (empty: the host of each request)")
+		socialImage = flag.String("social-image", "", "URL of a 1200x630 image for link previews of the pages (empty: the icon)")
 		publicURL   = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/pay")
 		payersPath  = flag.String("payers", "payers", "lmdb directory remembering which key pays for each stored event")
 		freeReads   = flag.Int("free-reads", 0, "members' reads in 7 days that make an old event free for its payer (0: as many as cover a week of its storage at -cost-stored and -cost-served; -1: never)")
@@ -148,6 +153,7 @@ func main() {
 	relay.UseEventstore(db, cfg.PageSize)
 
 	handler := http.Handler(relay)
+	var site *web.Server // the home and pay pages; nil without lightning
 	if !*noGate {
 		file := &gate.FileMembers{Path: *allowFile}
 		var members gate.Members = file
@@ -334,9 +340,9 @@ func main() {
 					inv, err := book.InviteInvoice(ctx, pk, *topup)
 					return inv.Bolt11, err
 				}
-				srv := &web.Server{Book: book, Ledger: ledger, Notifier: nt, BTCUSD: rate.USD, Name: *relayName,
+				site = &web.Server{Book: book, Ledger: ledger, Notifier: nt, BTCUSD: rate.USD, Name: *relayName,
 					Default: *topup, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL}
-				srv.Register(relay.Router())
+				site.Register(relay.Router())
 			}
 			// roll decides which old events their readers carry. It runs with
 			// the ledger flush under one lock, so the ledger is saved right
@@ -483,6 +489,30 @@ func main() {
 		relay.Info.PaymentsURL = cfg.JoinURL
 		// khatru lists NIP-86, but no management method is set up here
 		relay.Info.SupportedNIPs = slices.DeleteFunc(relay.Info.SupportedNIPs, func(n any) bool { return n == 86 })
+		if site != nil {
+			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage,
+				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize}
+			if g.Lane != nil {
+				site.Site.LaneChars, site.Site.LaneMentions, site.Site.LaneDays = laneCfg.MaxChars, laneCfg.MaxMentions, int(laneCfg.Keep.Hours()/24)
+			}
+			// khatru adds some NIPs only while answering NIP-11, so ask it
+			site.Site.NIPs = sync.OnceValue(func() []int {
+				rec := httptest.NewRecorder()
+				relay.HandleNIP11(rec, httptest.NewRequest("GET", "/", nil))
+				var doc struct {
+					NIPs []any `json:"supported_nips"`
+				}
+				json.Unmarshal(rec.Body.Bytes(), &doc)
+				var nips []int
+				for _, n := range doc.NIPs {
+					if n, err := strconv.Atoi(fmt.Sprint(n)); err == nil {
+						nips = append(nips, n)
+					}
+				}
+				slices.Sort(nips)
+				return nips
+			})
+		}
 	}
 
 	srv := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}

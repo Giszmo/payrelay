@@ -1,11 +1,11 @@
-// Package web serves the pay page and its JSON API next to the relay:
-// prices, invoices for any key (anyone may top up anyone), and, with NIP-98,
-// a member's own account and how it wants to be notified.
+// Package web serves the relay's pages and their JSON API next to the relay:
+// the home page, the pay page, prices, invoices for any key (anyone may top
+// up anyone), and, with NIP-98, a member's own account and how it wants to
+// be notified.
 package web
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"image/png"
@@ -25,9 +25,6 @@ import (
 	"github.com/Giszmo/payrelay/internal/pay"
 )
 
-//go:embed pay.html
-var page []byte
-
 type Server struct {
 	Book     *pay.Book
 	Ledger   *billing.Ledger
@@ -40,6 +37,7 @@ type Server struct {
 	// PublicURL, when set, is the only host NIP-98 tokens may name, so a
 	// token made for another service cannot be replayed here.
 	PublicURL string
+	Site      Site
 
 	mu     sync.Mutex
 	polled map[string]time.Time   // hash -> the last lookup a page caused
@@ -88,7 +86,11 @@ func (s *Server) mayLookup(hash string) bool {
 }
 
 func (s *Server) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /{$}", s.home)
 	mux.HandleFunc("GET /pay", s.page)
+	mux.HandleFunc("GET /robots.txt", s.robots)
+	mux.HandleFunc("GET /sitemap.xml", s.sitemap)
+	mux.HandleFunc("GET /assets/alfa-slab-one.woff2", s.font)
 	mux.HandleFunc("GET /api/prices", s.prices)
 	mux.HandleFunc("POST /api/invoice", s.invoice)
 	mux.HandleFunc("GET /api/invoice/{hash}", s.status)
@@ -104,12 +106,6 @@ func (s *Server) Register(mux *http.ServeMux) {
 			writeJSON(w, map[string]bool{"ok": true})
 		})
 	}
-}
-
-func (s *Server) page(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'")
-	w.Write(page)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -140,42 +136,7 @@ func round(v float64, digits int) float64 {
 	return math.Round(v*p) / p
 }
 
-// prices are in sats at the current BTC price.
-func (s *Server) prices(w http.ResponseWriter, _ *http.Request) {
-	btc := s.BTCUSD()
-	p := s.Ledger.Prices
-	sats := func(usd float64) float64 {
-		if btc <= 0 {
-			return 0
-		}
-		return usd * p.Markup / btc * 1e8
-	}
-	type example struct {
-		Name      string  `json:"name"`
-		StoredMB  float64 `json:"stored_mb"`
-		ServedMB  float64 `json:"served_mb"`
-		Queries   int64   `json:"queries"`
-		MonthSats float64 `json:"month_sats"`
-	}
-	var ex []example
-	for _, pr := range billing.Profiles() {
-		ex = append(ex, example{pr.Name, float64(pr.StoredBytes) / 1e6, float64(pr.Usage.Served) / 1e6, pr.Usage.Queries, round(p.MonthSats(pr, btc), 1)})
-	}
-	writeJSON(w, map[string]any{
-		"relay":              s.Name,
-		"btc_usd":            btc,
-		"sats_per_mb_month":  round(sats(p.StoredMBMonth), 4),
-		"sats_per_gb_served": round(sats(p.ServedGB), 4),
-		"sats_per_cpu_sec":   round(sats(p.CoreHour/3600), 6),
-		"query_cpu_ms":       float64(p.QueryCPU) / float64(time.Millisecond),
-		"connection_cpu_ms":  float64(p.ConnCPU) / float64(time.Millisecond),
-		"default_topup_sats": s.Default,
-		"min_sats":           s.Book.MinSats,
-		"max_sats":           s.Book.MaxSats,
-		"examples":           ex,
-		"email":              s.Email,
-	})
-}
+func (s *Server) prices(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.sheet()) }
 
 func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
 	var req struct {

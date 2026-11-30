@@ -1,62 +1,72 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pay</title>
-<style>
-  :root { color-scheme: light dark; --fg: #1b1b1f; --muted: #6b6b76; --line: #d9d9e0; --accent: #7a3cff; --bg: #fafafc; }
-  @media (prefers-color-scheme: dark) { :root { --fg: #ececf1; --muted: #9a9aa6; --line: #33333d; --bg: #141418; } }
-  body { font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); margin: 0; }
-  main { max-width: 34rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
-  h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
-  h2 { font-size: 1.05rem; margin: 2rem 0 .5rem; }
-  p, li { color: var(--muted); }
-  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-  td, th { padding: .35rem 0; border-bottom: 1px solid var(--line); text-align: left; }
-  td:last-child, th:last-child { text-align: right; }
-  label { display: block; margin: .75rem 0 .25rem; }
-  input[type=text], input[type=number], input[type=email] { width: 100%; box-sizing: border-box; padding: .55rem .65rem; font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; }
-  button { font: inherit; padding: .55rem 1rem; border-radius: 8px; border: 0; background: var(--accent); color: white; cursor: pointer; margin-top: .75rem; }
-  button.plain { background: transparent; color: var(--accent); border: 1px solid var(--line); }
-  .row { display: flex; gap: .5rem; align-items: end; }
-  .row > :first-child { flex: 1; }
-  .box { border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin-top: 1rem; }
-  .bolt { word-break: break-all; font: 12px ui-monospace, monospace; color: var(--muted); }
-  .err { color: #d33; }
-  .ok { color: #1a8f4c; }
-  img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto; image-rendering: pixelated; background: white; }
-  .radio label { display: flex; gap: .5rem; align-items: center; margin: .35rem 0; }
-  [hidden] { display: none !important; }
+{{template "head" .}}
+<style>{{template "css" .}}
+.top { padding-top: clamp(1rem, 4vw, 2.5rem); padding-bottom: 1rem; }
+h1 { font-size: clamp(2.1rem, 5.4vw, 3.4rem); line-height: 1.05; color: var(--tusk); }
+.lede { font-size: 1.1875rem; line-height: 1.5; max-width: 36rem; margin: 1rem 0 0; }
+.col { max-width: 41rem; }
+.col h2 { font-size: 1.75rem; margin: 3rem 0 1rem; }
+.col p { color: var(--slate); }
+label { display: block; font-weight: 600; margin: 1rem 0 .3rem; }
+input[type=text], input[type=number], input[type=email] { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; background: var(--snow); border: 1px solid var(--line); border-radius: .5rem; }
+.col .btn { margin-top: 1rem; }
+button.plain { font: 600 1rem/1.2 var(--body); color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: .5rem; padding: .78rem 1rem; cursor: pointer; }
+.row { display: flex; gap: .6rem; align-items: end; }
+.row > :first-child { flex: 1; }
+.box { background: var(--snow); border: 1px solid var(--line); border-radius: .9rem; padding: 1.25rem; margin-top: 1.25rem; }
+.box h2 { margin-top: 1.75rem; }
+.bolt { overflow-wrap: anywhere; font: .78rem/1.4 var(--mono); }
+.col p.err { color: var(--err); }
+.col p.ok { color: var(--ok); }
+img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; image-rendering: pixelated; background: white; border-radius: .4rem; }
+.radio label { display: flex; gap: .6rem; align-items: center; font-weight: 400; margin: .4rem 0; }
 </style>
 </head>
 <body>
-<main>
-  <h1 id="title">Pay-first relay</h1>
-  <p>Members prepay a balance in sats and pay for what they use: what they keep stored, what they download, and the work their queries take. The people they follow get sponsored access. Others can read while the relay is not busy.</p>
-
+<header class="hero">
+  <nav class="bar wrap" aria-label="Main">
+    <a class="brand" href="{{.HomeURL}}/">{{if .Icon}}<img src="{{.Icon}}" width="42" height="42" alt="">{{end}}{{.Name}}</a>
+    <ul>
+      <li><a href="{{.HomeURL}}/#access">Access</a></li>
+      <li><a href="{{.HomeURL}}/#prices">Prices</a></li>
+      <li><a href="{{.HomeURL}}/#questions">Questions</a></li>
+    </ul>
+  </nav>
+  <div class="wrap top">
+    <h1>Top up your balance</h1>
+    <p class="lede">Your first top-up makes you a member of {{.Name}}. The balance is charged for what you keep stored, what you download and the work your queries take. The people you follow get to post here too.</p>
+  </div>
+  {{template "shelf"}}
+</header>
+<main class="wrap"><div class="col">
   <h2>Prices</h2>
-  <table id="prices"><tr><td>Loading…</td><td></td></tr></table>
-  <p id="examples"></p>
+  <table id="prices">{{if .Sheet.BTCUSD}}
+    <tr><th scope="row">Storage, per MB per month</th><td>{{num .Sheet.MBMonth 3}} sats</td></tr>
+    <tr><th scope="row">Download, per GB</th><td>{{num .Sheet.GB 2}} sats</td></tr>
+    <tr><th scope="row">Query and connection work, per CPU second</th><td>{{num .Sheet.CPUSec 4}} sats</td></tr>
+  {{else}}<tr><td>Prices are unavailable until the relay knows the BTC price.</td><td></td></tr>{{end}}</table>
+  <p id="examples" style="margin-top:1rem">{{if .Median}}A typical member spends about {{num .Median 0}} sats a month.{{end}}</p>
 
   <h2>Top up</h2>
   <div class="row">
-    <div><label for="key">Your npub</label><input id="key" type="text" placeholder="npub1…" autocomplete="off"></div>
+    <div><label for="key">Your npub</label><input id="key" type="text" placeholder="npub1…" autocomplete="off" spellcheck="false"></div>
     <button class="plain" id="usekey" type="button" hidden>Use my extension</button>
   </div>
-  <label for="sats">Amount (sats)</label>
-  <input id="sats" type="number" min="1" step="1">
-  <button id="payBtn" type="button">Get invoice</button>
-  <p class="err" id="payErr"></p>
+  <label for="sats">Amount in sats</label>
+  <input id="sats" type="number" min="{{.Sheet.Min}}" step="1" value="{{.Sheet.Default}}">
+  <button class="btn" id="payBtn" type="button">Get invoice</button>
+  <p class="err" id="payErr" role="alert"></p>
   <div class="box" id="invoice" hidden>
     <img class="qr" id="qr" alt="Lightning invoice QR code">
-    <p><a id="walletLink" href="#">Open in wallet</a> · <a href="#" id="copy">Copy invoice</a></p>
+    <p><a id="walletLink" href="#">Open in wallet</a> or <a href="#" id="copy">copy the invoice</a></p>
     <p class="bolt" id="bolt"></p>
-    <p id="payState">Waiting for payment…</p>
+    <p id="payState" role="status">Waiting for payment…</p>
   </div>
 
   <h2>Your account</h2>
-  <p id="acctHint">Sign in with a nostr browser extension (NIP-07) to see your balance and choose how the relay tells you when it runs low.</p>
+  <p id="acctHint">Sign in with a Nostr browser extension (NIP-07) to see your balance and choose how the relay tells you when it runs low.</p>
   <button id="signin" type="button" class="plain">Sign in</button>
   <div class="box" id="acct" hidden>
     <table id="acctTable"></table>
@@ -69,10 +79,12 @@
       <label><input type="radio" name="m" value="none"> Don't notify me</label>
     </div>
     <div id="emailBox" hidden><label for="email">Email address</label><input id="email" type="email"></div>
-    <button id="saveNotify" type="button">Save</button>
-    <p id="notifyState"></p>
+    <button class="btn" id="saveNotify" type="button">Save</button>
+    <p id="notifyState" role="status"></p>
   </div>
-</main>
+</div></main>
+
+{{template "foot" .}}
 <script>
 const $ = (id) => document.getElementById(id);
 let prices = null, pollTimer = null;
@@ -82,8 +94,6 @@ function fmt(n, d = 2) { return Number(n).toLocaleString(undefined, { maximumFra
 async function loadPrices() {
   const r = await fetch('/api/prices');
   prices = await r.json();
-  document.title = 'Pay · ' + prices.relay;
-  $('title').textContent = prices.relay;
   if (!prices.btc_usd) {
     $('prices').innerHTML = '<tr><td>Prices are unavailable until the relay knows the BTC price.</td><td></td></tr>';
   } else {
@@ -92,8 +102,8 @@ async function loadPrices() {
       ['Download, per GB', fmt(prices.sats_per_gb_served, 2) + ' sats'],
       ['Query and connection work, per CPU second', fmt(prices.sats_per_cpu_sec, 4) + ' sats'],
     ];
-    $('prices').innerHTML = rows.map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join('');
-    $('examples').textContent = 'A month for nostr users we measured: ' + prices.examples.map(e => `${e.name} ${fmt(e.month_sats, 0)} sats (${fmt(e.stored_mb, 1)} MB stored, ${fmt(e.served_mb, 0)} MB downloaded)`).join('; ') + '.';
+    $('prices').innerHTML = rows.map(([a, b]) => `<tr><th scope="row">${a}</th><td>${b}</td></tr>`).join('');
+    $('examples').textContent = 'A month for Nostr users we measured: ' + prices.examples.map(e => `${e.name} ${fmt(e.month_sats, 0)} sats (${fmt(e.stored_mb, 1)} MB stored, ${fmt(e.served_mb, 0)} MB downloaded)`).join('; ') + '.';
   }
   $('sats').value = prices.default_topup_sats;
   $('sats').min = prices.min_sats;
@@ -151,7 +161,7 @@ async function signin() {
   $('acctTable').innerHTML = [
     ['Tier', a.tier.toUpperCase()], ['Balance', fmt(a.balance_sats, 0) + ' sats'], ['Lasts', days],
     ['Spent, last 30 days', fmt(a.spent_30d, 1) + ' sats'], ['Stored', fmt(a.stored_mb, 2) + ' MB'],
-  ].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+  ].map(([k, v]) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`).join('');
   const m = a.notify.method || 'none';
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
   $('email').value = a.notify.email || '';
