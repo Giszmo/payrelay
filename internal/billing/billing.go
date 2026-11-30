@@ -49,8 +49,10 @@ type Prices struct {
 
 // DefaultPrices are Hetzner costs (PRICING.md): a CCX13's dedicated core,
 // volume storage times 3 for LMDB's indexes and slack, and traffic beyond
-// the included 20 TB. The markup is set so a 90th-percentile nostr.wine
-// member pays less over three years than nostr.wine's one-time 18,888 sats.
+// the included 20 TB. The markup is set so that what a 90th-percentile
+// nostr.wine member uses in three years is priced below nostr.wine's one-time
+// 18,888 sats. That is the price of use: with a sponsor share, the top-ups
+// that cover it are larger (PRICING.md).
 func DefaultPrices() Prices {
 	return Prices{
 		StoredMBMonth: 0.0002,
@@ -165,9 +167,9 @@ type Account struct {
 	// From is what the key drew from each sponsor's pool, all time, by the
 	// sponsor's hex key. It never shrinks, so unfollowing and following
 	// again does not renew a cap.
-	From map[string]int64 `json:"drawn_from,omitempty"`
-	Spent    int64 `json:"spent_msat"`         // own use, all time
-	Used     Days  `json:"used,omitempty"`     // own use per day, for the burn rate
+	From  map[string]int64 `json:"drawn_from,omitempty"`
+	Spent int64            `json:"spent_msat"`     // own use, all time
+	Used  Days             `json:"used,omitempty"` // own use per day, for the burn rate
 	// StoredBytes is what the key's uploads keep stored, billed by the month.
 	StoredBytes int64 `json:"stored_bytes,omitempty"`
 	// Warned is the last balance warning sent ("low" or "out"); a payment
@@ -227,7 +229,7 @@ const (
 	DefaultMaxDraw = 0.1
 )
 
-// Ledger holds every account, the pending meter and the sponsor shares. It
+// Ledger holds every account, the pending meter and who sponsors whom. It
 // implements gate.Members and gate.Meter.
 type Ledger struct {
 	Prices Prices
@@ -236,7 +238,7 @@ type Ledger struct {
 	// as a share of all the sponsor ever put into its pool.
 	Share   float64
 	MaxDraw float64
-	Now    func() time.Time
+	Now     func() time.Time
 	// BTCUSD is the current BTC price in USD; a flush with no price (0)
 	// keeps the use metered for the next one.
 	BTCUSD func() float64
@@ -346,12 +348,15 @@ func (l *Ledger) Credit(pk nostr.PubKey, msat int64) {
 }
 
 // creditLocked splits a payment between the balance and the sponsor pool.
-// The pool's part is rounded down, so the payer never gets less than its
-// share. A negative amount (a correction) comes off the balance alone.
+// An overdrawn balance is evened out first and the rest is split, so any
+// payment larger than the debt makes its key T1 again. The pool's part is
+// rounded down, so the payer never gets less than its share. A negative
+// amount (a correction) comes off the balance alone.
 func (l *Ledger) creditLocked(a *Account, msat int64) {
 	var pool int64
 	if msat > 0 {
-		pool = int64(l.Share * float64(msat))
+		debt := min(max(-a.Balance, 0), msat)
+		pool = int64(l.Share * float64(msat-debt))
 		a.Warned = ""
 	}
 	a.Balance += msat - pool

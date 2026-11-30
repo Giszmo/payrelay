@@ -210,10 +210,77 @@ func TestDrawRoundingStaysInsideTheRooms(t *testing.T) {
 	if got := cs[0].Paid[a] + cs[0].Paid[b] + cs[0].Paid[c]; got != 3 || cs[0].Unpaid != 7 {
 		t.Fatalf("%+v", cs[0])
 	}
-	for _, pk := range []nostr.PubKey{a, b, c} {
-		if acct, _ := l.Account(pk); acct.Pool < 0 || acct.Pool+7 < acct.PoolIn-acct.PoolIn/10 {
-			t.Fatalf("pool %+v", acct)
+	fa, _ := l.Account(f)
+	for pk, want := range map[nostr.PubKey]int64{a: 3, b: 3, c: 7} {
+		acct, _ := l.Account(pk)
+		if fa.From[pk.Hex()] != want || acct.Pool != acct.PoolIn-want {
+			t.Fatalf("drew %d of its %d, pool %d of %d", fa.From[pk.Hex()], want, acct.Pool, acct.PoolIn)
 		}
+	}
+}
+
+// the msat that rounding leaves over goes to a sponsor that still has room,
+// never to one that is full
+func TestDrawRemainderSkipsFullSponsors(t *testing.T) {
+	for _, draw := range []int{1, 2, 3, 4, 5} {
+		l, _ := newTestLedger()
+		l.Share, l.MaxDraw = 0.5, 0.1
+		a, b, c, f := key(), key(), key(), key()
+		l.Credit(a, 20) // pool 10, 1 for f
+		l.Credit(b, 20) // 1 for f
+		l.Credit(c, 60) // pool 30, 3 for f
+		l.SetSponsors(Sponsors{f: {a, b, c}})
+		l.Served(f, 500*draw) // draw msat
+		cs := l.Flush()
+		want := int64(min(draw, 5))
+		if got := cs[0].Paid[a] + cs[0].Paid[b] + cs[0].Paid[c]; got != want || cs[0].Unpaid != int64(draw)-want {
+			t.Fatalf("draw %d: %+v", draw, cs[0])
+		}
+		if cs[0].Paid[a] > 1 || cs[0].Paid[b] > 1 || cs[0].Paid[c] > 3 {
+			t.Fatalf("draw %d overdrew a sponsor's room: %+v", draw, cs[0])
+		}
+	}
+}
+
+func TestCreditRounding(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Share = 0.5
+	pk := key()
+	l.Credit(pk, 1001) // the odd msat is the payer's
+	if a, _ := l.Account(pk); a.Balance != 501 || a.Pool != 500 || a.PoolIn != 500 {
+		t.Fatalf("1001 msat: %+v", a)
+	}
+	l.Credit(pk, 1) // too small to share
+	if a, _ := l.Account(pk); a.Balance != 502 || a.Pool != 500 {
+		t.Fatalf("1 msat: %+v", a)
+	}
+	l.Credit(pk, -100) // a correction comes off the balance alone
+	if a, _ := l.Account(pk); a.Balance != 402 || a.Pool != 500 || a.PoolIn != 500 {
+		t.Fatalf("-100 msat: %+v", a)
+	}
+}
+
+// a top-up evens out an overdrawn balance before it is split, so the payer
+// can write again and does not sponsor others while locked out itself
+func TestTopUpCoversDebtFirst(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Share = 0.5
+	pk := key()
+	l.Credit(pk, 2)           // 1 msat balance, 1 pool
+	l.Served(pk, 150_000_000) // 300 sats: balance 1 - 300000
+	l.Flush()
+	if a, _ := l.Account(pk); a.Balance != 1-300_000 || l.Tier(pk) != gate.T3 {
+		t.Fatalf("overdrawn: %+v", a)
+	}
+	l.Credit(pk, 500_000)
+	a, _ := l.Account(pk)
+	// 299999 even out the debt; of the other 200001, 100000 go to the pool
+	if l.Tier(pk) != gate.T1 || a.Balance != 100_001 || a.Pool != 1+100_000 || a.PoolIn != a.Pool {
+		t.Fatalf("after a 500 sat top-up on a 300 sat debt: %+v", a)
+	}
+	l.Credit(pk, 100) // no debt now: split as usual
+	if b, _ := l.Account(pk); b.Pool != a.Pool+50 {
+		t.Fatalf("%+v", b)
 	}
 }
 
@@ -369,6 +436,28 @@ func TestInviterWording(t *testing.T) {
 	if s := iv.Text(sponsored); !strings.Contains(s, "sponsor") || !strings.Contains(s, "used up") {
 		t.Fatalf("sponsored: %q", s)
 	}
+	// a lapsed payer members follow is told to top up, like any payer
+	payer, drew := key(), key()
+	l.Share, l.MaxDraw = 0.5, 0.1
+	l.Credit(payer, 20)
+	l.Queried(payer, 0) // 10 msat: balance 0
+	l.SetSponsors(Sponsors{payer: {lapsed}, drew: {payer}})
+	l.Queried(drew, 0) // 10 msat, 1 fits its cap
+	l.Flush()
+	if s := iv.Text(payer); !strings.Contains(s, "has run out") || strings.Contains(s, "used up") {
+		t.Fatalf("lapsed payer who is followed: %q", s)
+	}
+	// a key that drew on a pool hears "used up" even when the trust job
+	// dropped it since, because its only sponsor's pool is empty
+	l.SetSponsors(Sponsors{})
+	if s := iv.Text(drew); !strings.Contains(s, "used up") {
+		t.Fatalf("once sponsored: %q", s)
+	}
+	l.Share = 0
+	if s := iv.Text(key()); strings.Contains(s, "sponsor") {
+		t.Fatalf("no share, but the invitation promises sponsoring: %q", s)
+	}
+	l.Share = 0.5
 	closed = true
 	*now = now.Add(2 * time.Hour)
 	if s := iv.Text(stranger); !strings.Contains(s, "takes no new members until") {

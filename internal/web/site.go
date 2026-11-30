@@ -297,12 +297,12 @@ func (v view) faq() []qa {
 		{"Why pay for a Nostr relay?", "A free relay pays for its storage and traffic out of someone's pocket and keeps spam out with filters. On " + n + " everyone who writes is " + writers + ". Spam has no cheap way in, and the relay's income grows with its load."},
 		{"Is it a subscription?", "No. You prepay a balance in sats, and what you use is charged to it as you go. Top up whenever you like, with " + amount + "."},
 		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + ". If you picked a notification on the pay page, the relay messages you when your balance is running low and again when it is empty."},
-		{"Can I pay for someone else?", "Yes. The pay page takes any npub, so you can top up a friend's balance as easily as your own."},
+		{"Can I pay for someone else?", "Yes. The pay page takes any npub, so you can top up a friend as easily as yourself. The payment is the friend's then, split like any other."},
 		{"Why do the prices in sats change?", "The server is paid for in dollars, so prices are set in dollars and converted at the current Bitcoin price each time use is charged. When Bitcoin rises, the price in sats falls."},
 	}
 	if sh := v.Sheet.Share; sh > 0 {
 		def := float64(v.Sheet.Default)
-		out = slices.Insert(out, 4, qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. Everyone you follow can publish here, and what they use is charged to that pool instead of to them. One person can draw at most " + pct(v.Sheet.MaxDraw) + " of what you put into the pool: of a " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody takes more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + ". The pool does not expire and keeps working when your own balance is empty. What the people you follow never use stays with the relay."})
+		out = slices.Insert(out, 4, qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. One person can draw at most " + pct(v.Sheet.MaxDraw) + " of everything you have put into the pool. After a single " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + "; further top-ups raise that limit. Follow lists are read again about once an hour, so a first top-up or a new follow can take that long to count. The pool does not expire and keeps working when your own balance is empty. What the people you follow never use stays with the relay."})
 	}
 	if v.FreeAge > 0 {
 		out = append(out, qa{"Do I pay forever for a note that many people read?", "No. Once an event is older than " + span(v.FreeAge.Hours()/24) + " and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."})
@@ -324,7 +324,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	v := s.view(r)
 	v.Canonical = v.HomeURL + "/"
 	v.Title = v.Name + ": a paid Nostr relay, billed by use in sats"
-	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning and pay only for what you store, download and query."
+	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning, and your balance is charged only for what you store, download and query."
 	if v.Median > 0 {
 		v.Desc += fmt.Sprintf(" We estimate a typical member's use at about %s sats a month.", num(v.Median, 0))
 	}

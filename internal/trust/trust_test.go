@@ -38,6 +38,11 @@ func TestFollowsOfPayersWithAPoolAreSponsored(t *testing.T) {
 		bob:   {f1, alice},
 		broke: {f3},
 	}
+	// the follow lists the job fetches are those of the keys with a pool,
+	// whether or not they still have a balance
+	if sp := l.Sponsors(); len(sp) != 2 || !slices.Contains(sp, alice) || !slices.Contains(sp, bob) {
+		t.Errorf("sponsors %v, want alice and bob", sp)
+	}
 	r := Compute(l, follows, Params{})
 	want := map[nostr.PubKey]gate.Tier{alice: gate.T1, broke: gate.T1, bob: gate.T2, f1: gate.T2, f2: gate.T2}
 	for pk, tier := range want {

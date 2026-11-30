@@ -84,7 +84,7 @@ func main() {
 		whiteFile   = flag.String("whitelist", "whitelist.txt", "hex pubkeys that are always members and never billed; the trust job never writes it; reloaded with the member file")
 		blackFile   = flag.String("blacklist", "blacklist.txt", "hex pubkeys that are never members and may not write, whatever they paid; reloaded with the member file")
 		sponsorPath = flag.String("sponsors", "sponsors.json", "who sponsors whom, from the trust job, reloaded with the member file")
-		sponsorShare = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
+		poolShare   = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
 		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
 		prices      = billing.DefaultPrices()
@@ -171,10 +171,11 @@ func main() {
 			ledger = billing.NewLedger(prices)
 			ledger.BTCUSD = rate.USD
 			ledger.LowDays = *lowDays
-			if *sponsorShare < 0 || *sponsorShare >= 1 || *maxDraw < 0 || *maxDraw > 1 {
-				log.Fatalf("-sponsor-share must be in [0, 1) and -sponsor-max-draw in [0, 1]")
+			// written so that NaN fails too
+			if !(*poolShare >= 0 && *poolShare < 1) || !(*maxDraw >= 0 && *maxDraw <= 1) || (*poolShare > 0 && *maxDraw == 0) {
+				log.Fatalf("-sponsor-share must be in [0, 1) and -sponsor-max-draw in (0, 1]")
 			}
-			ledger.Share, ledger.MaxDraw = *sponsorShare, *maxDraw
+			ledger.Share, ledger.MaxDraw = *poolShare, *maxDraw
 			if err := ledger.Load(*ledgerPath); err != nil {
 				log.Fatalf("ledger: %v", err) // never start over an unreadable ledger: it would be overwritten
 			}
@@ -394,12 +395,17 @@ func main() {
 				roll()
 				var msat, unpaid int64
 				charges := ledger.Flush()
+				unfunded := map[nostr.PubKey]bool{}
 				for _, c := range charges {
 					msat += c.Msat
 					unpaid += c.Unpaid
+					if c.Unpaid > 0 {
+						unfunded[c.Key] = true
+					}
 				}
+				closed := g.Unfunded(unfunded)
 				if len(charges) > 0 {
-					log.Printf("billing: %d keys charged %d msat (%d unpaid)", len(charges), msat, unpaid)
+					log.Printf("billing: %d keys charged %d msat (%d unpaid, %d connections closed for it)", len(charges), msat, unpaid, closed)
 				}
 				if err := ledger.Save(*ledgerPath); err != nil {
 					log.Printf("billing: save ledger: %v", err)
@@ -493,7 +499,10 @@ func main() {
 			DefaultLimit:     cfg.PageSize,              // members may ask for more, or -1 for everything, and pay for it
 			MaxMessageLength: int(relay.MaxMessageSize), // T1 members may send up to -t1-message-size after AUTH
 		}
-		relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH, sponsored follows up to %d kB.", cfg.T1MessageSize/1_000_000, relay.MaxMessageSize/1000)
+		relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH.", cfg.T1MessageSize/1_000_000)
+		if ledger != nil && ledger.Share > 0 {
+			relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH, sponsored follows up to %d kB.", cfg.T1MessageSize/1_000_000, relay.MaxMessageSize/1000)
+		}
 		if g.Lane != nil {
 			relay.Info.Description += fmt.Sprintf(" Non-members may post short replies to members: kind 1, at most %d characters, no links, mentioning a member; they are deleted after %d days.", laneCfg.MaxChars, int(laneCfg.Keep.Hours()/24))
 		}

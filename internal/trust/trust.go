@@ -29,6 +29,19 @@ type Payer struct {
 
 type Ledger map[nostr.PubKey]Payer
 
+// Sponsors lists the keys with something left in their pool, sorted: the
+// ones whose follow lists matter. A pool outlasts its payer's own balance.
+func (l Ledger) Sponsors() []nostr.PubKey {
+	var out []nostr.PubKey
+	for pk, e := range l {
+		if e.Pool > 0 {
+			out = append(out, pk)
+		}
+	}
+	slices.SortFunc(out, comparePK)
+	return out
+}
+
 type Params struct {
 	// Banned keys (the relay's blacklist) neither sponsor nor get sponsored.
 	// nil bans nobody.
@@ -55,9 +68,8 @@ func Compute(l Ledger, follows map[nostr.PubKey][]nostr.PubKey, p Params) Result
 			r.Tiers[pk] = gate.T1
 		}
 	}
-	// sorted so the output does not depend on map order
-	for _, payer := range slices.SortedFunc(maps.Keys(l), comparePK) {
-		if l[payer].Pool <= 0 || p.banned(payer) {
+	for _, payer := range l.Sponsors() { // sorted, so the output does not depend on map order
+		if p.banned(payer) {
 			continue
 		}
 		for _, f := range slices.DeleteFunc(distinct(follows[payer], payer), p.banned) {

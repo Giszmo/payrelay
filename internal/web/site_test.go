@@ -47,7 +47,8 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 		`up to 32 MB`, `up to 512 kB`, `up to 280 characters`, `after 7 days`, `older than 30 days`, `Everyone can read`,
 		`puts 500 on your balance, which lasts about 8 months`, // 500 of the 1,000 sat top-up are the member's
 		`50% goes into the member's sponsor pool`, `up to 10% of what the member put into the pool`,
-		`500 sats sponsor the people you follow and nobody takes more than 50.`,
+		`After a single 1,000 sat top-up, 500 sats sponsor the people you follow and nobody can take more than 50; further top-ups raise that limit.`,
+		`sats of balance a month`,
 		`"sponsor_share":0.5`,
 		`16.67 sats`, // storage per MB-month at $60,000
 		`59 sats`,    // the median member's month

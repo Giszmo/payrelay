@@ -350,6 +350,29 @@ func (g *Gate) MemberConns() (t1, t2 int) {
 }
 func (g *Gate) StrangerLimit() int64 { return g.strangerLimit.Load() }
 
+// Unfunded closes the connections of a member nobody pays for any more: its
+// balance, or its room in its sponsors' pools, ran out while it was
+// connected. The tier is decided at AUTH, so an admitted connection would
+// otherwise go on unpaid for as long as it stays open. The client's next
+// AUTH gets the tier the key has now. unpaid holds the keys with use nobody
+// paid; one that was funded again since (a top-up, another sponsor) keeps
+// its connections.
+func (g *Gate) Unfunded(unpaid map[nostr.PubKey]bool) int {
+	if len(unpaid) == 0 {
+		return 0
+	}
+	n := 0
+	g.conns.Range(func(_, v any) bool {
+		c := v.(*conn)
+		if p := c.pk.Load(); p != nil && unpaid[*p] && c.admitted.Load() && !c.closed.Load() && g.members.Tier(*p) == T3 {
+			g.close(c)
+			n++
+		}
+		return true
+	})
+	return n
+}
+
 func (g *Gate) rejectConnection(r *http.Request) bool {
 	if g.cfg.StrikesMax == 0 {
 		return false

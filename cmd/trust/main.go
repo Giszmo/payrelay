@@ -77,12 +77,7 @@ func run(src trust.Source, p trust.Params, ledgerPath, listsPath, allowPath, spo
 		log.Printf("follow lists cache: %v (starting empty)", err)
 		known = map[nostr.PubKey]nostr.Event{}
 	}
-	var payers []nostr.PubKey
-	for pk, e := range ledger {
-		if e.Pool > 0 { // a pool outlasts its payer's own balance
-			payers = append(payers, pk)
-		}
-	}
+	payers := ledger.Sponsors()
 	lists := src.Fetch(context.Background(), payers, known)
 	follows := make(map[nostr.PubKey][]nostr.PubKey, len(lists))
 	for pk, e := range lists {

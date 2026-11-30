@@ -88,6 +88,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
 {{template "foot" .}}
 <script>
 const $ = (id) => document.getElementById(id);
+const SHARE = {{.Sheet.Share}}; // of a top-up, to the sponsor pool
 let prices = null, pollTimer = null;
 
 function fmt(n, d = 2) { return Number(n).toLocaleString(undefined, { maximumFractionDigits: d }); }
@@ -129,8 +130,8 @@ async function getInvoice() {
     const s = await (await fetch('/api/invoice/' + j.hash)).json();
     if (s.paid) {
       clearInterval(pollTimer);
-      const pool = Math.floor(j.sats * ((prices && prices.sponsor_share) || 0));
-      $('payState').textContent = (pool ? `Paid. ${fmt(j.sats - pool, 0)} sats are on your balance and ${fmt(pool, 0)} in your sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on your balance.`) + (window.nostr ? ' Sign in below to choose how we tell you when it runs low.' : '');
+      const pool = j.sats * SHARE; // the relay rounds to millisats, and evens out an overdrawn balance first
+      $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + (window.nostr ? ' Sign in below to choose how we tell you when it runs low.' : '');
       $('payState').className = 'ok';
       if (window.nostr) $('signin').scrollIntoView({ behavior: 'smooth' });
     } else if (Date.now() > Date.parse(s.expires)) {
@@ -164,7 +165,7 @@ async function signin() {
     ['Tier', a.tier.toUpperCase()], ['Balance', fmt(a.balance_sats, 0) + ' sats'], ['Lasts', days],
     ['Sponsor pool', fmt(a.pool_sats, 0) + ' sats left for the people you follow'],
     ['Spent, last 30 days', fmt(a.spent_30d, 1) + ' sats'], ['Stored', fmt(a.stored_mb, 2) + ' MB'],
-  ].filter(([k]) => k !== 'Sponsor pool' || a.pool_sats > 0 || (prices && prices.sponsor_share > 0)).map(([k, v]) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`).join('');
+  ].filter(([k]) => k !== 'Sponsor pool' || a.pool_sats > 0 || SHARE > 0).map(([k, v]) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`).join('');
   const m = a.notify.method || 'none';
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
   $('email').value = a.notify.email || '';

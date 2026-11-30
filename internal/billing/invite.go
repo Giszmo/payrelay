@@ -62,7 +62,11 @@ func (iv *Inviter) Text(pk nostr.PubKey) string {
 			return fmt.Sprintf("%s is full and takes no new members until %s UTC. You can still read here while it is not busy.",
 				iv.Relay, until.UTC().Format("2006-01-02 15:04"))
 		}
-		lines = append(lines, fmt.Sprintf("%s is a pay-first relay: members pay for what they use, and the people they follow get sponsored access. %s is not a member, so it can only read here while the relay is not busy.", iv.Relay, who),
+		what := "members pay for what they use, and the people they follow get sponsored access"
+		if iv.Ledger.Share <= 0 {
+			what = "members pay for what they use"
+		}
+		lines = append(lines, fmt.Sprintf("%s is a pay-first relay: %s. %s is not a member, so it can only read here while the relay is not busy.", iv.Relay, what, who),
 			"Prepay to publish here and keep access when the relay is busy.")
 	}
 	if iv.Invoice != nil {
@@ -84,10 +88,15 @@ func (iv *Inviter) closed(now time.Time) (bool, time.Time) {
 	return iv.Closed(now)
 }
 
-// wasSponsored reports whether a payer follows pk, so a T3 answer for it
-// means its sponsors' pools have no more room for it.
+// wasSponsored reports whether a payer follows pk, or pk drew on a pool
+// before (the trust job stops listing the follows of an empty pool), so a T3
+// answer for it means its sponsors' pools have no more room for it.
 func (l *Ledger) wasSponsored(pk nostr.PubKey) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return len(l.sponsors[pk]) > 0
+	if len(l.sponsors[pk]) > 0 {
+		return true
+	}
+	a := l.accounts[pk]
+	return a != nil && len(a.From) > 0
 }

@@ -121,12 +121,12 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
 
 <section id="prices" class="wrap sec">
   <h2>What it costs</h2>
-  <p class="intro">Prices follow what the server costs to run. They are set in US dollars and converted to sats at the current Bitcoin price. You pay for three things: the events you keep stored, the data you download, and the work your queries take.</p>
+  <p class="intro">Prices follow what the server costs to run. They are set in US dollars and converted to sats at the current Bitcoin price. Your balance is charged for three things: the events you keep stored, the data you download, and the work your queries take.</p>
   {{if .Sheet.BTCUSD}}
   <div class="cost">
     <div class="est">
       <h3>Estimate your month</h3>
-      <p class="est-out"><output id="estSats">{{num .Median 0}}</output><small>sats a month</small></p>
+      <p class="est-out"><output id="estSats">{{num .Median 0}}</output><small>sats of balance a month</small></p>
       <p class="est-sub" id="estSub">{{if .Lasts}}A top-up of {{num .Sheet.Default 0}} sats puts {{num .Own 0}} on your balance, which lasts about {{.Lasts}}.{{end}}</p>
       <div id="estControls" hidden>
         <label for="st">Stored <output id="stOut"></output></label>

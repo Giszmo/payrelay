@@ -95,14 +95,21 @@ State lives in the working directory (paths are flags):
 | file | written by | |
 |---|---|---|
 | `data/` | relay | LMDB event store |
-| `ledger.json` | relay | balances, payments, spend, stored bytes per key. Saved every flush and on SIGTERM. **Back it up: it is the money.** |
+| `ledger.json` | relay | balances, sponsor pools, payments, spend, stored bytes per key. Saved every flush and on SIGTERM. **Back it up: it is the money.** |
 | `invoices.json` | relay | open and recently paid invoices, one JSON line per change, compacted on start. The ledger also records each credited payment hash and is saved before an invoice counts as credited, so a crash never loses or doubles a payment |
 | `payers/` | relay | LMDB: which key pays for each stored event, so the same key stops paying when it goes, and members' reads of old events over the last 7 days |
 | `notify.json` | relay | how each member wants to be told (contains email addresses) |
 | `capacity.json` | relay | closed-signups state |
 | `lane.json` | relay | stranger notes of the last 7 days: who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
-| `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | T1/T2 member file and who sponsors whom; the relay reloads them every minute and on SIGHUP |
+| `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | who sponsors whom, and the T1/T2 member file a relay without billing goes by; the relay reloads them every minute and on SIGHUP. The home page tells members that a first top-up or a new follow counts within about an hour, so run the trust job at least hourly |
 
+- **Upgrading a ledger from before sponsor pools**: old accounts load with
+  their whole balance and no pool, so they sponsor nobody until their next
+  top-up. To apply the split to what was already paid, stop the relay, run
+  `attic/migrate_pool.py ledger.json --write`, check and move the result
+  into place. Replace the relay and the trust job together, and run the trust
+  job once before starting the relay: each refuses the other's old
+  `sponsors.json`.
 - **Stop** with SIGTERM: the relay prices the last minute of use and saves the
   ledger before exiting. SIGKILL loses up to one flush of debits.
 - **Lightning**: phoenixd buys inbound liquidity automatically (1% plus the

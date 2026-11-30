@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1140,4 +1141,46 @@ func TestMemberReadsOfOldEventsCount(t *testing.T) {
 	if len(ch) != 1 || !ch[0].Free || ch[0].Payer != nostr.GetPublicKey(e.member) || ch[0].Size != EventSize(old) || free != 1 {
 		t.Fatalf("want the old event freed, got %v (%d free)", ch, free)
 	}
+}
+
+type liveMembers struct{ m sync.Map }
+
+func (l *liveMembers) Tier(pk nostr.PubKey) Tier {
+	if v, ok := l.m.Load(pk); ok {
+		return v.(Tier)
+	}
+	return T3
+}
+
+// The tier is decided at AUTH, so a member whose funding ran out while
+// connected would go on unpaid: its connections are closed, and its next
+// AUTH is a stranger's. A key that was funded again in between keeps them.
+func TestUnfundedMemberIsDisconnected(t *testing.T) {
+	e := newEnv(t, testConfig(), 3)
+	members := &liveMembers{}
+	e.gate.members = members
+	out, topped, other := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	var cls []*client
+	for _, sk := range []nostr.SecretKey{out, topped, other} {
+		members.m.Store(nostr.GetPublicKey(sk), T2)
+		cl := e.dial()
+		cl.auth(sk)
+		cls = append(cls, cl)
+	}
+	stranger := e.dial()
+	stranger.req("s", map[string]any{"kinds": []int{1}})
+	members.m.Store(nostr.GetPublicKey(out), T3)
+	unpaid := map[nostr.PubKey]bool{nostr.GetPublicKey(out): true, nostr.GetPublicKey(topped): true, nostr.GetPublicKey(nostr.Generate()): true}
+	if n := e.gate.Unfunded(unpaid); n != 1 {
+		t.Fatalf("closed %d connections, want 1", n)
+	}
+	cls[0].closed(2 * time.Second)
+	cls[1].open() // unpaid in that flush, but funded again since
+	cls[2].open() // not in the list
+	stranger.open()
+	if n := e.gate.Unfunded(nil); n != 0 {
+		t.Fatalf("closed %d with nobody unpaid", n)
+	}
+	again := e.dial()
+	again.refusedAuth(out)
 }

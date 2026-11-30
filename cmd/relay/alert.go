@@ -58,7 +58,7 @@ func warnSubject(relay, state string) string {
 func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Account) string {
 	var s string
 	if state == "out" {
-		s = fmt.Sprintf("Your prepaid balance on %s ran out, so from your next connection the relay treats you as a guest: reading only, and only while it is not busy.", relay)
+		s = fmt.Sprintf("Your prepaid balance on %s ran out, so the relay now treats you as a guest: reading only, and only while it is not busy. If a member who follows you has room for you in their sponsor pool, you can publish on that for now.", relay)
 	} else {
 		s = fmt.Sprintf("Your prepaid balance on %s is %d sats, which lasts about %.0f more days at your use this week.", relay, a.Balance/1000, a.DaysLeft(time.Now()))
 	}
