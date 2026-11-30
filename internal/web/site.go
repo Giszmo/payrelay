@@ -28,23 +28,28 @@ var pages embed.FS
 //go:embed alfa-slab-one.woff2
 var displayFont []byte
 
-var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num}).ParseFS(pages, "*.html"))
+var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num, "size": size}).ParseFS(pages, "*.html"))
 
 // Source is where the relay software lives; the pages link it.
 const Source = "https://github.com/Giszmo/payrelay"
 
-// Site is what the home page says about the relay besides its prices.
+// Site is what the home page says about the relay besides its prices. It
+// is filled from the relay's own configuration, so the page cannot promise
+// what the gate does not do.
 type Site struct {
 	// RelayURL is the wss URL clients connect to. Empty: each request's
 	// host, which is right when the relay and its pages share one host.
-	RelayURL string
-	Icon     string // URL of the relay's icon
-	Image    string // URL of a 1200x630 image for link previews; empty: the icon
-	T1Bytes  int64  // largest message from a paying member
-	MaxBytes int64  // largest message from anyone else
+	RelayURL  string
+	Icon      string // URL of the relay's icon
+	Image     string // URL of a 1200x630 image for link previews; empty: the icon
+	T1Bytes   int64  // largest message from a paying member
+	MaxBytes  int64  // largest message from anyone else
+	Strangers bool   // non-members may read
 	// The stranger reply lane. LaneChars 0: strangers are read-only.
-	LaneChars, LaneMentions, LaneDays int
-	NIPs                              func() []int // what NIP-11 lists
+	LaneChars int
+	LaneKeep  time.Duration
+	FreeAge   time.Duration // events older than this can become free for their payer; 0: never
+	NIPs      func() []int  // what NIP-11 lists
 }
 
 type example struct {
@@ -136,6 +141,34 @@ func num(v any, digits int) string {
 	return s
 }
 
+// size prints a byte count the way the limits are usually quoted.
+func size(b int64) string {
+	if b >= 1_000_000 {
+		return num(float64(b)/1e6, 1) + " MB"
+	}
+	return num(float64(b)/1e3, 0) + " kB"
+}
+
+// span prints a duration given in days in the largest unit that fits.
+func span(days float64) string {
+	unit := func(v float64, one, many string) string {
+		if n := num(v, 0); n == "1" {
+			return "1 " + one
+		} else {
+			return n + " " + many
+		}
+	}
+	switch {
+	case days >= 730:
+		return unit(days/365, "year", "years")
+	case days >= 60:
+		return unit(days/30, "month", "months")
+	case days >= 2:
+		return unit(days, "day", "days")
+	}
+	return unit(days*24, "hour", "hours")
+}
+
 type qa struct{ Q, A string }
 
 type view struct {
@@ -150,10 +183,9 @@ type view struct {
 	Card      string // twitter card type
 	Source    string
 	Sheet     sheet
-	Median    float64 // sats a month for the median measured member
-	Months    float64 // how long the suggested top-up lasts that member
-	T1MB      int64
-	MaxKB     int64
+	Median    float64 // sats a month for the median example member
+	Lasts     string  // how long the suggested top-up lasts that member
+	LaneFor   string  // how long a stranger's reply is kept
 	FAQ       []qa
 	LD        any // JSON-LD
 }
@@ -178,8 +210,7 @@ func (s *Server) view(r *http.Request) view {
 		Card:     "summary",
 		Source:   Source,
 		Sheet:    s.sheet(),
-		T1MB:     s.Site.T1Bytes / 1_000_000,
-		MaxKB:    s.Site.MaxBytes / 1000,
+		LaneFor:  span(s.Site.LaneKeep.Hours() / 24),
 	}
 	if s.PublicURL != "" {
 		v.PayURL = strings.TrimSuffix(s.PublicURL, "/") + "/pay"
@@ -192,7 +223,7 @@ func (s *Server) view(r *http.Request) view {
 	if len(v.Sheet.Ex) > 0 {
 		v.Median = v.Sheet.Ex[0].MonthSats
 		if v.Median > 0 {
-			v.Months = float64(v.Sheet.Default) / v.Median
+			v.Lasts = span(float64(v.Sheet.Default) / v.Median * 30)
 		}
 	}
 	return v
@@ -202,26 +233,36 @@ func (s *Server) view(r *http.Request) view {
 // markup, so they are plain text.
 func (v view) faq() []qa {
 	n := v.Name
-	writers := "a paying member or someone a member follows"
+	writers := "a paying member or someone members sponsor by following them"
 	if v.LaneChars > 0 {
-		writers = "a paying member, someone a member follows, or a visitor sending a short reply to a member"
+		writers = "a paying member, someone members sponsor by following them, or a visitor sending a short reply to a member"
+	}
+	amount := "any amount from " + num(v.Sheet.Min, 0) + " sats"
+	if v.Sheet.Max > 0 {
+		amount = "any amount from " + num(v.Sheet.Min, 0) + " to " + num(v.Sheet.Max, 0) + " sats"
+	}
+	left := "you can't publish or delete"
+	if v.Strangers {
+		left = "you can still read, but you can't publish or delete"
 	}
 	out := []qa{
 		{"Why pay for a Nostr relay?", "A free relay pays for its storage and traffic out of someone's pocket and keeps spam out with filters. On " + n + " everyone who writes is " + writers + ". Spam has no cheap way in, and the relay's income grows with its load."},
-		{"Is it a subscription?", fmt.Sprintf("No. You prepay a balance in sats, and what you used is charged to it every minute. Top up whenever you like, with any amount from %s to %s sats.", num(v.Sheet.Min, 0), num(v.Sheet.Max, 0))},
-		{"What happens when my balance runs out?", "You become a visitor again: you can still read, but you can't publish until you top up. If you picked a notification on the pay page, the relay messages you when your balance is running low and again when it is empty."},
+		{"Is it a subscription?", "No. You prepay a balance in sats, and what you use is charged to it as you go. Top up whenever you like, with " + amount + "."},
+		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + " until you top up. If you picked a notification on the pay page, the relay messages you when your balance is running low and again when it is empty."},
 		{"Can I pay for someone else?", "Yes. The pay page takes any npub, so you can top up a friend's balance as easily as your own."},
-		{"How do the people I follow get access?", "A share of what you paid in the last 30 days is split evenly among the people you follow. A person whose allowance from all the members following them reaches the minimum can publish here without paying. Their use is charged to those members, and never beyond that allowance."},
+		{"How do the people I follow get access?", "A share of what you paid in during the last 30 days is split evenly among the people you follow. Someone whose shares from all the members following them add up to the minimum allowance can publish here without paying. Their use is charged to those members, never beyond the allowance. A small top-up spread over hundreds of follows is too thin to sponsor anyone, and your shares lapse once your last payment is more than 30 days old."},
 		{"Why do the prices in sats change?", "The server is paid for in dollars, so prices are set in dollars and converted at the current Bitcoin price each time use is charged. When Bitcoin rises, the price in sats falls."},
-		{"Do I pay forever for a note that many people read?", "No. Once an event is older than a month and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."},
-		{"Does deleting work?", "Yes. Deletion requests (NIP-09) and expiration times (NIP-40) are honoured. A deleted event stops costing you at once, and the relay does not take it back."},
 	}
+	if v.FreeAge > 0 {
+		out = append(out, qa{"Do I pay forever for a note that many people read?", "No. Once an event is older than " + span(v.FreeAge.Hours()/24) + " and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."})
+	}
+	out = append(out, qa{"Does deleting work?", "Yes, while you can write here. Deletion requests (NIP-09) and expiration times (NIP-40) are honoured, a deleted event stops costing you at once, and the relay does not take it back. A deletion request is a write like any other, so send it before your balance runs out."})
 	if v.NIPs != nil && len(v.NIPs()) > 0 {
 		var nips []string
 		for _, n := range v.NIPs() {
 			nips = append(nips, fmt.Sprintf("%02d", n))
 		}
-		out = append(out, qa{"Which NIPs does " + n + " support?", "NIP-" + strings.Join(nips, ", ") + ". Clients sign in with NIP-42, which every current client does on its own."})
+		out = append(out, qa{"Which NIPs does " + n + " support?", "NIP-" + strings.Join(nips, ", ") + ". Members sign in with NIP-42 when the relay asks for it."})
 	}
 	out = append(out, qa{"Is the software open source?", n + " runs payrelay, which is free software under the MIT licence. You can read the code, check how use is metered, or run your own relay with it: " + Source})
 	return out
@@ -233,7 +274,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	v.Title = v.Name + ": a paid Nostr relay, billed by use in sats"
 	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning and pay only for what you store, download and query."
 	if v.Median > 0 {
-		v.Desc += fmt.Sprintf(" A typical member spends about %s sats a month.", num(v.Median, 0))
+		v.Desc += fmt.Sprintf(" We estimate a typical member at about %s sats a month.", num(v.Median, 0))
 	}
 	v.FAQ = v.faq()
 	var qs []any
@@ -250,7 +291,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 		map[string]any{"@type": "FAQPage", "mainEntity": qs},
 	}}
 	// the same URL answers NIP-11 and the websocket upgrade
-	w.Header().Set("Vary", "Accept, Upgrade")
+	w.Header().Add("Vary", "Accept, Upgrade")
 	s.render(w, "home.html", v)
 }
 
@@ -276,7 +317,7 @@ func (s *Server) render(w http.ResponseWriter, name string, v view) {
 	}
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src "+img+"; base-uri 'none'")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src "+img+"; base-uri 'none'; frame-ancestors 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	h.Set("Cache-Control", "public, max-age=300") // prices move with the BTC price, every 10 minutes at most

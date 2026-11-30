@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func get(t *testing.T, u string) (*http.Response, string) {
@@ -26,7 +27,7 @@ func get(t *testing.T, u string) (*http.Response, string) {
 func TestHomePageSaysAddressAndPrices(t *testing.T) {
 	srv, _, _, s := newSite(t)
 	s.Site = Site{RelayURL: "wss://relay.example/", Icon: "https://cdn.example/icon.png", T1Bytes: 32_000_000, MaxBytes: 512_000,
-		LaneChars: 280, LaneMentions: 2, LaneDays: 7, NIPs: func() []int { return []int{1, 9, 42} }}
+		Strangers: true, LaneChars: 280, LaneKeep: 7 * 24 * time.Hour, FreeAge: 30 * 24 * time.Hour, NIPs: func() []int { return []int{1, 9, 42} }}
 	s.PublicURL = "https://pay.example"
 	resp, body := get(t, srv.URL+"/")
 	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
@@ -43,7 +44,8 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 		`<code id="relay">wss://relay.example</code>`,
 		`href="https://pay.example/pay"`,
 		`<title>test: a paid Nostr relay`,
-		`up to 32 MB`, `up to 512 kB`, `up to 280 characters`, `after 7 days`,
+		`up to 32 MB`, `up to 512 kB`, `up to 280 characters`, `after 7 days`, `older than 30 days`, `Everyone can read`,
+		`lasts about 17 months`,
 		`16.67 sats`, // storage per MB-month at $60,000
 		`59 sats`,    // the median member's month
 		`NIP-01, 09, 42`,
@@ -73,18 +75,24 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 	}
 }
 
-// Without -relay-url the address is the host the visitor used, and without
-// a lane the page must not promise replies.
+// Without -relay-url the address is the host the visitor used, and the page
+// must not promise what is switched off: reading for strangers, the reply
+// lane, free old events.
 func TestHomePageDefaults(t *testing.T) {
 	srv, _, _, s := newSite(t)
-	s.Site = Site{T1Bytes: 32_000_000, MaxBytes: 512_000}
+	s.Site = Site{T1Bytes: 500_000, MaxBytes: 64_000}
 	_, body := get(t, srv.URL+"/")
 	host := strings.TrimPrefix(srv.URL, "http://")
 	if !strings.Contains(body, `<code id="relay">ws://`+host+`</code>`) || !strings.Contains(body, `href="http://`+host+`/pay"`) {
 		t.Error("address or pay link do not follow the request's host")
 	}
-	if strings.Contains(body, "reply to a member") {
-		t.Error("promises the reply lane though it is off")
+	for _, no := range []string{"reply to a member", "Everyone can read", "Everyone else", "you can still read", "costs you nothing to keep", `\b0 MB`, `\b0 kB`} {
+		if regexp.MustCompile(no).MatchString(body) {
+			t.Errorf("says %q though that is off", no)
+		}
+	}
+	if !strings.Contains(body, "up to 500 kB") || !strings.Contains(body, "up to 64 kB") {
+		t.Error("limits under 1 MB are not shown in kB")
 	}
 	if resp, _ := get(t, srv.URL+"/nothing-here"); resp.StatusCode != 404 {
 		t.Errorf("unknown path: %d", resp.StatusCode)
@@ -136,6 +144,17 @@ func TestRobotsAndSitemap(t *testing.T) {
 	}
 	if resp, _ := get(t, srv.URL+"/assets/alfa-slab-one.woff2"); resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "font/woff2" {
 		t.Errorf("font: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+}
+
+func TestSpan(t *testing.T) {
+	for days, want := range map[float64]string{0.5: "12 hours", 1: "24 hours", 7: "7 days", 30: "30 days", 80: "3 months", 510: "17 months", 800: "2 years", 365 * 28: "28 years"} {
+		if got := span(days); got != want {
+			t.Errorf("span(%v) = %q, want %q", days, got, want)
+		}
+	}
+	if got := span(730.4); got != "2 years" {
+		t.Errorf("got %q", got)
 	}
 }
 

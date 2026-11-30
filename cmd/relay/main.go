@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -17,7 +18,6 @@ import (
 	"log"
 	"math/big"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/signal"
 	"slices"
@@ -132,6 +132,9 @@ func main() {
 	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
 	proxies := flag.String("trusted-proxies", "", "comma-separated peer IPs whose X-Forwarded-For is trusted (the edge proxy)")
 	flag.Parse()
+	if u := *relayURL; u != "" && !strings.HasPrefix(u, "wss://") && !strings.HasPrefix(u, "ws://") {
+		log.Fatalf("-relay-url must start with wss:// or ws://")
+	}
 	if *publicURL != "" && cfg.JoinURL == "" {
 		cfg.JoinURL = strings.TrimSuffix(*publicURL, "/") + "/pay"
 	}
@@ -491,18 +494,22 @@ func main() {
 		relay.Info.SupportedNIPs = slices.DeleteFunc(relay.Info.SupportedNIPs, func(n any) bool { return n == 86 })
 		if site != nil {
 			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage,
-				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize}
+				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off"}
 			if g.Lane != nil {
-				site.Site.LaneChars, site.Site.LaneMentions, site.Site.LaneDays = laneCfg.MaxChars, laneCfg.MaxMentions, int(laneCfg.Keep.Hours()/24)
+				site.Site.LaneChars, site.Site.LaneKeep = laneCfg.MaxChars, laneCfg.Keep
+			}
+			if *freeReads >= 0 {
+				site.Site.FreeAge = cfg.ReadAge
 			}
 			// khatru adds some NIPs only while answering NIP-11, so ask it
 			site.Site.NIPs = sync.OnceValue(func() []int {
-				rec := httptest.NewRecorder()
-				relay.HandleNIP11(rec, httptest.NewRequest("GET", "/", nil))
+				var rec recorder
+				req, _ := http.NewRequest("GET", "/", nil)
+				relay.HandleNIP11(&rec, req)
 				var doc struct {
 					NIPs []any `json:"supported_nips"`
 				}
-				json.Unmarshal(rec.Body.Bytes(), &doc)
+				json.Unmarshal(rec.Bytes(), &doc)
 				var nips []int
 				for _, n := range doc.NIPs {
 					if n, err := strconv.Atoi(fmt.Sprint(n)); err == nil {
@@ -523,6 +530,20 @@ func main() {
 	}
 	log.Fatal(srv.ListenAndServe())
 }
+
+// recorder keeps a handler's answer in memory.
+type recorder struct {
+	bytes.Buffer
+	h http.Header
+}
+
+func (r *recorder) Header() http.Header {
+	if r.h == nil {
+		r.h = http.Header{}
+	}
+	return r.h
+}
+func (r *recorder) WriteHeader(int) {}
 
 func selfSigned() tls.Certificate {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
