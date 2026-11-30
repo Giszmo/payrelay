@@ -2,45 +2,73 @@
 """One-time ledger migration to sponsor pools. Run while the relay is stopped.
 
 Before pools, a payment was all balance and what a payer's follows used was
-debited from that balance. This applies the pool rule to what was already
-paid: SHARE of the payments on record becomes the pool, and what follows
-already drew counts as drawn from it. Accounts that have a pool are skipped,
-so a second run changes nothing.
+debited from that balance. This applies the pool rule to what one payer
+already paid: SHARE of its payments on record becomes its pool, and what its
+follows drew from its balance counts as drawn from that pool.
 
-usage: migrate_pool.py ledger.json [--write]
+Each payer is named on the command line, because taking half of a balance
+back is the operator's decision per account. A payer that is not named keeps
+its whole balance and has no pool until its next top-up. Accounts that have a
+pool are skipped, so a second run changes nothing.
+
+usage: migrate_pool.py ledger.json <payer hex or prefix> [...] [--write]
 """
 import json, sys
 
 SHARE = 0.5
-path = sys.argv[1]
+args = [a for a in sys.argv[1:] if a != "--write"]
 write = "--write" in sys.argv
+path, names = args[0], args[1:]
 led = json.load(open(path))
 
-payers = [k for k, a in led.items() if sum(a.get("payments", {}).values()) > 0 and not a.get("pool_in_msat")]
-drawers = [k for k, a in led.items() if sum(a.get("drawn", {}).values()) > 0 and not a.get("drawn_from")]
-if not payers:
-    print("nothing to migrate"); sys.exit(0)
-if len(payers) > 1 and drawers:
-    sys.exit("several payers and past draws: who paid which draw is not on record, migrate by hand")
 
-total_before = sum(a.get("balance_msat", 0) + a.get("pool_msat", 0) for a in led.values())
-for k in payers:
-    a = led[k]
-    paid = sum(a["payments"].values())
+def total(days):
+    return sum((days or {}).values())
+
+
+def money():
+    return sum(a.get("balance_msat", 0) + a.get("pool_msat", 0) for a in led.values())
+
+
+before = money()
+done = 0
+for name in names:
+    keys = [k for k in led if k.startswith(name)]
+    if len(keys) != 1:
+        sys.exit(f"{name}: matches {len(keys)} accounts")
+    k, a = keys[0], led[keys[0]]
+    if a.get("pool_in_msat"):
+        print(f"{k[:12]}: has a pool already, skipped")
+        continue
+    paid = total(a.get("payments"))
+    if paid <= 0:
+        sys.exit(f"{k[:12]}: no payments on record")
+    # what its follows drew is what left the balance without being its own use
+    drew = paid - a.get("spent_msat", 0) - a["balance_msat"]
     pool_in = int(SHARE * paid)
-    drawn = sum(sum(led[d]["drawn"].values()) for d in drawers) if len(payers) == 1 else 0
-    pool = pool_in - drawn                      # the follows' draws so far came out of the balance
-    if pool < 0 or a["balance_msat"] - pool < 0:
-        sys.exit(f"{k[:12]}: balance {a['balance_msat']} cannot fund a pool of {pool}")
+    pool = pool_in - drew
+    if drew < 0 or pool < 0 or a["balance_msat"] - pool < 0:
+        sys.exit(f"{k[:12]}: paid {paid}, balance {a['balance_msat']}, follows drew {drew}: cannot fund a pool of {pool_in}")
     a["balance_msat"] -= pool
-    a["pool_msat"] = pool
-    a["pool_in_msat"] = pool_in
-    for d in drawers:
-        led[d]["drawn_from"] = {k: sum(led[d]["drawn"].values())}
-    print(f"{k[:12]}: paid {paid}, balance {a['balance_msat']}, pool {pool} of {pool_in}, follows drew {drawn}")
-total_after = sum(a.get("balance_msat", 0) + a.get("pool_msat", 0) for a in led.values())
-assert total_before == total_after, (total_before, total_after)
-print(f"money on record unchanged: {total_after} msat")
-if write:
+    a["pool_msat"], a["pool_in_msat"] = pool, pool_in
+    # Which follow drew how much from this payer is not on record, only each
+    # follow's total over all payers. Hand this payer's part out along those
+    # totals, largest first, so the per-follow caps start from what was used.
+    left = drew
+    for d, da in sorted(led.items(), key=lambda kv: -total(kv[1].get("drawn"))):
+        took = min(left, total(da.get("drawn")) - sum(da.get("drawn_from", {}).values()))
+        if took > 0:
+            da.setdefault("drawn_from", {})[k] = took
+            left -= took
+    if left:
+        sys.exit(f"{k[:12]}: {left} msat drawn by follows that no account shows")
+    print(f"{k[:12]}: paid {paid}, balance {a['balance_msat']}, pool {pool} of {pool_in}, follows drew {drew}")
+    done += 1
+assert money() == before, (before, money())
+for k, a in led.items():
+    if total(a.get("payments")) > 0 and not a.get("pool_in_msat"):
+        print(f"{k[:12]}: left as it is, balance {a['balance_msat']}, no pool until its next top-up")
+print(f"money on record unchanged: {before} msat")
+if write and done:
     json.dump(led, open(path + ".migrated", "w"), indent=1)
     print("wrote", path + ".migrated")

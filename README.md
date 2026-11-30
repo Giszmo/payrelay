@@ -105,9 +105,10 @@ State lives in the working directory (paths are flags):
 
 - **Upgrading a ledger from before sponsor pools**: old accounts load with
   their whole balance and no pool, so they sponsor nobody until their next
-  top-up. To apply the split to what was already paid, stop the relay, run
-  `attic/migrate_pool.py ledger.json --write`, check and move the result
-  into place. Replace the relay and the trust job together, and run the trust
+  top-up. To apply the split to what a payer already paid, stop the relay,
+  run `attic/migrate_pool.py ledger.json <payer hex> --write`, check and move
+  the result into place. It takes half of that payer's balance for its pool,
+  so each payer is named; the others stay as they are. Replace the relay and the trust job together, and run the trust
   job once before starting the relay: each refuses the other's old
   `sponsors.json`.
 - **Stop** with SIGTERM: the relay prices the last minute of use and saves the
