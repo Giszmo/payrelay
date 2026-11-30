@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"image/png"
 	"io"
 	"math"
 	"net/http"
@@ -198,7 +197,7 @@ func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
 	code.Scale = 6
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "max-age=3600")
-	png.Encode(w, code.Image())
+	w.Write(code.PNG()) // not Image(): that draws one pixel per module whatever the Scale
 }
 
 func (s *Server) account(w http.ResponseWriter, r *http.Request) {

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -190,5 +191,35 @@ func TestNIP98ReplayAndHost(t *testing.T) {
 	pk, _, err := nip98(req, nil, "https://relay.example")
 	if err == nil {
 		t.Fatalf("token for %s accepted as relay.example's (%v)", srv.URL, pk)
+	}
+}
+
+// The QR code was drawn one pixel per module in the corner of a mostly
+// white image, too small to scan.
+func TestQRFillsItsImage(t *testing.T) {
+	srv, _, b := newServer(t)
+	inv, err := b.Invoice(t.Context(), nostr.Generate().Public(), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(srv.URL + "/api/invoice/" + inv.Hash + "/qr.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	img, err := png.Decode(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxX, w := 0, img.Bounds().Dx()
+	for y := 0; y < img.Bounds().Dy(); y++ {
+		for x := maxX; x < w; x++ {
+			if r, _, _, _ := img.At(x, y).RGBA(); r < 0x8000 {
+				maxX = x
+			}
+		}
+	}
+	if maxX < w*3/4 {
+		t.Errorf("the code ends at x=%d of %d", maxX, w)
 	}
 }
