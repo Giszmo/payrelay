@@ -134,3 +134,29 @@ func TestFetchNewestListAnywhere(t *testing.T) {
 		t.Fatalf("lists did not round-trip: %v", err)
 	}
 }
+
+// a blacklisted payer sponsors nobody, and a blacklisted follow's share goes
+// to the payer's other follows
+func TestBannedKeysNeitherSponsorNorGetSponsored(t *testing.T) {
+	k := keys(4)
+	alice, mallory, f1, f2 := k[0], k[1], k[2], k[3]
+	l := Ledger{
+		alice:   {Balance: 500_000, Paid: 100_000}, // pool 20 sats
+		mallory: {Balance: 500_000, Paid: 1_000_000},
+	}
+	follows := map[nostr.PubKey][]nostr.PubKey{
+		alice:   {f1, mallory},
+		mallory: {f2},
+	}
+	banned := func(pk nostr.PubKey) bool { return pk == mallory }
+	r := Compute(l, follows, Params{Share: 0.2, MinAllowance: 15, Banned: banned})
+	if _, ok := r.Tiers[mallory]; ok {
+		t.Error("a banned payer got a tier")
+	}
+	if _, ok := r.Tiers[f2]; ok {
+		t.Error("a banned payer sponsored a follow")
+	}
+	if a := r.Allowance(f1); a != 20 {
+		t.Errorf("f1 allowance %.2f, want all of alice's 20", a)
+	}
+}

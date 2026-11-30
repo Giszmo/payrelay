@@ -28,12 +28,15 @@ func main() {
 		allowPath  = flag.String("allow", "allow.txt", "member file to write")
 		sponsors   = flag.String("sponsors", "sponsors.json", "sponsor shares to write")
 		listsPath  = flag.String("lists", "follow-lists.json", "follow lists kept between runs")
+		blackPath  = flag.String("blacklist", "blacklist.txt", "keys that neither sponsor nor get sponsored (the relay's blacklist, read only)")
 		every      = flag.Duration("every", 0, "run again after this long (0: once)")
 		p          = def
 	)
 	flag.Float64Var(&p.Share, "share", def.Share, "share of a payer's period payments that funds their sponsor pool")
 	flag.Float64Var(&p.MinAllowance, "min-allowance", def.MinAllowance, "sats per period a follow needs to be t2")
 	flag.Parse()
+	black := &gate.KeyList{Path: *blackPath}
+	p.Banned = black.Has
 
 	src := trust.Source{Timeout: 10 * time.Second}
 	if *dbPath != "" {
@@ -50,6 +53,9 @@ func main() {
 	}
 
 	for {
+		if _, err := black.Reload(); err != nil {
+			log.Printf("trust: %s: %v (keeping %d)", black.Path, err, black.Len())
+		}
 		if err := run(src, p, *ledgerPath, *listsPath, *allowPath, *sponsors); err != nil {
 			log.Printf("trust: %v", err)
 			if *every == 0 {

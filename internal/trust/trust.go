@@ -34,7 +34,12 @@ type Ledger map[nostr.PubKey]Payer
 type Params struct {
 	Share        float64 // of Paid that goes to the payer's sponsor pool
 	MinAllowance float64 // sats per period a follow needs to be T2
+	// Banned keys (the relay's blacklist) neither sponsor nor get sponsored;
+	// a payer's pool is split among its other follows. nil bans nobody.
+	Banned func(nostr.PubKey) bool
 }
+
+func (p Params) banned(pk nostr.PubKey) bool { return p.Banned != nil && p.Banned(pk) }
 
 func DefaultParams() Params { return Params{Share: 0.2, MinAllowance: 10} }
 
@@ -60,7 +65,7 @@ func (r Result) Allowance(pk nostr.PubKey) float64 {
 func Compute(l Ledger, follows map[nostr.PubKey][]nostr.PubKey, p Params) Result {
 	r := Result{Tiers: map[nostr.PubKey]gate.Tier{}, Sponsors: map[nostr.PubKey]map[nostr.PubKey]float64{}}
 	for pk, e := range l {
-		if e.Balance > 0 {
+		if e.Balance > 0 && !p.banned(pk) {
 			r.Tiers[pk] = gate.T1
 		}
 	}
@@ -68,7 +73,7 @@ func Compute(l Ledger, follows map[nostr.PubKey][]nostr.PubKey, p Params) Result
 	// sorted so float sums, and so the output, do not depend on map order
 	for _, payer := range slices.SortedFunc(maps.Keys(r.Tiers), comparePK) {
 		pool := p.Share * float64(max(l[payer].Paid, 0)) / 1000 // sats
-		fs := distinct(follows[payer], payer)
+		fs := slices.DeleteFunc(distinct(follows[payer], payer), p.banned)
 		if pool <= 0 || len(fs) == 0 {
 			continue
 		}

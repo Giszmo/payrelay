@@ -77,6 +77,8 @@ func main() {
 	var (
 		billingOn   = flag.Bool("billing", true, "tiers from the ledger and metered use; false: the member file alone decides, nothing is billed (benchmarks)")
 		ledgerPath  = flag.String("ledger", "ledger.json", "the ledger, owned by this process: saved every flush and on exit")
+		whiteFile   = flag.String("whitelist", "whitelist.txt", "hex pubkeys that are always members and never billed; the trust job never writes it; reloaded with the member file")
+		blackFile   = flag.String("blacklist", "blacklist.txt", "hex pubkeys that are never members and may not write, whatever they paid; reloaded with the member file")
 		sponsorPath = flag.String("sponsors", "sponsors.json", "t2 sponsor shares from the trust job, reloaded with the member file")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
 		prices      = billing.DefaultPrices()
@@ -160,7 +162,14 @@ func main() {
 			}
 			members = ledger
 		}
+		listed := &gate.Listed{Inner: members, White: &gate.KeyList{Path: *whiteFile}, Black: &gate.KeyList{Path: *blackFile}}
+		members = listed
 		reload := func() {
+			for _, l := range []*gate.KeyList{listed.White, listed.Black} {
+				if n, err := l.Reload(); err != nil {
+					log.Printf("%s: %v (keeping %d)", l.Path, err, n)
+				}
+			}
 			n, err := file.Reload()
 			if err != nil {
 				log.Printf("members: %v (keeping %d)", err, n)
@@ -213,6 +222,8 @@ func main() {
 				log.Fatalf("-relay-key: %v", err)
 			}
 			haveKey = true
+			self := relaySK.Public()
+			listed.Self = &self
 		}
 		if *adminNpub != "" {
 			pk, err := parseNpub(*adminNpub)
@@ -232,7 +243,7 @@ func main() {
 			}
 		}
 		if ledger != nil {
-			g.Meter = ledger
+			g.Meter = gate.FreeMeter{Inner: ledger, Free: listed.Free}
 			g.Store = db
 			px, err := payers.Open(*payersPath)
 			if err != nil {

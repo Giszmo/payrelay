@@ -667,6 +667,10 @@ func (g *Gate) onEvent(ctx context.Context, e nostr.Event) (bool, string) {
 	// proves its author, and clients send an EVENT before any AUTH and retry
 	// only after an accepted one. A member's note still hears auth-required
 	// below, so it is billed to the member.
+	if b, ok := g.members.(interface{ Banned(nostr.PubKey) bool }); ok && b.Banned(e.PubKey) {
+		g.Stats.WriteRefused.Add(1)
+		return true, "blocked: this key may not write here"
+	}
 	if g.Lane != nil && g.members.Tier(e.PubKey) == T3 {
 		if g.load.Strained() || g.strangerLimit.Load() == 0 {
 			g.Lane.Stats.Strained.Add(1) // the lane is the first to close
