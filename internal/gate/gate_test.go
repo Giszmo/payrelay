@@ -37,6 +37,13 @@ type env struct {
 // newEnv starts a gated relay with one member and `seed` stored kind-1 notes.
 func newEnv(t *testing.T, cfg Config, seed int) *env {
 	t.Helper()
+	return newEnvWith(t, cfg, seed, nil)
+}
+
+// newEnvWith is newEnv with setup run on the relay before the gate is
+// installed, to put something between the gate and the store.
+func newEnvWith(t *testing.T, cfg Config, seed int, setup func(*khatru.Relay)) *env {
+	t.Helper()
 	member := nostr.Generate()
 	rl := khatru.NewRelay()
 	db := &lmdb.LMDBBackend{Path: filepath.Join(t.TempDir(), "db")}
@@ -62,6 +69,9 @@ func newEnv(t *testing.T, cfg Config, seed int) *env {
 	}
 	t.Cleanup(px.Close)
 	g.Payers = px
+	if setup != nil {
+		setup(rl)
+	}
 	g.Install(rl)
 	srv := httptest.NewServer(g.Handler(rl))
 	t.Cleanup(srv.Close)

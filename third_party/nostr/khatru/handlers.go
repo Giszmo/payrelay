@@ -198,6 +198,17 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 			// this is safe because ReadMessage() will always create a new slice
 			message := unsafe.String(unsafe.SliceData(msgb), len(msgb))
 
+			var handled func()
+			if rl.OnMessage != nil {
+				asked := time.Now()
+				handled = rl.OnMessage(ctx, len(msgb))
+				if time.Since(asked) > time.Second {
+					// pongs went unread while the hook held the reader, and
+					// the peer must not be closed for that
+					ws.conn.SetReadDeadline(time.Now().Add(rl.PongWait))
+				}
+			}
+
 			// messages over the base limit (from a connection allowed more)
 			// are held to a few at a time relay-wide: each is parsed in its
 			// own goroutine and costs a few times its size meanwhile
@@ -210,6 +221,9 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 			go func(message string) {
 				if release != nil {
 					defer release()
+				}
+				if handled != nil {
+					defer handled()
 				}
 				envelope, err := nostr.ParseMessage(message)
 				if err != nil {

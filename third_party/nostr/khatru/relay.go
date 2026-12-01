@@ -162,8 +162,13 @@ type Relay struct {
 	// and discarded, and the client hears OnMessageTooLarge's reason (in an
 	// OK for an event). A client that sends an EVENT before AUTH can then
 	// authenticate, if that raises its limit, and send it again.
-	MaxMessageDrain         int64
-	bigMessages             chan struct{} // messages over MaxMessageSize being handled
+	MaxMessageDrain int64
+	bigMessages     chan struct{} // messages over MaxMessageSize being handled
+	// OnMessage, when set, is called by a connection's reader with the size
+	// of each message before it is handled. It may block to hold the
+	// connection back: nothing more is read from it meanwhile. The function
+	// it returns, if any, is called once the message has been handled.
+	OnMessage               func(ctx context.Context, size int) (handled func())
 	OnMessageTooLarge       func(ctx context.Context) (reason string)
 	MaxAuthenticatedClients int
 

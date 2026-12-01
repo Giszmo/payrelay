@@ -14,6 +14,7 @@ package gate
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"net"
@@ -61,6 +62,13 @@ type Config struct {
 	// has AUTHed; everyone else keeps the relay's MaxMessageSize. go-nostr
 	// clients read at most 33 MB, so a larger event is unreadable to them.
 	T1MessageSize int64
+	// MemberBacklog is how many messages of one member key may be in the
+	// works at once, over all its connections. Past it, or past
+	// backlogBytes of them, the key's connections are not read from until
+	// some are done: a member that sends faster than the store takes is
+	// held to the store's pace instead of piling up in memory. Nothing is
+	// refused. 0 means no bound.
+	MemberBacklog int
 	// ReadAge is how old a stored event must be before members' reads of it
 	// are counted toward making it free for its payer (0 counts none). New
 	// events are read a lot anyway, and old ones carry the storage bill.
@@ -88,10 +96,15 @@ func DefaultConfig() Config {
 		StrangerSubs:    10,
 		StrikesMax:      20,
 		T1MessageSize:   32_000_000,
+		MemberBacklog:   256,
 		ReadAge:         30 * 24 * time.Hour,
 		Views:           true,
 	}
 }
+
+// backlogBytes bounds the size of one member key's messages in the works; a
+// single larger message still passes.
+const backlogBytes = 16 << 20
 
 type conn struct {
 	ws       *khatru.WebSocket
@@ -158,6 +171,12 @@ type Gate struct {
 	Stats Stats
 
 	tierKeys atomic.Pointer[tierKeys] // TierKeys' answer, kept for a few seconds
+
+	// what connections write waits here for its key's turn: one line per
+	// store, since each takes one write at a time
+	writes  line // the event store
+	paying  line // Payers
+	backlog backlog
 
 	baseLimit int64 // the relay's MaxMessageSize
 	// stored is the store's own query, unmetered and outside the stranger
@@ -233,13 +252,10 @@ func (g *Gate) Install(rl *khatru.Relay) {
 	rl.OnAuth = g.onAuth
 	rl.RejectAuth = g.rejectAuth
 	rl.OnAuthRejected = g.onAuthRejected
-	rl.OnEventSaved = func(ctx context.Context, e nostr.Event) {
-		// by id, not by the connection's state: a member AUTH landing
-		// between the lane check and the save would bill it the note
-		if g.Lane != nil && g.Lane.Saved(e.ID) {
-			return // a stranger's note, paid for by the relay
-		}
-		g.bill(g.get(ctx), e)
+	g.lineUp(rl)
+	if g.cfg.MemberBacklog > 0 {
+		g.backlog.max, g.backlog.maxBytes = g.cfg.MemberBacklog, backlogBytes
+		rl.OnMessage = g.onMessage
 	}
 	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, e nostr.Event) bool {
 		c := g.byWS(ws)
@@ -736,19 +752,112 @@ func (g *Gate) onCount(ctx context.Context, f nostr.Filter) (bool, string) {
 	return true, "auth-required: COUNT is for members"
 }
 
-// bill charges the member on c for storing e.
-func (g *Gate) bill(c *conn, e nostr.Event) {
-	if g.Meter == nil || c == nil || !c.admitted.Load() {
+// payer is the member c is admitted as, who is billed for what c stores, or
+// nil.
+func (c *conn) payer() *nostr.PubKey {
+	if !c.admitted.Load() {
+		return nil
+	}
+	return c.pk.Load()
+}
+
+// bill charges pk, if not nil, for storing e.
+func (g *Gate) bill(pk *nostr.PubKey, e nostr.Event) {
+	if g.Meter == nil || pk == nil {
 		return
 	}
-	if pk := c.pk.Load(); pk != nil {
-		if g.Payers != nil {
-			if err := g.Payers.Set(e.ID, *pk); err != nil {
-				return // not recorded, so not billed: it could never be relieved
-			}
+	if g.Payers != nil {
+		if err := g.paying.Do(*pk, func() error { return g.Payers.Set(e.ID, *pk) }); err != nil {
+			return // not recorded, so not billed: it could never be relieved
 		}
-		g.Meter.Stored(*pk, EventSize(e))
 	}
+	g.Meter.Stored(*pk, EventSize(e))
+}
+
+// turn is whose turn a write on ctx's connection waits for: the member that
+// pays for it, or the one turn all strangers share. queued is false for the
+// relay's own writes, which do not queue: they are few and come one at a
+// time.
+func (g *Gate) turn(ctx context.Context) (key nostr.PubKey, c *conn, queued bool) {
+	ws := khatru.GetConnection(ctx)
+	if ws == nil {
+		return key, nil, false
+	}
+	if c = g.byWS(ws); c != nil {
+		if pk := c.payer(); pk != nil {
+			return *pk, c, true
+		}
+	}
+	return laneTurn, c, true
+}
+
+var errGone = errors.New("error: the connection closed before the event was stored")
+
+// lineUp makes what connections write to the store wait for their key's
+// turn (see line), and bills an event to the member its connection was
+// admitted as when the event arrived. What waits when its connection ends
+// is stored and billed all the same, as its sender asked.
+func (g *Gate) lineUp(rl *khatru.Relay) {
+	save := func(store func(context.Context, nostr.Event) error) func(context.Context, nostr.Event) error {
+		if store == nil {
+			return nil
+		}
+		return func(ctx context.Context, e nostr.Event) error {
+			key, c, queued := g.turn(ctx)
+			if !queued {
+				return store(ctx, e)
+			}
+			if c == nil {
+				return errGone
+			}
+			// the member is taken now, not after the save: by then the
+			// connection may be gone, and the event would be stored for free
+			payer := c.payer()
+			if err := g.writes.Do(key, func() error { return store(ctx, e) }); err != nil {
+				return err
+			}
+			// by id, not by the connection's state: a member AUTH landing
+			// between the lane check and the save would bill it the note
+			if g.Lane != nil && g.Lane.Saved(e.ID) {
+				return nil // a stranger's note, paid for by the relay
+			}
+			g.bill(payer, e)
+			return nil
+		}
+	}
+	rl.StoreEvent, rl.ReplaceEvent = save(rl.StoreEvent), save(rl.ReplaceEvent)
+	if del := rl.DeleteEvent; del != nil {
+		rl.DeleteEvent = func(ctx context.Context, id nostr.ID) error {
+			key, _, queued := g.turn(ctx)
+			if !queued {
+				return del(ctx, id)
+			}
+			return g.writes.Do(key, func() error { return del(ctx, id) })
+		}
+	}
+}
+
+// WriteLine tells how members' writes are doing: how many wait for the event
+// store and of how many keys, and the longest a write waited for the other
+// keys' turns, at either store, since WriteLine was last asked (see
+// line.Peak).
+func (g *Gate) WriteLine() (waiting, keys int, peak time.Duration) {
+	waiting, keys = g.writes.Waiting()
+	return waiting, keys, max(g.writes.Peak(), g.paying.Peak())
+}
+
+// onMessage holds a member's connection back while enough of the member's
+// messages are in the works (see backlog).
+func (g *Gate) onMessage(ctx context.Context, size int) func() {
+	c := g.get(ctx)
+	if c == nil {
+		return nil
+	}
+	pk := c.payer()
+	if pk == nil {
+		return nil // strangers store nothing but lane notes, which have caps
+	}
+	return g.backlog.enter(ctx, *pk, size)
 }
 
 func (g *Gate) onEvent(ctx context.Context, e nostr.Event) (bool, string) {
@@ -767,7 +876,7 @@ func (g *Gate) onEvent(ctx context.Context, e nostr.Event) (bool, string) {
 		// a member republishing a stranger's note keeps it: the store has it
 		// already, so the save is a duplicate and bills nobody; bill it here
 		if g.Lane != nil && g.Lane.Claim(e.ID) {
-			g.bill(c, e)
+			g.bill(c.payer(), e)
 		}
 		return false, ""
 	}
@@ -1049,11 +1158,19 @@ func pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx cont
 // replaced by a newer version, deleted with kind 5, or expired. The payer is
 // the key billed when the event was stored, whoever removes it.
 func (g *Gate) meterDeletes(rl *khatru.Relay) {
-	relieve := func(e nostr.Event) {
+	relieve := func(ctx context.Context, e nostr.Event) {
 		if g.Meter == nil || g.Payers == nil {
 			return
 		}
-		if pk, ok := g.Payers.Take(e.ID); ok {
+		var pk nostr.PubKey
+		var ok bool
+		take := func() error { pk, ok = g.Payers.Take(e.ID); return nil }
+		if key, _, queued := g.turn(ctx); queued {
+			g.paying.Do(key, take)
+		} else {
+			take()
+		}
+		if ok {
 			g.Meter.Unstored(pk, EventSize(e))
 		}
 	}
@@ -1075,7 +1192,7 @@ func (g *Gate) meterDeletes(rl *khatru.Relay) {
 				return err
 			}
 			for _, o := range old {
-				relieve(o)
+				relieve(ctx, o)
 			}
 			if !has(e.ID) {
 				return eventstore.ErrDupEvent // older than the version kept
@@ -1085,7 +1202,7 @@ func (g *Gate) meterDeletes(rl *khatru.Relay) {
 	}
 	prev := rl.OnEventDeleted
 	rl.OnEventDeleted = func(ctx context.Context, e nostr.Event) {
-		relieve(e)
+		relieve(ctx, e)
 		if prev != nil {
 			prev(ctx, e)
 		}

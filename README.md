@@ -25,6 +25,11 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
   out.
 - T1 members may send events up to 32 MB after AUTH; everyone else up to
   512 kB.
+- Nothing limits how fast a member writes. Writes wait in a line in which
+  every member key with writes waiting gets one turn in rotation, so a note
+  goes in after at most one write of each other key that is writing, while
+  somebody's archive of a million events waits behind its own. A key alone
+  gets the store's full speed. All strangers together share one turn.
 - Strangers that authenticate (NIP-42) get `OK false` and a `NOTIFY` pay
   invitation, the flow Amethyst shows as a payable dialog.
 - When members alone keep the relay at capacity, new signups close for 24 h
@@ -89,6 +94,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-lane-per-key`, `-lane-per-member`, `-lane-per-ip`, `-lane-total` | 5, 20, 20, 500 | stranger notes per 24 h |
 | `-lane-keep` | 24h | when stranger notes of authors still not members are deleted |
 | `-t1-message-size` | 32000000 | largest message from a T1 after AUTH (go-nostr clients read at most 33 MB) |
+| `-member-backlog` | 256 | messages of one member key handled at once, over all its connections, and 16 MB of them at most. Past that the key's connections are not read from until some are done: an upload faster than the store is held to the store's pace by TCP instead of waiting in memory. Nothing is refused; `0` removes the bound |
 | `-free-reads`, `-read-age` | 0 (from the prices), 720h | an event stored longer than `-read-age` and sent to members this often in 7 days costs its payer nothing; `-1` turns it off |
 | `-capacity-cpu`, `-capacity-window`, `-capacity-cooldown` | 90%, 15 min, 24 h | when new signups close |
 | `-trusted-proxies` | | the edge proxy's IPs |
@@ -152,6 +158,13 @@ State lives in the working directory (paths are flags):
 - **Logs** worth watching: `billing:` per flush, `pay: credited`, `pay: no invoice for`, `capacity:`,
   `allotment`, the 5-second `strained=` line with stranger counts, and the
   hourly `lane:` line: stranger notes accepted, refused by reason, and swept.
+  The `strained=` line ends with `writes-waiting=<writes>/<keys>-keys`, what
+  waits for the store right now, and `peak-write-wait=`, the longest a
+  write waited for other keys' turns in those 5 seconds: what a member
+  feels who writes a note now and then. What an upload waits behind its
+  own writes does not count, so one key uploading shows a few hundred
+  waiting and a peak of milliseconds. A peak that stays high means members
+  wait for each other: the store is too slow for what they write.
 - **Storage format**: events with more than 64 KB of content are stored with
   a flag in the record's first byte. Relay builds from before 2026-11-29
   misread them, so rolling back past that needs those records deleted first.
@@ -166,6 +179,14 @@ State lives in the working directory (paths are flags):
   over 512 kB before AUTH is read and dropped with the same answer, so a T1
   client authenticates and sends its big event again. At most 4 messages
   over 512 kB are handled at once relay-wide; further ones wait.
+- An upload may be sent as fast as the connection takes it, without waiting
+  for each `OK`. The relay reads a member's connections only as fast as it
+  stores what they send, so a client that floods sees its socket fill up,
+  not a refusal. Every event is answered with its `OK` once it is stored.
+  The bound is per member key over all its connections and counts every
+  message, so while a member uploads, that member's other clients wait
+  their turn for a read too: a fraction of a second at a time, longer
+  behind events of megabytes. Other members do not wait.
 - A non-member's AUTH is answered `OK false` and followed by a `NOTIFY` with
   an invoice and the pay link. Amethyst shows that as a payable dialog.
   When that key pays, or a payer begins to follow it, the relay closes the

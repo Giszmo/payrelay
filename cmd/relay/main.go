@@ -68,6 +68,7 @@ func main() {
 	flag.IntVar(&cfg.StrangerSubs, "stranger-subs", def.StrangerSubs, "max live subscriptions per stranger connection")
 	flag.IntVar(&cfg.StrikesMax, "strikes", def.StrikesMax, "ban an IP after this many drops under strain per minute (0 = never)")
 	flag.StringVar(&cfg.JoinURL, "join-url", "", "where non-members can pay or sign up")
+	flag.IntVar(&cfg.MemberBacklog, "member-backlog", def.MemberBacklog, "messages of one member key handled at once; past it the member's connections are not read from until some are done, which holds a flood to the store's pace without refusing anything (0: no bound)")
 	flag.DurationVar(&cfg.ReadAge, "read-age", def.ReadAge, "reads of events older than this count toward -free-reads")
 	flag.BoolVar(&cfg.Views, "tier-views", def.Views, "serve /tier1 and /tier2: read-only addresses of this relay that show only the events by authors of that tier")
 	flag.Int64Var(&cfg.T1MessageSize, "t1-message-size", def.T1MessageSize, "largest message in bytes from a T1 connection after AUTH (everyone else: 512000)")
@@ -547,9 +548,10 @@ func main() {
 			for range time.Tick(5 * time.Second) {
 				s := &g.Stats
 				pp, pc := load.Peaks()
-				log.Printf("strained=%v peak-p99=%v peak-cpu=%.0f%% strangers=%d/%d admitted=%d reads=%d full=%d shed=%d dropped=%d timeout=%d banned=%d writes-refused=%d",
+				waiting, keys, wait := g.WriteLine()
+				log.Printf("strained=%v peak-p99=%v peak-cpu=%.0f%% strangers=%d/%d admitted=%d reads=%d full=%d shed=%d dropped=%d timeout=%d banned=%d writes-refused=%d writes-waiting=%d/%d-keys peak-write-wait=%v",
 					load.Strained(), pp, 100*pc, g.StrangerConns(), g.StrangerLimit(), s.Admitted.Load(), s.StrangerReads.Load(), s.StrangerFull.Load(),
-					s.Shed.Load(), s.Dropped.Load(), s.Timeout.Load(), s.Banned.Load(), s.WriteRefused.Load())
+					s.Shed.Load(), s.Dropped.Load(), s.Timeout.Load(), s.Banned.Load(), s.WriteRefused.Load(), waiting, keys, wait.Round(time.Millisecond))
 			}
 		}()
 		go func() {
