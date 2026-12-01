@@ -147,10 +147,15 @@ State lives in the working directory (paths are flags):
   refused connection, and the client's reconnect is let in.
 - Gift wraps (kind 1059) are served only to the key a `p` tag names, after
   that key's AUTH on the connection (NIP-17). A refused AUTH counts too, so a
-  member whose balance ran out still reads its messages. A filter for kind
-  1059 alone hears `auth-required:` before AUTH and `restricted:` unless its
-  `#p` is the authenticated key; any other filter is served with other
-  keys' wraps left out, and COUNT does not count them.
+  member whose balance ran out still reads its messages. Before AUTH, a
+  filter for kind 1059, alone or with other kinds and a `#p`, hears
+  `auth-required:`. After it, a filter for kind 1059 alone must name the
+  authenticated key in `#p`, or it hears `restricted:`. Any other filter is
+  served with other keys' wraps left out, and they do not count toward its
+  `limit`. COUNT refuses filters that would count them: those naming the
+  kind, and those naming no kind, author or id.
+- With `-relay-url` set, an AUTH must be signed for that URL, and the relay
+  answers websockets only at its root path.
 - A filter without `limit` gets 500 events. Members may send any larger limit
   or `-1` for everything; it is paged from the store and billed.
 

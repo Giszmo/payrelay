@@ -621,10 +621,10 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 	if c == nil {
 		return true, "error: unknown connection"
 	}
-	if msg := refuseWraps(c, f); msg != "" {
-		return true, msg
-	}
 	if c.admitted.Load() {
+		if msg := refuseWraps(c, f); msg != "" {
+			return true, msg
+		}
 		return false, ""
 	}
 	if f.Search != "" {
@@ -634,9 +634,15 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 		if ok, msg := g.takeSlot(c); !ok {
 			return true, msg
 		}
-		if c.admitted.Load() {
-			return false, "" // AUTH won the race: serve it as the member it is
-		}
+	}
+	// after the slot is taken: a client that came for its messages and is
+	// told to authenticate waits for its signer as a stranger, however long
+	// that takes, and not against the AUTH timer
+	if msg := refuseWraps(c, f); msg != "" {
+		return true, msg
+	}
+	if c.admitted.Load() {
+		return false, "" // AUTH won the race: serve it as the member it is
 	}
 	// reserve the filter's listener slot now; OnListenerAdded fires only after
 	// the stored query, so counting there alone lets a burst past the cap
@@ -805,17 +811,23 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 		// what c may not be sent is left out, except when khatru looks up
 		// what a deletion request names: allowDeleting decides that, and it
 		// must see a gift wrap its author deletes over a member's connection
+		internal := khatru.IsInternalCall(ctx)
 		shown := func(src iter.Seq[nostr.Event]) iter.Seq[nostr.Event] {
-			if khatru.IsInternalCall(ctx) {
+			if internal {
 				return src
 			}
 			return hide(c, src)
 		}
+		refill := false
+		if !internal {
+			f, refill = forStore(c, f)
+		}
+		keep := func(e nostr.Event) bool { return !hidden(c, e) }
 		if c.admitted.Load() {
 			pk := c.pk.Load()
 			t2wait := Tier(c.tier.Load()) == T2 && g.load.Strained()
 			paged := g.cfg.PageSize > 0 && f.IDs == nil && (f.Limit < 0 || f.Limit > g.cfg.PageSize)
-			if g.Meter == nil && !t2wait && !paged {
+			if g.Meter == nil && !t2wait && !paged && !refill {
 				return shown(q(ctx, f))
 			}
 			return func(yield func(nostr.Event) bool) {
@@ -841,11 +853,20 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 					}
 				}()
 				src := q(ctx, f)
-				if paged {
-					src = pages(q, ctx, f, g.cfg.PageSize)
+				switch {
+				case refill:
+					// a member pays for the store's time, so its refill has no bound
+					size := g.cfg.PageSize
+					if size <= 0 {
+						size = defaultPage
+					}
+					if f.Limit == 0 {
+						f.Limit = size // what the store gives a filter without a limit
+					}
+					src = pages(q, ctx, f, size, keep, 0)
+				case paged:
+					src = pages(q, ctx, f, g.cfg.PageSize, nil, 0)
 				}
-				// left out here, after paging: pages counts what the store
-				// returns to know when it has run out
 				for evt := range shown(src) {
 					t := time.Now()
 					ok := yield(evt)
@@ -869,7 +890,11 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 				return // busy: the stranger gets EOSE with nothing
 			}
 			defer g.strangerQ.release()
-			for evt := range shown(q(ctx, f)) {
+			src := q(ctx, f)
+			if n := g.cfg.StrangerLimit; refill && n > 0 {
+				src = pages(q, ctx, f, n, keep, strangerRefill*n)
+			}
+			for evt := range shown(src) {
 				if c.closed.Load() || !yield(evt) {
 					return // shed mid-query
 				}
@@ -877,6 +902,14 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 		}
 	}
 }
+
+// defaultPage is the refill page for a relay run without a PageSize.
+const defaultPage = 500
+
+// strangerRefill bounds what a stranger's filter may make the store read
+// past hidden events, in multiples of StrangerLimit. A stranger does not
+// pay for the store's time.
+const strangerRefill = 20
 
 type hijacked struct {
 	conn net.Conn
@@ -902,17 +935,24 @@ func (h hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // one stopped: until is inclusive and the events already sent at that second
 // are skipped. A page that brings nothing new ends the query, which loses
 // the rest of a second holding more than size events.
-func pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx context.Context, f nostr.Filter, size int) iter.Seq[nostr.Event] {
+//
+// With keep, events it refuses are dropped and do not count toward the
+// limit: the query goes on until the limit is met with kept events, so what
+// was dropped does not show as a shortfall. Once something was dropped the
+// pages are full ones. maxScan, when positive, ends the query after that
+// many events were read from the store.
+func pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx context.Context, f nostr.Filter, size int, keep func(nostr.Event) bool, maxScan int) iter.Seq[nostr.Event] {
 	return func(yield func(nostr.Event) bool) {
 		want := f.Limit
-		sent := 0
-		var edge nostr.Timestamp    // the oldest second sent so far
+		sent, scanned := 0, 0
+		dropped := false
+		var edge nostr.Timestamp    // the oldest second read so far
 		paging := false             // edge is set (it may be 0)
-		seen := map[nostr.ID]bool{} // ids sent at the edge second
+		seen := map[nostr.ID]bool{} // ids read at the edge second
 		for {
 			p := f
 			p.Limit = size
-			if want > 0 {
+			if want > 0 && !dropped {
 				p.Limit = min(size, want-sent+len(seen))
 			}
 			if paging {
@@ -933,12 +973,17 @@ func pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx cont
 				}
 				seen[evt.ID] = true
 				fresh++
+				if keep != nil && !keep(evt) {
+					dropped = true
+					continue
+				}
 				sent++
 				if !yield(evt) || (want > 0 && sent >= want) {
 					return
 				}
 			}
-			if got < p.Limit || fresh == 0 || ctx.Err() != nil {
+			scanned += got
+			if got < p.Limit || fresh == 0 || ctx.Err() != nil || (maxScan > 0 && scanned >= maxScan) {
 				return
 			}
 		}

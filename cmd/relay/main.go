@@ -151,6 +151,11 @@ func main() {
 		relay.Info.Name = *relayName
 	}
 	relay.Info.Icon = *relayIcon
+	if u := strings.TrimSuffix(*relayURL, "/"); u != "" {
+		// an AUTH must be signed for this relay, not for whatever host the
+		// request names: a key counts as proved by it
+		relay.ServiceURL = "http" + strings.TrimPrefix(u, "ws")
+	}
 	relay.Info.Contact = *contact
 	db := &lmdb.LMDBBackend{Path: *dbPath}
 	os.MkdirAll(db.Path, 0o755)

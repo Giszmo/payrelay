@@ -358,6 +358,9 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 							if strings.HasPrefix(reason, "auth-required:") {
 								RequestAuth(ctx)
 							}
+							// the filters before this one have their listeners by now:
+							// a subscription told CLOSED must not go on receiving
+							rl.removeListenerId(ws, env.SubscriptionID)
 							ws.WriteJSON(nostr.ClosedEnvelope{SubscriptionID: env.SubscriptionID, Reason: reason})
 							cancelReqCtx(errors.New("filter rejected"))
 							return
