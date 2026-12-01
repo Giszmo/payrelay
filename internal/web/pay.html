@@ -120,7 +120,7 @@ async function getInvoice() {
   const j = await r.json();
   if (!r.ok) { $('payErr').textContent = j.error; return; }
   $('invoice').hidden = false;
-  $('qr').src = '/api/invoice/' + j.hash + '/qr.png';
+  $('qr').src = j.qr;
   $('bolt').textContent = j.bolt11;
   $('walletLink').href = 'lightning:' + j.bolt11;
   $('payState').textContent = 'Waiting for payment…';

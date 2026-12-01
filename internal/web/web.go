@@ -6,6 +6,9 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -165,8 +168,20 @@ func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		fail(w, http.StatusBadGateway, errors.New("the lightning node did not answer"))
 	default:
-		writeJSON(w, inv)
+		writeJSON(w, struct {
+			pay.Invoice
+			QR string `json:"qr"`
+		}{inv, "/api/invoice/" + inv.Hash + "/qr.png?k=" + qrKey(inv.Bolt11)})
 	}
+}
+
+// qrKey is what an invoice's QR image is asked for with, besides its hash.
+// Every node a payment passes sees the payment hash, and the invoice text
+// names who it credits, so the hash alone must not fetch the invoice. The
+// key is derived from the invoice, which only whoever asked for it holds.
+func qrKey(bolt11 string) string {
+	h := sha256.Sum256([]byte("qr:" + bolt11))
+	return hex.EncodeToString(h[:16])
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
@@ -186,6 +201,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
 	inv, _, err := s.Book.Status(r.PathValue("hash"))
+	if err == nil && subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("k")), []byte(qrKey(inv.Bolt11))) != 1 {
+		err = pay.ErrUnknown
+	}
 	if err != nil {
 		fail(w, http.StatusNotFound, err)
 		return

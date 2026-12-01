@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,9 +100,16 @@ func TestPayFlowCreditsAndAccountShowsIt(t *testing.T) {
 	if code != 200 || acct["balance_sats"] != 1000.0 || acct["pool_sats"] != 1000.0 || acct["tier"] != "t1" {
 		t.Fatalf("account: %d %v", code, acct)
 	}
-	resp, _ := http.Get(srv.URL + "/api/invoice/" + hash + "/qr.png")
+	resp, _ := http.Get(srv.URL + inv["qr"].(string))
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "image/png" {
 		t.Fatalf("qr: %v", resp.Status)
+	}
+	// the payment hash alone, which every node on the payment's route sees,
+	// does not fetch the invoice and the name in its text
+	for _, u := range []string{"/api/invoice/" + hash + "/qr.png", "/api/invoice/" + hash + "/qr.png?k=" + strings.Repeat("0", 32)} {
+		if resp, _ := http.Get(srv.URL + u); resp.StatusCode != 404 {
+			t.Fatalf("%s: %v", u, resp.Status)
+		}
 	}
 }
 
@@ -203,7 +211,7 @@ func TestQRFillsItsImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := http.Get(srv.URL + "/api/invoice/" + inv.Hash + "/qr.png")
+	resp, err := http.Get(srv.URL + "/api/invoice/" + inv.Hash + "/qr.png?k=" + qrKey(inv.Bolt11))
 	if err != nil {
 		t.Fatal(err)
 	}
