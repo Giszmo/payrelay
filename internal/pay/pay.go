@@ -47,10 +47,13 @@ type Crediter interface {
 }
 
 var (
-	ErrClosed  = errors.New("the relay is full and takes no new members right now; existing members can still top up")
-	ErrAmount  = errors.New("amount out of range")
-	ErrBusy    = errors.New("too many invoices requested; try again in a minute")
-	ErrUnknown = errors.New("unknown invoice")
+	ErrClosed = errors.New("the relay is full and takes no new members right now; existing members can still top up")
+	ErrAmount = errors.New("amount out of range")
+	ErrBusy   = errors.New("too many invoices requested; try again in a minute")
+	// ErrCapacity: the node could not receive the payment now, or made no
+	// invoice. Book.Full heard why.
+	ErrCapacity = errors.New("the lightning node cannot receive this payment right now")
+	ErrUnknown  = errors.New("unknown invoice")
 )
 
 type entry struct {
@@ -81,6 +84,10 @@ type Book struct {
 	InvitePerMinute int
 	// Closed reports whether new members are refused (capacity).
 	Closed func(now time.Time) (bool, time.Time)
+	// Full, when set, is told about each invoice not issued because the
+	// node could not receive its payment or made no invoice; why is worded
+	// for the operator.
+	Full func(sats int64, why string)
 	// Paid, when set, is told about each credited payment.
 	Paid func(pk nostr.PubKey, sats int64)
 	// Name, when set, looks up pk's profile name for the invoice
@@ -175,7 +182,8 @@ func (b *Book) compactLocked() error {
 
 // Invoice returns an invoice for sats to credit pk, for the pay page. An
 // open invoice for the same key and amount with at least half its time left
-// is handed out again.
+// is handed out again. A backend that is a Receiver is asked first whether
+// the payment would arrive; if not, the answer is ErrCapacity.
 func (b *Book) Invoice(ctx context.Context, pk nostr.PubKey, sats int64) (Invoice, error) {
 	return b.invoice(ctx, pk, sats, 0, b.PerMinute)
 }
@@ -199,15 +207,18 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 	if b.entries == nil {
 		b.entries = map[string]*entry{}
 	}
+	var open *Invoice
 	for _, e := range b.entries {
 		if e.Key == pk.Hex() && e.Invoice.Sats == sats && !e.Credited && e.Invoice.Expires.Sub(now) > b.Expiry/2 {
-			b.mu.Unlock()
-			return e.Invoice, nil
+			inv := e.Invoice
+			open = &inv
+			break
 		}
 	}
 	if now.Sub(b.window) >= time.Minute {
 		b.window, b.issued = now, [2]int{}
 	}
+	// the budget also bounds how often the node is asked what it can receive
 	if perMinute > 0 && b.issued[budget] >= perMinute {
 		b.mu.Unlock()
 		return Invoice{}, ErrBusy
@@ -215,10 +226,20 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 	b.issued[budget]++
 	b.mu.Unlock()
 
+	// asked for every invoice, an open one handed out again included: what
+	// the node could receive when it was made may be gone
+	if r, ok := b.Backend.(Receiver); ok {
+		if err := r.Receivable(ctx, sats); err != nil {
+			return Invoice{}, b.full(ctx, sats, err)
+		}
+	}
+	if open != nil {
+		return *open, nil
+	}
 	desc := fmt.Sprintf("%s: %d sats prepaid for %s", b.Relay, sats, b.label(ctx, pk))
 	inv, err := b.Backend.Create(ctx, sats, desc, pk.Hex(), b.Expiry)
 	if err != nil {
-		return Invoice{}, err
+		return Invoice{}, b.full(ctx, sats, fmt.Errorf("the lightning node made no invoice: %w", err))
 	}
 	b.mu.Lock()
 	e := &entry{Hash: inv.Hash, Key: pk.Hex(), Invoice: inv, Created: now}
@@ -226,6 +247,19 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 	b.appendLocked(e)
 	b.mu.Unlock()
 	return inv, nil
+}
+
+// full reports an invoice the node's state refused and returns ErrCapacity.
+// A request its caller gave up on says nothing about the node; one that ran
+// out of time does, since it was the node that took too long.
+func (b *Book) full(ctx context.Context, sats int64, why error) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
+	if b.Full != nil {
+		b.Full(sats, why.Error())
+	}
+	return fmt.Errorf("%w: %v", ErrCapacity, why)
 }
 
 // Status reports whether the invoice was credited.

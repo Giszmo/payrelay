@@ -3,7 +3,8 @@
 <title>{{.Title}}</title>
 <meta name="description" content="{{.Desc}}">
 <link rel="canonical" href="{{.Canonical}}">
-<meta name="theme-color" content="#0d2932">
+{{if .NoIndex}}<meta name="robots" content="noindex">
+{{end}}<meta name="theme-color" content="#0d2932">
 {{if .Icon}}<link rel="icon" href="{{.Icon}}">
 {{end}}<link rel="preload" href="/assets/alfa-slab-one.woff2" as="font" type="font/woff2" crossorigin>
 <meta property="og:type" content="website">

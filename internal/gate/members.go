@@ -3,7 +3,9 @@ package gate
 import (
 	"bufio"
 	"errors"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -30,6 +32,14 @@ func (t Tier) String() string { return [...]string{"t3", "t2", "t1"}[t] }
 // (payments) produce the set; a key drops to T3 when its funding runs out.
 type Members interface {
 	Tier(pk nostr.PubKey) Tier
+}
+
+// Lister is a member set that can name its keys: every key that may be a
+// member now, which Tier then decides. The per-tier addresses and the tiers
+// page use it to ask the store for one tier's authors instead of sifting
+// everything, which one busy author would otherwise crowd out.
+type Lister interface {
+	MemberKeys() []nostr.PubKey
 }
 
 // FileMembers is a member set read from a file of hex pubkeys, one per line,
@@ -97,6 +107,14 @@ func (m *FileMembers) Keys(t Tier) []nostr.PubKey {
 	return out
 }
 
+func (m *FileMembers) MemberKeys() []nostr.PubKey {
+	s := m.set.Load()
+	if s == nil {
+		return nil
+	}
+	return slices.Collect(maps.Keys(*s))
+}
+
 func (m *FileMembers) Len() int {
 	if s := m.set.Load(); s != nil {
 		return len(*s)
@@ -108,3 +126,5 @@ func (m *FileMembers) Len() int {
 type StaticMembers map[nostr.PubKey]Tier
 
 func (s StaticMembers) Tier(pk nostr.PubKey) Tier { return s[pk] }
+
+func (s StaticMembers) MemberKeys() []nostr.PubKey { return slices.Collect(maps.Keys(s)) }

@@ -13,8 +13,16 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
 - Strangers may also post short replies to members (the lane): kind 1, at
   most 280 characters, no links, mentioning a member and at most 2 people,
   with daily caps per key, per member, per IP and overall. The relay pays
-  for them and deletes them after 7 days unless the author became a member
+  for them and deletes them after a day unless the author became a member
   or a member uploaded the note again, which makes the member pay for it.
+- `/tier1` and `/tier2` are read-only addresses of the same relay that
+  each serve only the events whose author is in that tier now: a client
+  that adds `wss://relay.example/tier2` reads what sponsored keys wrote and
+  nothing else. Members get no priority there, since a client cannot
+  authenticate for an address that is not the relay's own. The `/tiers`
+  page shows the newest notes of all three tiers side by side, with what
+  the lane took and refused, to judge by eye whether the rules keep spam
+  out.
 - T1 members may send events up to 32 MB after AUTH; everyone else up to
   512 kB.
 - Strangers that authenticate (NIP-42) get `OK false` and a `NOTIFY` pay
@@ -44,9 +52,9 @@ echo "<64 hex chars>" > relay.sk   # the relay's own key: signs DMs to members a
 
 Put TLS in front (Caddy, nginx) and pass `-trusted-proxies <proxy IP>` so bans
 and limits see the client's address from `X-Forwarded-For`. The proxy must
-forward both the websocket and plain HTTP (`/`, `/pay`, `/api/...`,
-`/assets/...`, `/robots.txt`, `/sitemap.xml`) on the same host, and should
-compress responses. A second host that serves only the pay page needs
+forward both the websocket and plain HTTP (`/`, `/pay`, `/terms`, `/tiers`,
+`/tier1`, `/tier2`, `/api/...`, `/assets/...`, `/robots.txt`,
+`/sitemap.xml`) on the same host, and should compress responses. A second host that serves only the pay page needs
 `/pay`, `/api/...`, `/assets/...` and `/robots.txt`.
 
 Try it without a node: `-lightning fake -btc-usd 60000` issues unpayable
@@ -63,9 +71,12 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-relay-url` | the request's host | `wss://` URL clients connect to, shown on the home page and used for its canonical URL. Set it when the pay page lives on another host than the relay |
 | `-icon`, `-social-image` | | URLs of the relay's icon (NIP-11 and the pages) and of a 1200x630 image for link previews |
 | `-relay-key` | | file with the relay's hex secret key; signs member DMs and the admin alert |
-| `-admin-npub` | | gets a NIP-17 DM when members alone keep the relay at capacity |
+| `-admin-npub` | | gets a NIP-17 DM when members alone keep the relay at capacity, and when the lightning node cannot receive |
 | `-lightning` | `none` | `phoenixd`, `fake` or `none` (no invoices, no pay page) |
 | `-phoenixd-url`, `-phoenixd-password-file` | `http://127.0.0.1:9740` | use phoenixd's `http-password-limited-access`: it can create invoices and look them up but not send |
+| `-phoenixd-auto-liquidity`, `-phoenixd-max-fee-credit`, `-phoenixd-max-mining-fee` | phoenixd's defaults | set them if phoenixd runs with other values than its defaults: the relay uses them to tell whether a payment can be received |
+| `-full-alert-every` | 1h | how often the admin is told at most that invoices are being refused |
+| `-tier-views` | true | serve the read-only `/tier1` and `/tier2` addresses |
 | `-topup-sats`, `-min-sats`, `-max-sats` | 1000, 100, 1000000 | the invitation's invoice amount and the pay page's bounds |
 | `-invoices-per-minute`, `-invite-invoices-per-minute` | 30, 10 | separate caps for the pay page and for NOTIFY invitations, which any key can trigger |
 | `-cost-*`, `-markup` | Hetzner costs, 50 | prices, see PRICING.md |
@@ -76,7 +87,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-lane` | `lane.json` | stranger notes taken through the lane; `""` turns the lane off |
 | `-lane-chars`, `-lane-mentions` | 280, 2 | the shape of a stranger note |
 | `-lane-per-key`, `-lane-per-member`, `-lane-per-ip`, `-lane-total` | 5, 20, 20, 500 | stranger notes per 24 h |
-| `-lane-keep` | 168h | when stranger notes of authors still not members are deleted |
+| `-lane-keep` | 24h | when stranger notes of authors still not members are deleted |
 | `-t1-message-size` | 32000000 | largest message from a T1 after AUTH (go-nostr clients read at most 33 MB) |
 | `-free-reads`, `-read-age` | 0 (from the prices), 720h | an event stored longer than `-read-age` and sent to members this often in 7 days costs its payer nothing; `-1` turns it off |
 | `-capacity-cpu`, `-capacity-window`, `-capacity-cooldown` | 90%, 15 min, 24 h | when new signups close |
@@ -100,7 +111,7 @@ State lives in the working directory (paths are flags):
 | `payers/` | relay | LMDB: which key pays for each stored event, so the same key stops paying when it goes, and members' reads of old events over the last 7 days |
 | `notify.json` | relay | how each member wants to be told (contains email addresses) |
 | `capacity.json` | relay | closed-signups state |
-| `lane.json` | relay | stranger notes of the last 7 days: who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
+| `lane.json` | relay | stranger notes of the last day (`-lane-keep`): who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
 | `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | who sponsors whom, and the T1/T2 member file a relay without billing goes by; the relay reloads them every minute and on SIGHUP. The home page tells members that a first top-up or a new follow counts within a few minutes, so run the trust job every 2 minutes: with the relay's reload that is 3 to 4 minutes at worst |
 
 - **Upgrading a ledger from before sponsor pools**: old accounts load with
@@ -119,12 +130,26 @@ State lives in the working directory (paths are flags):
   credited in full. Fund liquidity before opening the relay. Payments are
   matched by the invoice's payment hash; the relay polls open invoices every
   30 s besides listening on phoenixd's websocket.
+- **A node that cannot receive**: before each invoice the relay asks
+  phoenixd for its channels and fee credit and, when the payment does not
+  fit the channels, for the price of more liquidity. It issues no invoice
+  when phoenixd would refuse the payment: its peer not connected, the fee credit
+  full with a payment too small to buy liquidity, or a mining fee above
+  `--max-mining-fee`. The same goes for a node that does not answer. The
+  pay page then says "Slow down there, we are increasing our capacity.
+  Please come back later.", pay invitations carry only the link, and the
+  admin gets a DM with the reason and the node's state, at most every
+  `-full-alert-every`. The log line is `pay: no invoice for`. To check
+  that the admin's DMs arrive, send the relay SIGUSR1: it sends a test
+  message and logs which relays took it. A funding
+  operation in progress also makes phoenixd refuse payments, for seconds;
+  the relay cannot see that.
 - **Members are notified** the way they chose on the pay page: NIP-17 or
   NIP-04 DM (sent to their DM or inbox relays and stored on this relay too),
   email, or not at all (the default). Nostr has no reliable DM, so the relay
   asks instead of guessing. Messages: payment received, balance low, balance
   ran out.
-- **Logs** worth watching: `billing:` per flush, `pay: credited`, `capacity:`,
+- **Logs** worth watching: `billing:` per flush, `pay: credited`, `pay: no invoice for`, `capacity:`,
   `allotment`, the 5-second `strained=` line with stranger counts, and the
   hourly `lane:` line: stranger notes accepted, refused by reason, and swept.
 - **Storage format**: events with more than 64 KB of content are stored with

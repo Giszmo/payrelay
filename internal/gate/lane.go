@@ -16,8 +16,11 @@ import (
 )
 
 // LaneConfig is the stranger write lane: a T3 key may post a short kind-1
-// note addressed to a member, so strangers can reply to members here. The relay pays for these notes and deletes them after Keep unless
-// their author has become a member by then.
+// note addressed to a member, so strangers can reply to members here. The
+// relay pays for these notes and deletes them after Keep unless their
+// author has become a member by then. Keep is a day: a reply is read within
+// hours or not at all, and a note that got past the rules should not stay
+// up for long.
 type LaneConfig struct {
 	MaxChars    int // content length in characters
 	MaxMentions int // p tags
@@ -30,7 +33,7 @@ type LaneConfig struct {
 }
 
 func DefaultLaneConfig() LaneConfig {
-	return LaneConfig{MaxChars: 280, MaxMentions: 2, MaxTags: 10, PerKey: 5, PerMember: 20, PerIP: 20, Total: 500, Keep: 7 * 24 * time.Hour}
+	return LaneConfig{MaxChars: 280, MaxMentions: 2, MaxTags: 10, PerKey: 5, PerMember: 20, PerIP: 20, Total: 500, Keep: 24 * time.Hour}
 }
 
 // LaneNote is one note taken through the lane.
@@ -41,7 +44,13 @@ type LaneNote struct {
 	IP       string         `json:"ip"`       // who delivered it, which need not be its author
 	At       time.Time      `json:"at"`
 	Saved    bool           `json:"saved"` // the store kept it; only saved notes are ever deleted
+	// Done: Keep is over and the note was deleted, or left to its author who
+	// became a member. The record stays for the 24-hour counts.
+	Done bool `json:"done,omitempty"`
 }
+
+// laneDay is the span the lane's caps count over.
+const laneDay = 24 * time.Hour
 
 // LaneStats counts what the lane saw, to judge how much slop arrives.
 type LaneStats struct {
@@ -151,7 +160,7 @@ func (l *Lane) Take(e nostr.Event, ip string, tier func(nostr.PubKey) Tier, now 
 		l.Stats.Dup.Add(1)
 		return false, "duplicate: already have this event"
 	}
-	since := now.Add(-24 * time.Hour)
+	since := now.Add(-laneDay)
 	total, byKey, byIP := 0, 0, 0
 	byMember := make([]int, len(members))
 	for _, n := range l.notes {
@@ -189,6 +198,13 @@ func (l *Lane) Take(e nostr.Event, ip string, tier func(nostr.PubKey) Tier, now 
 	return true, ""
 }
 
+// Notes is a copy of the notes the lane holds, oldest first.
+func (l *Lane) Notes() []LaneNote {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.notes)
+}
+
 // Saved marks a lane note as kept by the store and reports whether id is a
 // lane note. A note the store refused (a duplicate) was stored by someone
 // else, so the lane never deletes it.
@@ -197,6 +213,9 @@ func (l *Lane) Saved(id nostr.ID) bool {
 	defer l.mu.Unlock()
 	for i := len(l.notes) - 1; i >= 0; i-- {
 		if l.notes[i].ID == id {
+			if l.notes[i].Done {
+				return false // the lane's copy is gone: whoever stores it now pays for it
+			}
 			l.notes[i].Saved = true
 			l.save()
 			return true
@@ -212,8 +231,8 @@ func (l *Lane) Claim(id nostr.ID) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	i := slices.IndexFunc(l.notes, func(n LaneNote) bool { return n.ID == id })
-	if i < 0 || !l.notes[i].Saved {
-		return false // not ours to give: a note the store refused was stored by someone else
+	if i < 0 || !l.notes[i].Saved || l.notes[i].Done {
+		return false // not ours to give: a note the store refused was stored by someone else, a done one is gone
 	}
 	l.notes = slices.Delete(l.notes, i, i+1)
 	l.Stats.Claimed.Add(1)
@@ -222,32 +241,39 @@ func (l *Lane) Claim(id nostr.ID) bool {
 }
 
 // Sweep ends notes older than Keep: it deletes saved ones whose author is
-// still a stranger and forgets the rest. A note whose delete fails stays
-// for the next sweep. It holds the lock throughout, so a member cannot claim
-// a note between the check and its delete; a day's notes are few.
+// still a stranger and leaves the rest. A note whose delete fails stays for
+// the next sweep. An ended note's record is kept until it is a day old,
+// since the caps count a day of notes however short Keep is. It holds the
+// lock throughout, so a member cannot claim a note between the check and
+// its delete; a day's notes are few.
 func (l *Lane) Sweep(now time.Time, tier func(nostr.PubKey) Tier, del func(nostr.ID) error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var out []LaneNote
+	changed := false
 	for _, n := range l.notes {
-		if now.Sub(n.At) < l.Cfg.Keep {
-			out = append(out, n)
+		age := now.Sub(n.At)
+		if age >= l.Cfg.Keep && !n.Done {
+			switch {
+			case !n.Saved:
+			case tier(n.Author) != T3:
+				l.Stats.Kept.Add(1)
+			default:
+				if err := del(n.ID); err != nil {
+					out = append(out, n)
+					continue
+				}
+				l.Stats.Deleted.Add(1)
+			}
+			n.Done, changed = true, true
+		}
+		if n.Done && age >= laneDay {
+			changed = true
 			continue
 		}
-		if !n.Saved {
-			continue
-		}
-		if tier(n.Author) != T3 {
-			l.Stats.Kept.Add(1)
-			continue
-		}
-		if err := del(n.ID); err != nil {
-			out = append(out, n)
-			continue
-		}
-		l.Stats.Deleted.Add(1)
+		out = append(out, n)
 	}
-	if len(out) == len(l.notes) {
+	if !changed {
 		return
 	}
 	l.notes = out

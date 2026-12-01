@@ -84,6 +84,27 @@ func (m *Listed) Tier(pk nostr.PubKey) Tier {
 	return m.Inner.Tier(pk)
 }
 
+// MemberKeys are the inner set's keys, the whitelisted ones and the relay's own.
+// It is nil when the inner set cannot name its keys.
+func (m *Listed) MemberKeys() []nostr.PubKey {
+	in, ok := m.Inner.(Lister)
+	if !ok {
+		return nil
+	}
+	keys := in.MemberKeys()
+	if m.White != nil {
+		if s := m.White.set.Load(); s != nil {
+			for pk := range *s {
+				keys = append(keys, pk)
+			}
+		}
+	}
+	if m.Self != nil {
+		keys = append(keys, *m.Self)
+	}
+	return keys
+}
+
 // Banned tells whether pk is blacklisted. The gate also keeps such keys out of
 // the stranger lane, so they can only read.
 func (m *Listed) Banned(pk nostr.PubKey) bool { return m.Black.Has(pk) }

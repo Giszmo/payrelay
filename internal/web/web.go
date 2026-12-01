@@ -40,6 +40,8 @@ type Server struct {
 	// token made for another service cannot be replayed here.
 	PublicURL string
 	Site      Site
+	// Tiers, when set, feeds the /tiers page.
+	Tiers *Tiers
 
 	mu     sync.Mutex
 	polled map[string]time.Time   // hash -> the last lookup a page caused
@@ -87,10 +89,27 @@ func (s *Server) mayLookup(hash string) bool {
 	return true
 }
 
+// FullText is what someone is told who asks for an invoice the lightning
+// node could not receive right now.
+const FullText = "Slow down there, we are increasing our capacity. Please come back later."
+
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", s.home)
 	mux.HandleFunc("GET /pay", s.page)
 	mux.HandleFunc("GET /terms", s.terms)
+	if s.Tiers != nil {
+		mux.HandleFunc("GET /tiers", s.tiers)
+		// a browser at a per-tier relay address gets the page about them
+		for _, n := range []string{"1", "2"} {
+			mux.HandleFunc("GET /tier"+n, func(w http.ResponseWriter, r *http.Request) {
+				if !s.Site.Strangers {
+					http.NotFound(w, r)
+					return
+				}
+				http.Redirect(w, r, "/tiers#t"+n, http.StatusFound)
+			})
+		}
+	}
 	mux.HandleFunc("GET /robots.txt", s.robots)
 	mux.HandleFunc("GET /sitemap.xml", s.sitemap)
 	mux.HandleFunc("GET /assets/alfa-slab-one.woff2", s.font)
@@ -106,6 +125,12 @@ func (s *Server) Register(mux *http.ServeMux) {
 				fail(w, http.StatusNotFound, pay.ErrUnknown)
 				return
 			}
+			writeJSON(w, map[string]bool{"ok": true})
+		})
+		// ?why=text makes the fake node refuse payments, like one without
+		// capacity; without why it takes them again
+		mux.HandleFunc("POST /api/fake/capacity", func(w http.ResponseWriter, r *http.Request) {
+			s.Fake.Refuse(r.URL.Query().Get("why"))
 			writeJSON(w, map[string]bool{"ok": true})
 		})
 	}
@@ -165,6 +190,12 @@ func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, err)
 	case errors.Is(err, pay.ErrBusy):
 		fail(w, http.StatusTooManyRequests, err)
+	case errors.Is(err, pay.ErrCapacity):
+		// the operator was told why; the page shows this as a notice
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "900")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"error": FullText, "code": "capacity"})
 	case err != nil:
 		fail(w, http.StatusBadGateway, errors.New("the lightning node did not answer"))
 	default:

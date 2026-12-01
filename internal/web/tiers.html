@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+{{template "head" .}}
+<style>{{template "css" .}}
+.top { padding-top: clamp(1rem, 4vw, 2.5rem); padding-bottom: 1rem; }
+h1 { font-size: clamp(2.1rem, 5.4vw, 3.4rem); line-height: 1.05; color: var(--tusk); }
+.lede { font-size: 1.1875rem; line-height: 1.5; max-width: 40rem; margin: 1rem 0 0; }
+.lane { background: var(--snow); border: 1px solid var(--line); border-radius: .9rem; padding: 1.1rem 1.25rem; margin-top: 2rem; }
+.lane h2 { font: 700 1.125rem/1.35 var(--body); }
+.lane p { color: var(--slate); margin: .4rem 0 0; max-width: 60rem; }
+.cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem; align-items: start; margin-top: 2.5rem; }
+.tier h2 { font-size: 1.6rem; display: flex; align-items: center; gap: .6rem; }
+.tier h2 span { font: 700 .8rem/1 var(--body); letter-spacing: .05em; color: var(--on-ochre); background: var(--ochre); border-radius: .3rem; padding: .3rem .45rem; }
+.tier .who { color: var(--slate); font-size: .95rem; margin: .5rem 0 0; }
+.tier .sum { font-weight: 600; margin: .5rem 0 0; }
+.tier code { font: .8rem var(--mono); overflow-wrap: anywhere; }
+.note { background: var(--snow); border: 1px solid var(--line); border-radius: .7rem; padding: .75rem .9rem; margin-top: .7rem; }
+.note .by { display: flex; justify-content: space-between; gap: .75rem; font-size: .9rem; }
+.note .by a { color: var(--slate); text-decoration: none; white-space: nowrap; }
+.note .by a:hover { text-decoration: underline; }
+.note .by a:first-child { color: var(--ink); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.note p { margin: .4rem 0 0; font-size: .98rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.note p.via { font-size: .82rem; color: var(--wool); white-space: normal; }
+.none { color: var(--slate); margin-top: 1rem; }
+.stamp { color: var(--slate); font-size: .9rem; margin-top: 2rem; }
+@media (max-width: 62rem) { .cols { grid-template-columns: 1fr; gap: 2.5rem; } }
+</style>
+</head>
+<body>
+<header class="hero">
+  <nav class="bar wrap" aria-label="Main">
+    <a class="brand" href="{{.HomeURL}}/">{{if .Icon}}<img src="{{.Icon}}" width="42" height="42" alt="">{{end}}{{.Name}}</a>
+    <ul>
+      <li><a href="{{.HomeURL}}/#access">Access</a></li>
+      <li><a href="{{.HomeURL}}/#prices">Prices</a></li>
+      <li><a href="{{.HomeURL}}/#questions">Questions</a></li>
+    </ul>
+    <a class="btn small" href="{{.PayURL}}">Top up</a>
+  </nav>
+  <div class="wrap top">
+    <h1>Who writes here</h1>
+    <p class="lede">The newest text notes {{.Name}} stores, by who wrote them. Paying members and the people they sponsor write freely. Nobody else can, except for a short reply to a member.</p>
+  </div>
+  {{template "shelf"}}
+</header>
+<main class="wrap">
+{{with .Board}}
+  {{if .Lane}}<section class="lane" aria-labelledby="lane">
+    <h2 id="lane">Replies from non-members</h2>
+    <p>Since the relay last started, {{.Since}}, it took {{num .Accepted 0}} and refused {{num .Refused 0}}{{if .Reasons}}: {{range $i, $r := .Reasons}}{{if $i}}, {{end}}{{num $r.N 0}} {{$r.Reason}}{{end}}{{end}}.{{if $.LaneChars}} A reply is a text note of up to {{$.LaneChars}} characters without links that mentions a member. It is deleted after {{$.LaneFor}} unless its author becomes a member{{if .Deleted}}; {{num .Deleted 0}} were deleted so far{{end}}.{{end}}</p>
+  </section>{{end}}
+  <div class="cols">
+  {{range .Columns}}<section class="tier" id="{{.ID}}" aria-labelledby="{{.ID}}h">
+    <h2 id="{{.ID}}h"><span>{{.ID}}</span>{{.Title}}</h2>
+    <p class="who">{{.Who}}</p>
+    <p class="sum">{{num .Count 0}} {{if eq .Count 1}}note{{else}}notes{{end}} by {{num .Authors 0}} {{if eq .Authors 1}}author{{else}}authors{{end}} in the last {{$.Board.Covers}}</p>
+    {{if and $.Views .Path}}<p class="who">Read only these: <code>{{$.RelayURL}}{{.Path}}</code></p>{{end}}
+    {{range .Notes}}<article class="note">
+      <div class="by"><a href="{{.Profile}}" rel="nofollow noopener">{{.Name}}</a><a href="{{.Link}}" rel="nofollow noopener"><time datetime="{{.At.Format "2006-01-02T15:04:05Z"}}">{{.Ago}}</time></a></div>
+      <p>{{.Text}}{{if .Cut}}…{{end}}</p>
+      {{if .Via}}<p class="via">{{.Via}}</p>{{end}}
+      {{if .More}}<p class="via">and {{num .More 0}} more by this author in the last {{$.Board.Covers}}</p>{{end}}
+    </article>{{else}}<p class="none">No notes.</p>{{end}}
+  </section>{{end}}
+  </div>
+  <p class="stamp">{{if .Partial}}The relay was too busy to read all of this, so notes and counts are missing. {{end}}Each column shows up to {{.PerTier}} of the newest notes, at most {{.PerAuthor}} by one author, by the tier the author has now.{{if not .Whole}} Notes that members uploaded for non-members were looked for among the newest {{num .Scanned 0}} notes only, so older ones are missing from the third column and its count.{{end}} Read {{.At.UTC.Format "2006-01-02 15:04"}} UTC; the page is read again once a minute.</p>
+{{end}}
+</main>
+
+{{template "foot" .}}
+</body>
+</html>

@@ -292,6 +292,23 @@ func (l *Ledger) Tier(pk nostr.PubKey) gate.Tier {
 	return gate.T3
 }
 
+// MemberKeys are the keys that may be members: those with an account and those a
+// payer follows. Tier says which of them are, and in which tier.
+func (l *Ledger) MemberKeys() []nostr.PubKey {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keys := make([]nostr.PubKey, 0, len(l.accounts)+len(l.sponsors))
+	for pk := range l.accounts {
+		keys = append(keys, pk)
+	}
+	for pk := range l.sponsors {
+		if l.accounts[pk] == nil {
+			keys = append(keys, pk)
+		}
+	}
+	return keys
+}
+
 // roomLocked is what pk may still draw from sp's pool, in millisats: what is
 // left in the pool, and no more than MaxDraw of all sp put in, less what pk
 // drew from it before.

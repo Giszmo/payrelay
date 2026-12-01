@@ -21,6 +21,8 @@ type Phoenixd struct {
 	URL      string // e.g. http://127.0.0.1:9740
 	Password string
 	Client   *http.Client
+	// Liquidity is how this phoenixd buys inbound liquidity, for Receivable.
+	Liquidity Liquidity
 }
 
 func (p *Phoenixd) client() *http.Client {

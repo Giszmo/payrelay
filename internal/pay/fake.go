@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -16,6 +17,24 @@ type Fake struct {
 	paid    map[string]bool
 	known   map[string]int64
 	watches []func(string)
+	refuse  string
+}
+
+// Refuse makes Receivable refuse every payment with why, as a node without
+// capacity would; "" lets payments in again.
+func (f *Fake) Refuse(why string) {
+	f.mu.Lock()
+	f.refuse = why
+	f.mu.Unlock()
+}
+
+func (f *Fake) Receivable(context.Context, int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refuse != "" {
+		return errors.New(f.refuse)
+	}
+	return nil
 }
 
 func (f *Fake) Create(_ context.Context, sats int64, _, _ string, expiry time.Duration) (Invoice, error) {

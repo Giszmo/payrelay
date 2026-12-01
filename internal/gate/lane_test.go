@@ -104,13 +104,16 @@ func TestLaneTakesAReplyToAMember(t *testing.T) {
 		t.Fatal("a stranger note was billed to someone")
 	}
 
-	// a week later it is gone unless its author became a member
+	// after Keep, a day, it is gone unless its author became a member
+	if l.Cfg.Keep != 24*time.Hour {
+		t.Fatalf("the default Keep is %v, want a day", l.Cfg.Keep)
+	}
 	stranger := func(nostr.PubKey) Tier { return T3 }
-	l.Sweep(time.Now().Add(6*24*time.Hour), stranger, e.db.DeleteEvent)
+	l.Sweep(time.Now().Add(l.Cfg.Keep-time.Hour), stranger, e.db.DeleteEvent)
 	if !e.stored(ev.ID) {
 		t.Fatal("deleted before Keep")
 	}
-	l.Sweep(time.Now().Add(8*24*time.Hour), stranger, e.db.DeleteEvent)
+	l.Sweep(time.Now().Add(l.Cfg.Keep+time.Hour), stranger, e.db.DeleteEvent)
 	if e.stored(ev.ID) {
 		t.Fatal("not deleted after Keep")
 	}
@@ -130,7 +133,7 @@ func TestLaneKeepsNotesOfNewMembers(t *testing.T) {
 	}
 	waitFor(t, "saved", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.notes[0].Saved })
 	member := func(nostr.PubKey) Tier { return T1 }
-	l.Sweep(time.Now().Add(8*24*time.Hour), member, e.db.DeleteEvent)
+	l.Sweep(time.Now().Add(l.Cfg.Keep+time.Hour), member, e.db.DeleteEvent)
 	if !e.stored(ev.ID) {
 		t.Fatal("deleted a note whose author became a member")
 	}
@@ -394,5 +397,39 @@ func TestLaneNoteClaimedByMember(t *testing.T) {
 	// a second upload claims nothing
 	if ok, _ := mc.publishEvent(ev); ok && m.stored.Load() != int64(EventSize(ev)) {
 		t.Fatal("billed twice")
+	}
+}
+
+// With a Keep shorter than a day the note goes early, but it still counts
+// toward its author's notes of the day, and a member who uploads it again
+// afterwards pays for a note that is the member's own to keep.
+func TestLaneCapsCountADayWhateverKeep(t *testing.T) {
+	e, l := laneEnv(t)
+	l.Cfg.Keep, l.Cfg.PerKey = time.Hour, 1
+	sk := nostr.Generate()
+	cl := e.dial()
+	cl.refusedAuth(sk)
+	ev := reply(sk, "first", e.pTag())
+	if ok, msg := cl.publishEvent(ev); !ok {
+		t.Fatal(msg)
+	}
+	waitFor(t, "saved", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.notes[0].Saved })
+	stranger := func(nostr.PubKey) Tier { return T3 }
+	l.Sweep(time.Now().Add(2*time.Hour), stranger, e.db.DeleteEvent)
+	if e.stored(ev.ID) {
+		t.Fatal("not deleted after Keep")
+	}
+	if ok, msg := cl.publishEvent(reply(sk, "second", e.pTag())); ok || !strings.Contains(msg, "non-member notes for today") {
+		t.Fatalf("a second note within the day, after the first was deleted: ok=%v %q", ok, msg)
+	}
+	if l.Claim(ev.ID) || l.Saved(ev.ID) {
+		t.Fatal("a deleted note was still the lane's to give or to keep")
+	}
+	l.Sweep(time.Now().Add(25*time.Hour), stranger, e.db.DeleteEvent)
+	if len(l.notes) != 0 {
+		t.Fatalf("%d records left after a day", len(l.notes))
+	}
+	if l.Stats.Deleted.Load() != 1 {
+		t.Fatalf("deleted %d times", l.Stats.Deleted.Load())
 	}
 }

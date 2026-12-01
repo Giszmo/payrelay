@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -26,10 +27,14 @@ func parseNpub(s string) (nostr.PubKey, error) {
 	return pk, nil
 }
 
-// dmAdmin sends text to admin as a NIP-17 DM signed by the relay's key, to
-// the admin's DM relays (kind 10050) looked up on lookup, or to fallback when
-// they have none.
-func dmAdmin(sk nostr.SecretKey, admin nostr.PubKey, lookup, fallback []string, text string) {
+// dmAdmin sends text to admin as a NIP-17 DM signed by the relay's key: to
+// the admin's DM relays (kind 10050) looked up on lookup, or to fallback
+// when it publishes none, and into this relay's own store when keep is set.
+// Only the admin's copy goes out: the relay keeps no inbox, and a relay that
+// takes messages for the admin need not take the relay's own copy. A relay
+// that asks for AUTH gets it, signed by the relay's key. It reports whether
+// a relay took the message.
+func dmAdmin(sk nostr.SecretKey, admin nostr.PubKey, lookup, fallback []string, keep func(nostr.Event), text string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	pool := nostr.NewPool()
@@ -39,13 +44,59 @@ func dmAdmin(sk nostr.SecretKey, admin nostr.PubKey, lookup, fallback []string, 
 		relays = fallback
 	}
 	kr := keyer.NewPlainKeySigner(sk)
-	// "ourRelays" too: the relay keeps no inbox of its own, and nip17 wants
-	// the sender's copy delivered somewhere first
-	if err := nip17.PublishMessage(ctx, text, nil, pool, relays, relays, kr, admin, nil); err != nil {
-		log.Printf("capacity: admin DM failed: %v", err)
-		return
+	_, wrap, err := nip17.PrepareMessage(ctx, text, nil, kr, admin, nil)
+	if err != nil {
+		log.Printf("admin DM failed: %v", err)
+		return false
 	}
-	log.Printf("capacity: admin DM sent via %v", relays)
+	if keep != nil {
+		keep(wrap)
+	}
+	var took, failed []string
+	for _, url := range relays {
+		// each relay gets its own time, so a silent one does not use up the others'
+		err := func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			r, err := pool.EnsureRelay(url)
+			if err != nil {
+				return err
+			}
+			err = r.Publish(ctx, wrap)
+			// the refusal arrives as "msg: auth-required: ..."
+			if err != nil && strings.Contains(err.Error(), "auth-required:") {
+				if err = r.Auth(ctx, kr.SignEvent); err == nil {
+					err = r.Publish(ctx, wrap)
+				}
+			}
+			return err
+		}()
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", url, err))
+			continue
+		}
+		took = append(took, url)
+	}
+	if len(took) == 0 {
+		log.Printf("admin DM failed: %s", strings.Join(failed, "; "))
+		return false
+	}
+	log.Printf("admin DM sent via %v", took)
+	if len(failed) > 0 {
+		log.Printf("admin DM not taken by: %s", strings.Join(failed, "; "))
+	}
+	return true
+}
+
+// fullText tells the admin that the pay page turned someone away because
+// the lightning node could not receive; more counts the invoices refused
+// since the last alert, which were not reported.
+func fullText(relay string, sats int64, why string, more int, every time.Duration) string {
+	s := fmt.Sprintf("%s made no invoice for %d sats: %s.\nThe pay page asks people to come back later, and pay invitations carry no invoice.", relay, sats, why)
+	if more > 0 {
+		s += fmt.Sprintf(" %d more invoices were refused since the last alert.", more)
+	}
+	return s + fmt.Sprintf(" You hear about this at most every %s while it lasts.", every)
 }
 
 func warnSubject(relay, state string) string {

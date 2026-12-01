@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"iter"
 	"log"
 	"math/big"
 	"net/http"
@@ -68,6 +69,7 @@ func main() {
 	flag.IntVar(&cfg.StrikesMax, "strikes", def.StrikesMax, "ban an IP after this many drops under strain per minute (0 = never)")
 	flag.StringVar(&cfg.JoinURL, "join-url", "", "where non-members can pay or sign up")
 	flag.DurationVar(&cfg.ReadAge, "read-age", def.ReadAge, "reads of events older than this count toward -free-reads")
+	flag.BoolVar(&cfg.Views, "tier-views", def.Views, "serve /tier1 and /tier2: read-only addresses of this relay that show only the events by authors of that tier")
 	flag.Int64Var(&cfg.T1MessageSize, "t1-message-size", def.T1MessageSize, "largest message in bytes from a T1 connection after AUTH (everyone else: 512000)")
 	laneCfg := gate.DefaultLaneConfig()
 	lanePath := flag.String("lane", "lane.json", "stranger notes taken through the write lane (\"\": no lane, strangers are read-only)")
@@ -77,7 +79,7 @@ func main() {
 	flag.IntVar(&laneCfg.PerMember, "lane-per-member", laneCfg.PerMember, "stranger notes mentioning one member in 24 hours")
 	flag.IntVar(&laneCfg.PerIP, "lane-per-ip", laneCfg.PerIP, "stranger notes delivered from one IP in 24 hours")
 	flag.IntVar(&laneCfg.Total, "lane-total", laneCfg.Total, "stranger notes from all strangers in 24 hours")
-	flag.DurationVar(&laneCfg.Keep, "lane-keep", laneCfg.Keep, "stranger notes are deleted after this unless their author became a member")
+	flag.DurationVar(&laneCfg.Keep, "lane-keep", laneCfg.Keep, "stranger notes are deleted after this unless their author became a member; the caps count 24 hours whatever this is")
 	var (
 		billingOn   = flag.Bool("billing", true, "tiers from the ledger and metered use; false: the member file alone decides, nothing is billed (benchmarks)")
 		ledgerPath  = flag.String("ledger", "ledger.json", "the ledger, owned by this process: saved every flush and on exit")
@@ -104,31 +106,35 @@ func main() {
 	flag.DurationVar(&prices.ConnCPU, "cost-conn-cpu", prices.ConnCPU, "CPU charged per admitted connection (TLS handshake and AUTH)")
 	flag.Float64Var(&prices.Markup, "markup", prices.Markup, "price = cost x markup")
 	var (
-		btcFixed    = flag.Float64("btc-usd", 0, "fixed BTC price in USD (0: fetch from -price-feed)")
-		priceFeed   = flag.String("price-feed", "https://mempool.space/api/v1/prices", "BTC price feed answering {\"USD\": price}")
-		lightning   = flag.String("lightning", "none", "none | fake | phoenixd: where invoices come from (fake: unpayable invoices, settled with POST /api/fake/settle/<hash>)")
-		phoenixURL  = flag.String("phoenixd-url", "http://127.0.0.1:9740", "phoenixd HTTP API")
-		phoenixPass = flag.String("phoenixd-password-file", "", "file holding phoenixd's http-password-limited-access")
-		invoices    = flag.String("invoices", "invoices.json", "open and recently paid invoices")
-		topup       = flag.Int64("topup-sats", 1000, "invoice amount in the NOTIFY invitation, and the pay page's suggestion")
-		minSats     = flag.Int64("min-sats", 100, "smallest top-up")
-		maxSats     = flag.Int64("max-sats", 1_000_000, "largest top-up")
-		invExpiry   = flag.Duration("invoice-expiry", time.Hour, "invoice lifetime")
-		invRate     = flag.Int("invoices-per-minute", 30, "cap on invoices the pay page issues per minute")
-		inviteRate  = flag.Int("invite-invoices-per-minute", 10, "cap on invoices in NOTIFY invitations per minute (they go to any key that AUTHs); past it the invitation carries only the pay link")
-		relayIcon   = flag.String("icon", "", "URL of the relay's icon in NIP-11 and on its pages (empty: none)")
-		relayURL    = flag.String("relay-url", "", "wss URL clients connect to, shown on the home page, e.g. wss://relay.example (empty: the host of each request)")
-		contact     = flag.String("contact", "", "how to reach the operator, shown on the terms page and in NIP-11: an email address, an https URL or other text")
-		socialImage = flag.String("social-image", "", "URL of a 1200x630 image for link previews of the pages (empty: the icon)")
-		publicURL   = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/pay")
-		payersPath  = flag.String("payers", "payers", "lmdb directory remembering which key pays for each stored event")
-		freeReads   = flag.Int("free-reads", 0, "members' reads in 7 days that make an old event free for its payer (0: as many as cover a week of its storage at -cost-stored and -cost-served; -1: never)")
-		prefsPath   = flag.String("notify-prefs", "notify.json", "how each member wants to be notified")
-		lowDays     = flag.Float64("low-days", 7, "warn a member whose balance lasts less than this many days at last week's use")
-		smtpAddr    = flag.String("smtp-addr", "", "SMTP server host:port for email notifications (empty: email is not offered)")
-		smtpUser    = flag.String("smtp-user", "", "SMTP user")
-		smtpPass    = flag.String("smtp-password-file", "", "file holding the SMTP password")
-		smtpFrom    = flag.String("smtp-from", "", "From address for email notifications")
+		btcFixed     = flag.Float64("btc-usd", 0, "fixed BTC price in USD (0: fetch from -price-feed)")
+		priceFeed    = flag.String("price-feed", "https://mempool.space/api/v1/prices", "BTC price feed answering {\"USD\": price}")
+		lightning    = flag.String("lightning", "none", "none | fake | phoenixd: where invoices come from (fake: unpayable invoices, settled with POST /api/fake/settle/<hash>)")
+		phoenixURL   = flag.String("phoenixd-url", "http://127.0.0.1:9740", "phoenixd HTTP API")
+		phoenixPass  = flag.String("phoenixd-password-file", "", "file holding phoenixd's http-password-limited-access")
+		autoLiq      = flag.Int64("phoenixd-auto-liquidity", 0, "phoenixd's --auto-liquidity in sats, to tell beforehand whether a payment can be received (0: its default, 2000000; -1: off)")
+		maxFeeCredit = flag.Int64("phoenixd-max-fee-credit", 0, "phoenixd's --max-fee-credit in sats (0: its default, 2.5% of the auto-liquidity)")
+		maxMiningFee = flag.Int64("phoenixd-max-mining-fee", 0, "phoenixd's --max-mining-fee in sats (0: its default, 1% of the auto-liquidity)")
+		fullEvery    = flag.Duration("full-alert-every", time.Hour, "the admin hears at most this often that invoices are refused because the lightning node cannot receive")
+		invoices     = flag.String("invoices", "invoices.json", "open and recently paid invoices")
+		topup        = flag.Int64("topup-sats", 1000, "invoice amount in the NOTIFY invitation, and the pay page's suggestion")
+		minSats      = flag.Int64("min-sats", 100, "smallest top-up")
+		maxSats      = flag.Int64("max-sats", 1_000_000, "largest top-up")
+		invExpiry    = flag.Duration("invoice-expiry", time.Hour, "invoice lifetime")
+		invRate      = flag.Int("invoices-per-minute", 30, "cap on invoices the pay page issues per minute")
+		inviteRate   = flag.Int("invite-invoices-per-minute", 10, "cap on invoices in NOTIFY invitations per minute (they go to any key that AUTHs); past it the invitation carries only the pay link")
+		relayIcon    = flag.String("icon", "", "URL of the relay's icon in NIP-11 and on its pages (empty: none)")
+		relayURL     = flag.String("relay-url", "", "wss URL clients connect to, shown on the home page, e.g. wss://relay.example (empty: the host of each request)")
+		contact      = flag.String("contact", "", "how to reach the operator, shown on the terms page and in NIP-11: an email address, an https URL or other text")
+		socialImage  = flag.String("social-image", "", "URL of a 1200x630 image for link previews of the pages (empty: the icon)")
+		publicURL    = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/pay")
+		payersPath   = flag.String("payers", "payers", "lmdb directory remembering which key pays for each stored event")
+		freeReads    = flag.Int("free-reads", 0, "members' reads in 7 days that make an old event free for its payer (0: as many as cover a week of its storage at -cost-stored and -cost-served; -1: never)")
+		prefsPath    = flag.String("notify-prefs", "notify.json", "how each member wants to be notified")
+		lowDays      = flag.Float64("low-days", 7, "warn a member whose balance lasts less than this many days at last week's use")
+		smtpAddr     = flag.String("smtp-addr", "", "SMTP server host:port for email notifications (empty: email is not offered)")
+		smtpUser     = flag.String("smtp-user", "", "SMTP user")
+		smtpPass     = flag.String("smtp-password-file", "", "file holding the SMTP password")
+		smtpFrom     = flag.String("smtp-from", "", "From address for email notifications")
 	)
 	flag.Float64Var(&capCfg.Level, "capacity-cpu", capCfg.Level, "CPU share that counts as capacity when strangers are already shed")
 	flag.DurationVar(&capCfg.Window, "capacity-window", capCfg.Window, "how long members must hold the relay at -capacity-cpu")
@@ -259,11 +265,37 @@ func main() {
 			}
 			admin = &pk
 		}
+		// the admin's copy is also kept here, where the admin can read it
+		// after AUTH like any gift wrap
+		tellAdmin := func(text string) bool {
+			if admin == nil {
+				return false
+			}
+			return dmAdmin(relaySK, *admin, strings.Split(*lookup, ","), strings.Split(*dmFallback, ","), func(e nostr.Event) {
+				if err := db.SaveEvent(e); err == nil {
+					relay.BroadcastEvent(e)
+				}
+			}, text)
+		}
+		// SIGUSR1 sends the admin a test message, to check that alerts
+		// arrive. It is caught without an admin too: unhandled it would end
+		// the process.
+		usr1 := make(chan os.Signal, 1)
+		signal.Notify(usr1, syscall.SIGUSR1)
+		go func() {
+			for range usr1 {
+				if admin == nil {
+					log.Printf("SIGUSR1: no -admin-npub to send a test message to")
+					continue
+				}
+				tellAdmin(fmt.Sprintf("This is a test of %s's alerts to its admin, sent on SIGUSR1. Nothing is wrong.", *relayName))
+			}
+		}()
 		capDet.Alert = func(s capacity.Snapshot) {
 			msg := s.Message(*relayName)
 			log.Printf("capacity: %s", msg)
 			if admin != nil {
-				dmAdmin(relaySK, *admin, strings.Split(*lookup, ","), strings.Split(*dmFallback, ","), msg)
+				tellAdmin(msg)
 			}
 		}
 		if ledger != nil {
@@ -322,7 +354,8 @@ func main() {
 				if err != nil {
 					log.Fatalf("-phoenixd-password-file: %v", err)
 				}
-				backend = &pay.Phoenixd{URL: *phoenixURL, Password: strings.TrimSpace(string(b))}
+				backend = &pay.Phoenixd{URL: *phoenixURL, Password: strings.TrimSpace(string(b)),
+					Liquidity: pay.Liquidity{Auto: *autoLiq, MaxFeeCredit: *maxFeeCredit, MaxMiningFee: *maxMiningFee}}
 			default:
 				log.Fatalf("-lightning must be none, fake or phoenixd")
 			}
@@ -348,6 +381,32 @@ func main() {
 					g.Readmit() // the payer's client may be connected and refused: let it in now
 					nt.Send(pk, *relayName+": payment received", fmt.Sprintf("%s received your payment of %d sats. Thank you.", *relayName, sats))
 				}
+				var fullMu sync.Mutex
+				var fullAt time.Time
+				fullMore := 0 // refused since the last alert
+				book.Full = func(sats int64, why string) {
+					log.Printf("pay: no invoice for %d sats: %s", sats, why)
+					fullMu.Lock()
+					if time.Since(fullAt) < *fullEvery {
+						fullMore++
+						fullMu.Unlock()
+						return
+					}
+					more := fullMore
+					fullAt, fullMore = time.Now(), 0
+					fullMu.Unlock()
+					go func() {
+						if admin == nil || tellAdmin(fullText(*relayName, sats, why, more, *fullEvery)) {
+							return
+						}
+						// no relay took it: the next refusal after a few minutes tries
+						// again, instead of an hour passing with nothing said
+						fullMu.Lock()
+						fullAt = time.Now().Add(5*time.Minute - *fullEvery)
+						fullMore += more + 1
+						fullMu.Unlock()
+					}()
+				}
 				if err := book.Load(); err != nil {
 					log.Fatalf("invoices: %v", err)
 				}
@@ -360,6 +419,9 @@ func main() {
 				}
 				site = &web.Server{Book: book, Ledger: ledger, Notifier: nt, BTCUSD: rate.USD, Name: *relayName,
 					Default: *topup, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL}
+				site.Tiers = &web.Tiers{Tier: members.Tier, Keys: g.TierKeys, Payer: px.Payer, Started: time.Now(),
+					Query: func(_ context.Context, f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) },
+					Count: func(f nostr.Filter) int { n, _ := db.CountEvents(f); return int(n) }}
 				site.Register(relay.Router())
 			}
 			// roll decides which old events their readers carry. It runs with
@@ -514,7 +576,7 @@ func main() {
 			relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH, sponsored follows up to %d kB.", cfg.T1MessageSize/1_000_000, relay.MaxMessageSize/1000)
 		}
 		if g.Lane != nil {
-			relay.Info.Description += fmt.Sprintf(" Non-members may post short replies to members: kind 1, at most %d characters, no links, mentioning a member; they are deleted after %d days.", laneCfg.MaxChars, int(laneCfg.Keep.Hours()/24))
+			relay.Info.Description += fmt.Sprintf(" Non-members may post short replies to members: kind 1, at most %d characters, no links, mentioning a member; they are deleted after %s.", laneCfg.MaxChars, web.Span(laneCfg.Keep))
 		}
 		relay.Info.PaymentsURL = cfg.JoinURL
 		// khatru lists NIP-86, but no management method is set up here
@@ -524,9 +586,10 @@ func main() {
 				relay.Info.PostingPolicy = "http" + strings.TrimPrefix(u, "ws") + "/terms"
 			}
 			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage, Contact: *contact,
-				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off"}
+				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off", Views: cfg.Views}
 			if g.Lane != nil {
 				site.Site.LaneChars, site.Site.LaneKeep = laneCfg.MaxChars, laneCfg.Keep
+				site.Tiers.Lane = g.Lane
 			}
 			if *freeReads >= 0 {
 				site.Site.FreeAge = cfg.ReadAge

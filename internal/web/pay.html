@@ -21,6 +21,10 @@ button.plain { font: 600 1rem/1.2 var(--body); color: var(--ink); background: tr
 .col p.err { color: var(--err); }
 .col p.ok { color: var(--ok); }
 img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; image-rendering: pixelated; background: white; border-radius: .4rem; }
+.full { display: flex; gap: 1rem; align-items: center; background: var(--snow); border: 1px solid var(--line); border-left: .45rem solid var(--ochre); border-radius: .9rem; padding: 1.1rem 1.25rem; margin-top: 1.25rem; }
+.full img { flex: none; width: 3.5rem; height: 3.5rem; }
+.full h3 { font: 400 1.5rem/1.15 var(--display); }
+.col .full p { margin: .25rem 0 0; }
 .radio label { display: flex; gap: .6rem; align-items: center; font-weight: 400; margin: .4rem 0; }
 </style>
 </head>
@@ -59,6 +63,10 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
   <button class="btn" id="payBtn" type="button">Get invoice</button>
   <p style="margin-top:.8rem;font-size:.95rem">By paying you accept the <a href="{{.TermsURL}}">terms of service</a>. Top-ups are not refunded.</p>
   <p class="err" id="payErr" role="alert"></p>
+  <div class="full" id="full" role="alert" hidden>
+    {{if .Icon}}<img src="{{.Icon}}" width="56" height="56" alt="">{{end}}
+    <div><h3>Slow down there</h3><p>We are increasing our capacity. Please come back later.</p></div>
+  </div>
   <div class="box" id="invoice" hidden>
     <img class="qr" id="qr" alt="Lightning invoice QR code">
     <p><a id="walletLink" href="#">Open in wallet</a> or <a href="#" id="copy">copy the invoice</a></p>
@@ -115,10 +123,16 @@ async function loadPrices() {
 
 async function getInvoice() {
   $('payErr').textContent = '';
+  $('full').hidden = true;
   const r = await fetch('/api/invoice', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ pubkey: $('key').value.trim(), sats: parseInt($('sats').value, 10) }) });
   const j = await r.json();
-  if (!r.ok) { $('payErr').textContent = j.error; return; }
+  if (!r.ok) {
+    // the node cannot take the payment now: no invoice is better than one that fails in the wallet
+    if (j.code === 'capacity') { clearInterval(pollTimer); $('invoice').hidden = true; $('full').hidden = false; }
+    else $('payErr').textContent = j.error;
+    return;
+  }
   $('invoice').hidden = false;
   $('qr').src = j.qr;
   $('bolt').textContent = j.bolt11;

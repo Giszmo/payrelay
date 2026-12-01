@@ -21,7 +21,7 @@ import (
 // search engine, a link preview and a browser without JavaScript all see
 // what the relay costs.
 
-//go:embed base.html home.html pay.html terms.html
+//go:embed base.html home.html pay.html terms.html tiers.html
 var pages embed.FS
 
 // Alfa Slab One, SIL Open Font License 1.1 (alfa-slab-one.OFL.txt): the
@@ -47,6 +47,7 @@ type Site struct {
 	T1Bytes   int64  // largest message from a paying member
 	MaxBytes  int64  // largest message from anyone else
 	Strangers bool   // non-members may read
+	Views     bool   // the read-only per-tier addresses /tier1 and /tier2 are served
 	// The stranger reply lane. LaneChars 0: strangers are read-only.
 	LaneChars int
 	LaneKeep  time.Duration
@@ -166,6 +167,9 @@ func size(b int64) string {
 	return num(float64(b)/1e3, 0) + " kB"
 }
 
+// Span prints d in the largest unit that fits, like "1 day" or "36 hours".
+func Span(d time.Duration) string { return span(d.Hours() / 24) }
+
 // span prints a duration given in days in the largest unit that fits.
 func span(days float64) string {
 	unit := func(v float64, one, many string) string {
@@ -182,8 +186,10 @@ func span(days float64) string {
 		return unit(days/30, "month", "months")
 	case days >= 2:
 		return unit(days, "day", "days")
+	case days*24 >= 1:
+		return unit(days*24, "hour", "hours")
 	}
-	return unit(days*24, "hour", "hours")
+	return unit(days*24*60, "minute", "minutes")
 }
 
 type qa struct{ Q, A string }
@@ -212,6 +218,9 @@ type view struct {
 	ContactURL string
 	FAQ        []qa
 	LD         any // JSON-LD
+	// the tiers page
+	Board   *board
+	NoIndex bool // search engines are asked to leave the page out
 }
 
 func (s *Server) view(r *http.Request) view {
@@ -307,6 +316,9 @@ func (v view) faq() []qa {
 	if v.FreeAge > 0 {
 		out = append(out, qa{"Do I pay forever for a note that many people read?", "No. Once an event is older than " + span(v.FreeAge.Hours()/24) + " and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."})
 	}
+	if v.Views && v.Strangers {
+		out = append(out, qa{"Can I read only what members write?", "Yes. Two read-only addresses each serve one group of authors: " + v.RelayURL + "/tier1 the paying members and " + v.RelayURL + "/tier2 the people they sponsor. Add one to your client like any other relay. " + v.HomeURL + "/tiers shows the newest notes of each group, and of everyone else."})
+	}
 	out = append(out, qa{"Can the relay delete my events?", "Yes. We may delete or refuse any event and block any key at any time, as the terms of service say (" + v.TermsURL + "). Publish to other relays as well, and do not keep your only copy of anything here."})
 	out = append(out, qa{"Does deleting work?", "Yes, while you can write here. Deletion requests (NIP-09) and expiration times (NIP-40) are honoured, a deleted event stops costing you at once, and the relay does not take it back. A deletion request is a write like any other, so send it before your balance runs out."})
 	out = append(out, qa{"Who can see my private messages?", "Their content is encrypted by your client, so the relay cannot read it. Gift-wrapped messages (NIP-17) are handed only to the key they are addressed to, after it has signed in with NIP-42, so other people cannot see who gets messages here, when or how many. Old-style direct messages (NIP-04) show the sender and the recipient to anyone, here as on every relay."})
@@ -365,6 +377,11 @@ func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, v view) {
+	s.renderFor(w, name, v, "public, max-age=300") // prices move with the BTC price, every 10 minutes at most
+}
+
+// renderFor renders a page that browsers and proxies may keep as cache says.
+func (s *Server) renderFor(w http.ResponseWriter, name string, v view, cache string) {
 	var b bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&b, name, v); err != nil {
 		http.Error(w, "the page could not be rendered", http.StatusInternalServerError)
@@ -381,7 +398,7 @@ func (s *Server) render(w http.ResponseWriter, name string, v view) {
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src "+img+"; base-uri 'none'; frame-ancestors 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
-	h.Set("Cache-Control", "public, max-age=300") // prices move with the BTC price, every 10 minutes at most
+	h.Set("Cache-Control", cache)
 	w.Write(b.Bytes())
 }
 

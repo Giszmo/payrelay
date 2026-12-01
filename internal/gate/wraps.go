@@ -15,8 +15,8 @@ import (
 // refused AUTH (a non-member) still proves the key, so a member whose
 // balance ran out can read the messages kept here for it.
 //
-// Every way events leave the relay goes through hidden: stored queries in
-// wrapQuery and live ones in PreventBroadcast. A dropped event must not show
+// Every way events leave the relay goes through Gate.shows, which asks
+// hidden: stored queries in wrapQuery and live ones in PreventBroadcast. A dropped event must not show
 // in what is left either: a store that returned limit events of which some
 // were dropped would tell, by coming up short, that they exist. So forStore
 // first words the query so that the store returns no wraps of others, and
@@ -73,11 +73,11 @@ func hidden(c *conn, e nostr.Event) bool {
 	return true
 }
 
-// hide drops from src what c may not be sent.
-func hide(c *conn, src iter.Seq[nostr.Event]) iter.Seq[nostr.Event] {
+// only passes on the events of src that keep accepts.
+func only(src iter.Seq[nostr.Event], keep func(nostr.Event) bool) iter.Seq[nostr.Event] {
 	return func(yield func(nostr.Event) bool) {
 		for e := range src {
-			if !hidden(c, e) && !yield(e) {
+			if keep(e) && !yield(e) {
 				return
 			}
 		}

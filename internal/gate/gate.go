@@ -28,6 +28,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/khatru"
+	"fiatjaf.com/nostr/nip11"
 )
 
 type Config struct {
@@ -66,6 +67,9 @@ type Config struct {
 	ReadAge time.Duration
 	// JoinURL is quoted to non-members whose writes are refused.
 	JoinURL string
+	// Views serves the read-only per-tier addresses /tier1 and /tier2
+	// (views.go).
+	Views bool
 	// TrustedProxies are peer IPs whose right-most X-Forwarded-For entry is
 	// taken as the client IP. From anyone else the header is ignored: it is
 	// client-controlled, and trusting it lets a client get any IP banned.
@@ -85,6 +89,7 @@ func DefaultConfig() Config {
 		StrikesMax:      20,
 		T1MessageSize:   32_000_000,
 		ReadAge:         30 * 24 * time.Hour,
+		Views:           true,
 	}
 }
 
@@ -95,6 +100,7 @@ type conn struct {
 	refused  atomic.Bool                  // its AUTH was refused: a non-member key
 	net      net.Conn
 	ip       string
+	view     *Tier // set on a per-tier address: only events by keys of this tier, read-only
 	admitted atomic.Bool
 	tier     atomic.Int32 // the admitted member's Tier
 	stranger atomic.Bool  // counted in strangerConns
@@ -150,6 +156,8 @@ type Gate struct {
 	Invite func(pk nostr.PubKey) string
 
 	Stats Stats
+
+	tierKeys atomic.Pointer[tierKeys] // TierKeys' answer, kept for a few seconds
 
 	baseLimit int64 // the relay's MaxMessageSize
 	// stored is the store's own query, unmetered and outside the stranger
@@ -235,7 +243,7 @@ func (g *Gate) Install(rl *khatru.Relay) {
 	}
 	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, e nostr.Event) bool {
 		c := g.byWS(ws)
-		if hidden(c, e) {
+		if !g.shows(c, e) {
 			return true
 		}
 		if g.Meter != nil {
@@ -271,6 +279,15 @@ func (g *Gate) Install(rl *khatru.Relay) {
 		}
 	}
 	rl.AllowDeleting = allowDeleting
+	if g.cfg.Views {
+		prev := rl.OverwriteRelayInformation
+		rl.OverwriteRelayInformation = func(ctx context.Context, r *http.Request, info nip11.RelayInformationDocument) nip11.RelayInformationDocument {
+			if prev != nil {
+				info = prev(ctx, r, info)
+			}
+			return viewInfo(r, info)
+		}
+	}
 	if q := rl.QueryStored; q != nil {
 		g.stored = q
 		rl.QueryStored = g.wrapQuery(q)
@@ -283,6 +300,9 @@ func (g *Gate) Install(rl *khatru.Relay) {
 // hijacks so the gate can close it: khatru's WebSocket has no public Close.
 func (g *Gate) Handler(rl *khatru.Relay) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if g.cfg.Views {
+			r = viewRequest(r)
+		}
 		rl.ServeHTTP(hijackRecorder{w, r, &g.hijacked}, r)
 	})
 }
@@ -478,7 +498,7 @@ func (g *Gate) drop(c *conn) {
 
 func (g *Gate) onConnect(ctx context.Context) {
 	ws := khatru.GetConnection(ctx)
-	c := &conn{ws: ws, ip: g.ipOf(ws.Request), at: time.Now()}
+	c := &conn{ws: ws, ip: g.ipOf(ws.Request), at: time.Now(), view: viewOf(ws.Request)}
 	if h, ok := g.hijacked.LoadAndDelete(ws.Request); ok {
 		c.net = h.(hijacked).conn
 	}
@@ -500,7 +520,9 @@ func (g *Gate) onConnect(ctx context.Context) {
 		}
 	})
 	g.conns.Store(ws, c)
-	khatru.RequestAuth(ctx)
+	if c.view == nil {
+		khatru.RequestAuth(ctx)
+	}
 }
 
 // askAuth refuses a non-member's message under strain without closing at
@@ -625,6 +647,11 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 		if msg := refuseWraps(c, f); msg != "" {
 			return true, msg
 		}
+		if c.view != nil {
+			if msg := g.refuseView(*c.view, f); msg != "" {
+				return true, msg
+			}
+		}
 		return false, ""
 	}
 	if f.Search != "" {
@@ -640,6 +667,11 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 	// that takes, and not against the AUTH timer
 	if msg := refuseWraps(c, f); msg != "" {
 		return true, msg
+	}
+	if c.view != nil {
+		if msg := g.refuseView(*c.view, f); msg != "" {
+			return true, msg
+		}
 	}
 	if c.admitted.Load() {
 		return false, "" // AUTH won the race: serve it as the member it is
@@ -689,6 +721,9 @@ func (g *Gate) takeSlot(c *conn) (bool, string) {
 // outside the stranger query budget in wrapQuery.
 func (g *Gate) onCount(ctx context.Context, f nostr.Filter) (bool, string) {
 	c := g.get(ctx)
+	if c != nil && c.view != nil {
+		return true, viewCountMsg // the store counts without showing whose events they are
+	}
 	if c != nil && c.admitted.Load() {
 		if msg := refuseWrapCount(c, f); msg != "" {
 			return true, msg
@@ -720,6 +755,10 @@ func (g *Gate) onEvent(ctx context.Context, e nostr.Event) (bool, string) {
 	c := g.get(ctx)
 	if c == nil {
 		return true, "error: unknown connection"
+	}
+	if c.view != nil {
+		g.Stats.WriteRefused.Add(1)
+		return true, viewWriteMsg
 	}
 	if c.admitted.Load() {
 		if deleted(ctx, g.stored, e) {
@@ -812,17 +851,26 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 		// what a deletion request names: allowDeleting decides that, and it
 		// must see a gift wrap its author deletes over a member's connection
 		internal := khatru.IsInternalCall(ctx)
+		keep := func(e nostr.Event) bool { return g.shows(c, e) }
 		shown := func(src iter.Seq[nostr.Event]) iter.Seq[nostr.Event] {
 			if internal {
 				return src
 			}
-			return hide(c, src)
+			return only(src, keep)
 		}
 		refill := false
 		if !internal {
 			f, refill = forStore(c, f)
+			if c.view != nil {
+				var some, sift bool
+				if f, some, sift = g.forView(*c.view, f); !some {
+					return func(func(nostr.Event) bool) {} // no author it could match is of this tier
+				}
+				// where the store could not be asked for the tier's authors,
+				// what it returns is sifted, and refilled up to the limit
+				refill = refill || sift
+			}
 		}
-		keep := func(e nostr.Event) bool { return !hidden(c, e) }
 		if c.admitted.Load() {
 			pk := c.pk.Load()
 			t2wait := Tier(c.tier.Load()) == T2 && g.load.Strained()
@@ -928,6 +976,13 @@ func (h hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		h.m.Store(h.r, hijacked{nc, time.Now()})
 	}
 	return nc, rw, err
+}
+
+// Pages runs f against q in pages of size, newest first, for callers
+// outside the gate that read more than the store gives in one query; see
+// pages.
+func Pages(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], ctx context.Context, f nostr.Filter, size, maxScan int) iter.Seq[nostr.Event] {
+	return pages(q, ctx, f, size, nil, maxScan)
 }
 
 // pages runs f in pages of size against q, newest first, until f's limit or

@@ -120,6 +120,21 @@ func (ix *Index) set(id nostr.ID, pk nostr.PubKey, at time.Time) error {
 	})
 }
 
+// Payer is the key that pays, or paid, for id, if the index knows it.
+func (ix *Index) Payer(id nostr.ID) (nostr.PubKey, bool) {
+	var pk nostr.PubKey
+	found := false
+	ix.env.View(func(txn *lmdb.Txn) error {
+		if v, err := txn.Get(ix.dbi, id[:]); err == nil {
+			var p payer
+			p, found = decodePayer(v)
+			pk = p.pk
+		}
+		return nil
+	})
+	return pk, found
+}
+
 // Take removes id's payer and returns it if the payer is billed for id: a
 // free event relieves nobody, since its payer no longer pays for it.
 func (ix *Index) Take(id nostr.ID) (nostr.PubKey, bool) {
