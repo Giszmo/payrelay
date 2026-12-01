@@ -26,6 +26,8 @@ var (
 	total   = flag.Int("n", 20000, "events per flooding key")
 	conns   = flag.Int("conns", 2, "connections per flooding key")
 	size    = flag.Int("size", 200, "content bytes per flood event")
+	kind    = flag.Int("kind", 1, "kind of the events, the probe's too")
+	expire  = flag.Duration("expire", 0, "give every event a NIP-40 expiration this far ahead, so a test on a live relay cleans up after itself (0: none)")
 	every   = flag.Duration("every", 100*time.Millisecond, "pause between the probe's notes")
 	calm    = flag.Duration("calm", 2*time.Second, "probe alone for this long before the flood")
 	hangup  = flag.Bool("hangup", false, "close each flooding connection once everything is sent, without waiting for the OKs, then count what was stored: compare it with the ledger's stored_bytes to see whether all of it is billed")
@@ -112,7 +114,10 @@ func (cl *client) count(filter map[string]any) int {
 }
 
 func note(sk nostr.SecretKey, i, size int) nostr.Event {
-	e := nostr.Event{Kind: 1, CreatedAt: nostr.Now(), Content: fmt.Sprintf("%d %s", i, strings.Repeat("x", size))}
+	e := nostr.Event{Kind: nostr.Kind(*kind), CreatedAt: nostr.Now(), Content: fmt.Sprintf("%d %s", i, strings.Repeat("x", size))}
+	if *expire > 0 {
+		e.Tags = nostr.Tags{{"expiration", fmt.Sprint(time.Now().Add(*expire).Unix())}}
+	}
 	e.Sign(sk)
 	return e
 }
@@ -262,14 +267,14 @@ func main() {
 		}
 		// until the relay has stored what it will: the count stands still
 		for last, same := -1, 0; same < 4; time.Sleep(500 * time.Millisecond) {
-			n := cl.count(map[string]any{"kinds": []int{1}, "authors": authors})
+			n := cl.count(map[string]any{"kinds": []int{*kind}, "authors": authors})
 			if n == last {
 				same++
 			} else {
 				last, same = n, 0
 			}
 		}
-		fmt.Printf("hung up after sending %d keys x %d events of %d bytes: %d stored\n", len(keys), *total, 330+len(batches[0][0].Content), cl.count(map[string]any{"kinds": []int{1}, "authors": authors}))
+		fmt.Printf("hung up after sending %d keys x %d events of %d bytes: %d stored\n", len(keys), *total, 330+len(batches[0][0].Content), cl.count(map[string]any{"kinds": []int{*kind}, "authors": authors}))
 		return
 	}
 	fmt.Printf("flood: %d keys x %d events over %d connections each: %d acked, %d refused in %v = %.0f events/s\n",
