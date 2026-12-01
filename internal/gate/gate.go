@@ -106,6 +106,9 @@ type conn struct {
 	pending  atomic.Int32 // filters accepted by onRead whose listener is not added yet
 	timer    *time.Timer
 	at       time.Time // connected
+
+	provedMu sync.Mutex
+	proved   []nostr.PubKey // keys that signed a valid AUTH here, members or not
 }
 
 type keyTier struct {
@@ -231,8 +234,12 @@ func (g *Gate) Install(rl *khatru.Relay) {
 		g.bill(g.get(ctx), e)
 	}
 	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, e nostr.Event) bool {
+		c := g.byWS(ws)
+		if hidden(c, e) {
+			return true
+		}
 		if g.Meter != nil {
-			if c := g.byWS(ws); c != nil && c.admitted.Load() {
+			if c != nil && c.admitted.Load() {
 				if pk := c.pk.Load(); pk != nil {
 					g.Meter.Served(*pk, EventSize(e))
 				}
@@ -367,6 +374,32 @@ func (g *Gate) Unfunded(unpaid map[nostr.PubKey]bool) int {
 		if p := c.pk.Load(); p != nil && unpaid[*p] && c.admitted.Load() && !c.closed.Load() && g.members.Tier(*p) == T3 {
 			g.close(c)
 			n++
+		}
+		return true
+	})
+	return n
+}
+
+// Readmit closes the connections whose AUTH was refused for a key that is a
+// member by now: it paid, or a payer began to follow it, while it was
+// connected. The refusal stands for the life of a connection, since a client
+// told restricted does not AUTH again, so without this a key that just paid
+// would stay shut out until its client happened to reconnect. The client's
+// reconnect gets a fresh challenge and its AUTH is accepted. Call it after a
+// payment and after the member lists reload.
+func (g *Gate) Readmit() int {
+	n := 0
+	g.conns.Range(func(_, v any) bool {
+		c := v.(*conn)
+		if !c.refused.Load() || c.admitted.Load() || c.closed.Load() {
+			return true
+		}
+		for _, pk := range c.provedKeys() {
+			if g.members.Tier(pk) != T3 {
+				g.close(c)
+				n++
+				break
+			}
 		}
 		return true
 	})
@@ -549,6 +582,7 @@ func (g *Gate) rejectAuth(ctx context.Context, pk nostr.PubKey) (bool, string) {
 	t := g.members.Tier(pk)
 	if c := g.get(ctx); c != nil {
 		c.authTier.Store(&keyTier{pk, t})
+		c.prove(pk) // khatru checked the signature: the key is proved, member or not
 	}
 	if t != T3 {
 		return false, ""
@@ -586,6 +620,9 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 	c := g.get(ctx)
 	if c == nil {
 		return true, "error: unknown connection"
+	}
+	if msg := refuseWraps(c, f); msg != "" {
+		return true, msg
 	}
 	if c.admitted.Load() {
 		return false, ""
@@ -644,9 +681,12 @@ func (g *Gate) takeSlot(c *conn) (bool, string) {
 
 // onCount serves members only: a count walks the whole index for its filter,
 // outside the stranger query budget in wrapQuery.
-func (g *Gate) onCount(ctx context.Context, _ nostr.Filter) (bool, string) {
+func (g *Gate) onCount(ctx context.Context, f nostr.Filter) (bool, string) {
 	c := g.get(ctx)
 	if c != nil && c.admitted.Load() {
+		if msg := refuseWrapCount(c, f); msg != "" {
+			return true, msg
+		}
 		return false, ""
 	}
 	if c != nil && g.load.Strained() {
@@ -762,12 +802,21 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 			}
 			return func(func(nostr.Event) bool) {} // already disconnected
 		}
+		// what c may not be sent is left out, except when khatru looks up
+		// what a deletion request names: allowDeleting decides that, and it
+		// must see a gift wrap its author deletes over a member's connection
+		shown := func(src iter.Seq[nostr.Event]) iter.Seq[nostr.Event] {
+			if khatru.IsInternalCall(ctx) {
+				return src
+			}
+			return hide(c, src)
+		}
 		if c.admitted.Load() {
 			pk := c.pk.Load()
 			t2wait := Tier(c.tier.Load()) == T2 && g.load.Strained()
 			paged := g.cfg.PageSize > 0 && f.IDs == nil && (f.Limit < 0 || f.Limit > g.cfg.PageSize)
 			if g.Meter == nil && !t2wait && !paged {
-				return q(ctx, f)
+				return shown(q(ctx, f))
 			}
 			return func(yield func(nostr.Event) bool) {
 				if t2wait {
@@ -795,7 +844,9 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 				if paged {
 					src = pages(q, ctx, f, g.cfg.PageSize)
 				}
-				for evt := range src {
+				// left out here, after paging: pages counts what the store
+				// returns to know when it has run out
+				for evt := range shown(src) {
 					t := time.Now()
 					ok := yield(evt)
 					handed += time.Since(t)
@@ -818,7 +869,7 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 				return // busy: the stranger gets EOSE with nothing
 			}
 			defer g.strangerQ.release()
-			for evt := range q(ctx, f) {
+			for evt := range shown(q(ctx, f)) {
 				if c.closed.Load() || !yield(evt) {
 					return // shed mid-query
 				}

@@ -340,6 +340,7 @@ func main() {
 					return ""
 				}
 				book.Paid = func(pk nostr.PubKey, sats int64) {
+					g.Readmit() // the payer's client may be connected and refused: let it in now
 					nt.Send(pk, *relayName+": payment received", fmt.Sprintf("%s received your payment of %d sats. Thank you.", *relayName, sats))
 				}
 				if err := book.Load(); err != nil {
@@ -469,6 +470,10 @@ func main() {
 				case <-hup:
 				}
 				reload()
+				// keys a payer began to follow are members from here on
+				if n := g.Readmit(); n > 0 {
+					log.Printf("members: closed %d connections refused before their key became a member, to let them back in", n)
+				}
 			}
 		}()
 		go func() {

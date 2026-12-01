@@ -39,7 +39,7 @@ echo "<64 hex chars>" > relay.sk   # the relay's own key: signs DMs to members a
 ./relay -addr 127.0.0.1:7447 -name relay.example -public-url https://relay.example \
   -relay-key relay.sk -admin-npub npub1... \
   -lightning phoenixd -phoenixd-password-file phoenixd.pw
-./trust -every 1h          # who sponsors whom, from payers' follow lists, in a second process
+./trust -every 2m          # who sponsors whom, from payers' follow lists, in a second process
 ```
 
 Put TLS in front (Caddy, nginx) and pass `-trusted-proxies <proxy IP>` so bans
@@ -101,7 +101,7 @@ State lives in the working directory (paths are flags):
 | `notify.json` | relay | how each member wants to be told (contains email addresses) |
 | `capacity.json` | relay | closed-signups state |
 | `lane.json` | relay | stranger notes of the last 7 days: who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
-| `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | who sponsors whom, and the T1/T2 member file a relay without billing goes by; the relay reloads them every minute and on SIGHUP. The home page tells members that a first top-up or a new follow counts within about an hour, so run the trust job at least hourly |
+| `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | who sponsors whom, and the T1/T2 member file a relay without billing goes by; the relay reloads them every minute and on SIGHUP. The home page tells members that a first top-up or a new follow counts within a few minutes, so run the trust job every 2 minutes: with the relay's reload that is 3 to 4 minutes at worst |
 
 - **Upgrading a ledger from before sponsor pools**: old accounts load with
   their whole balance and no pool, so they sponsor nobody until their next
@@ -143,6 +143,14 @@ State lives in the working directory (paths are flags):
   over 512 kB are handled at once relay-wide; further ones wait.
 - A non-member's AUTH is answered `OK false` and followed by a `NOTIFY` with
   an invoice and the pay link. Amethyst shows that as a payable dialog.
+  When that key pays, or a payer begins to follow it, the relay closes the
+  refused connection, and the client's reconnect is let in.
+- Gift wraps (kind 1059) are served only to the key a `p` tag names, after
+  that key's AUTH on the connection (NIP-17). A refused AUTH counts too, so a
+  member whose balance ran out still reads its messages. A filter for kind
+  1059 alone hears `auth-required:` before AUTH and `restricted:` unless its
+  `#p` is the authenticated key; any other filter is served with other
+  keys' wraps left out, and COUNT does not count them.
 - A filter without `limit` gets 500 events. Members may send any larger limit
   or `-1` for everything; it is paged from the store and billed.
 
