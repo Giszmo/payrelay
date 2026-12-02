@@ -2,6 +2,11 @@
 
 A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
 
+It runs as **Mammut** at [mammut.nostr.info](https://mammut.nostr.info)
+(relay address `wss://mammut.nostr.info`).
+
+[![The Mammut home page](docs/img/home.png)](https://mammut.nostr.info)
+
 - **T1** members prepay a balance in sats and are billed for what they use.
 - **T2** are the follows of paying members. Half of every payment goes to the
   payer's sponsor pool instead of its balance, and everyone the payer follows
@@ -82,6 +87,10 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
   page. Both are rendered on the server, so search engines and link
   previews see the prices, and come with canonical URLs, Open Graph and
   FAQ markup, `/robots.txt` and `/sitemap.xml`.
+
+| [The pay page](https://mammut.nostr.info/pay) | [Who writes here, by tier](https://mammut.nostr.info/tiers) |
+| --- | --- |
+| [![The pay page with prices and the estimate button](docs/img/pay.png)](https://mammut.nostr.info/pay) | [![The tiers page](docs/img/tiers.png)](https://mammut.nostr.info/tiers) |
 
 ## Run it
 
