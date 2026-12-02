@@ -137,6 +137,25 @@ func (ix *Index) Payer(id nostr.ID) (nostr.PubKey, bool) {
 	return pk, found
 }
 
+// Each calls fn for every event the index has a payer for; free says that
+// the payer is not billed for it now. It is for checking the books and
+// holds a read transaction throughout, so fn should be quick.
+func (ix *Index) Each(fn func(id nostr.ID, pk nostr.PubKey, free bool)) error {
+	return ix.env.View(func(txn *lmdb.Txn) error {
+		cur, err := txn.OpenCursor(ix.dbi)
+		if err != nil {
+			return err
+		}
+		defer cur.Close()
+		for k, v, err := cur.Get(nil, nil, lmdb.First); err == nil; k, v, err = cur.Get(nil, nil, lmdb.Next) {
+			if p, ok := decodePayer(v); ok && len(k) == 32 {
+				fn(nostr.ID(k), p.pk, p.free)
+			}
+		}
+		return nil
+	})
+}
+
 // Take removes id's payer and returns it if the payer is billed for id: a
 // free event relieves nobody, since its payer no longer pays for it.
 func (ix *Index) Take(id nostr.ID) (pk nostr.PubKey, billed bool) {
