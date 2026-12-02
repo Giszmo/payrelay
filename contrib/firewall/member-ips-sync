@@ -13,6 +13,7 @@ is forgotten without this script.
 """
 import ipaddress
 import os
+import stat
 import subprocess
 import sys
 
@@ -21,10 +22,15 @@ MAX = 20000  # entries per set; the relay has far fewer members connected
 
 def read(path):
     v4, v6 = set(), set()
+    # the relay's user owns the path: no symlink to another file, no pipe to wait on
     try:
-        lines = open(path, encoding="ascii", errors="replace").read(4 << 20).splitlines()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return [], []
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            sys.exit(f"{path} is not a regular file")
+        lines = f.read(4 << 20).decode("ascii", errors="replace").splitlines()
     for line in lines:
         try:
             net = ipaddress.ip_network(line.strip(), strict=True)

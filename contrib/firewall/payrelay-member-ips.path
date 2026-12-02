@@ -6,9 +6,6 @@ Description=payrelay: member addresses changed
 [Path]
 PathChanged=/var/lib/payrelay/member-ips.txt
 Unit=payrelay-member-ips.service
-# a burst of changes is one reload a second at most
-TriggerLimitIntervalSec=1
-TriggerLimitBurst=1
 
 [Install]
 WantedBy=multi-user.target
