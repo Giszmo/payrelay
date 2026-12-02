@@ -49,6 +49,8 @@ type Server struct {
 	Pools func(pk nostr.PubKey) (p trust.Pool, checked time.Time, ok bool)
 	// Public, when set, holds the members' public-read settings.
 	Public *gate.Public
+	// Estimates, when set, answers what a key's public activity would cost.
+	Estimates *Estimator
 
 	mu     sync.Mutex
 	polled map[string]time.Time   // hash -> the last lookup a page caused
@@ -128,6 +130,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/notify", s.setNotify)
 	if s.Public != nil {
 		mux.HandleFunc("PUT /api/public-reads", s.setPublic)
+	}
+	if s.Estimates != nil {
+		mux.HandleFunc("GET /api/estimate/{key}", s.estimate)
 	}
 	if s.Fake != nil {
 		mux.HandleFunc("POST /api/fake/settle/{hash}", func(w http.ResponseWriter, r *http.Request) {

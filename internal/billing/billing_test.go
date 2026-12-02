@@ -633,3 +633,29 @@ func TestFreeReads(t *testing.T) {
 		t.Fatalf("free serving: %d", n)
 	}
 }
+
+// a guess for a key whose inflow is a measured member's comes out as that
+// member, and between and beyond them along the line through them
+func TestGuessFollowsTheMeasuredProfiles(t *testing.T) {
+	for _, pr := range Profiles() {
+		g := Guess(pr.StoredBytes, pr.Usage.Served/Refetch)
+		if d := g.Usage.Served - pr.Usage.Served; d < -Refetch || d > 0 {
+			t.Errorf("%s: served %d, want %d", pr.Name, g.Usage.Served, pr.Usage.Served)
+		}
+		if q := float64(g.Usage.Queries) / float64(pr.Usage.Queries); q < 0.999 || q > 1.001 || g.StoredBytes != pr.StoredBytes {
+			t.Errorf("%s: %+v, want %+v", pr.Name, g, pr)
+		}
+	}
+	p := Profiles()
+	if g := Guess(0, 0); g.Usage != (Usage{}) {
+		t.Errorf("nothing: %+v", g.Usage)
+	}
+	half := Guess(0, p[0].Usage.Served/Refetch/2)
+	if half.Usage.Queries < p[0].Usage.Queries/2-1 || half.Usage.Queries > p[0].Usage.Queries/2+1 || half.Usage.Conns < p[0].Usage.Conns/2-1 {
+		t.Errorf("half a median member: %+v", half.Usage)
+	}
+	big := Guess(0, 2*p[2].Usage.Served/Refetch)
+	if big.Usage.Queries <= p[2].Usage.Queries || big.Usage.Conns <= p[2].Usage.Conns || big.Usage.Work <= p[2].Usage.Work {
+		t.Errorf("twice the heaviest: %+v", big.Usage)
+	}
+}

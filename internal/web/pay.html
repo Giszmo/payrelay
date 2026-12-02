@@ -25,6 +25,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
 .full img { flex: none; width: 3.5rem; height: 3.5rem; }
 .full h3 { font: 400 1.5rem/1.15 var(--display); }
 .col .full p { margin: .25rem 0 0; }
+#estOut p { margin: .8rem 0 0; }
 .radio label { display: flex; gap: .6rem; align-items: center; font-weight: 400; margin: .4rem 0; }
 </style>
 </head>
@@ -57,6 +58,10 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
   <div class="row">
     <div><label for="key">Your npub</label><input id="key" type="text" placeholder="npub1…" autocomplete="off" spellcheck="false"></div>
     <button class="plain" id="usekey" type="button" hidden>Use my extension</button>
+  </div>
+  <div id="est" hidden>
+    <button class="plain" id="estBtn" type="button" style="margin-top:.8rem">Estimate my cost</button>
+    <div id="estOut" role="status"></div>
   </div>
   <label for="sats">Amount in sats</label>
   <input id="sats" type="number" min="{{.Sheet.Min}}" step="1" value="{{.Sheet.Default}}">
@@ -131,6 +136,36 @@ async function loadPrices() {
   $('sats').min = prices.min_sats;
   if (prices.max_sats) $('sats').max = prices.max_sats;
   if (!prices.email) $('emailOpt').hidden = true;
+  $('est').hidden = !prices.estimate || !prices.btc_usd;
+}
+
+{{template "estjs"}}
+// estimate asks what the npub in the field did in public over the last
+// months and says what that would cost here.
+async function estimate() {
+  const say = (lines, cls) => { $('estOut').innerHTML = ''; lines.forEach((t, i) => { const p = document.createElement('p'); p.textContent = t; if (cls) p.className = cls; if (!cls && i === 0) p.style.color = 'var(--ink)'; $('estOut').append(p); }); };
+  const key = $('key').value.trim();
+  if (!key) { say(['Enter your npub first.'], 'err'); return; }
+  $('estBtn').disabled = true;
+  say(['Reading what this npub did in public over the last three months. This takes a few seconds.']);
+  try {
+    const r = await fetch('/api/estimate/' + encodeURIComponent(key));
+    const e = await r.json();
+    if (!r.ok) { say([e.error], 'err'); return; }
+    const lines = estimateLines(e, fmt);
+    if (lines.length > 1) {
+      const sats = Number($('sats').value) || 0;
+      const own = sats - Math.floor(sats * SHARE);
+      let head = `About ${fmt(e.month_sats, e.month_sats < 10 ? 1 : 0)} sats of balance a month.`;
+      if (e.month_sats > 0 && own > 0) {
+        const days = own / e.month_sats * 30;
+        head += ` A top-up of ${fmt(sats, 0)} sats puts ${fmt(own, 0)} on the balance, which would last about ${days >= 730 ? fmt(days / 365, 0) + ' years' : days >= 60 ? fmt(days / 30, 0) + ' months' : fmt(days, 0) + ' days'}.`;
+      }
+      lines.unshift(head);
+    }
+    say(lines);
+  } catch { say(['The estimate could not be fetched. Try again in a moment.'], 'err'); }
+  finally { $('estBtn').disabled = false; }
 }
 
 async function getInvoice() {
@@ -300,6 +335,7 @@ document.querySelectorAll('input[name=m]').forEach(el => el.addEventListener('ch
   $('emailBox').hidden = document.querySelector('input[name=m]:checked').value !== 'email';
 }));
 $('payBtn').onclick = getInvoice;
+$('estBtn').onclick = estimate;
 $('signin').onclick = signin;
 $('saveNotify').onclick = saveNotify;
 $('savePublic').onclick = savePublic;

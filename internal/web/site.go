@@ -93,6 +93,9 @@ type sheet struct {
 	// balance; MaxDraw of the pool is the most one follow may draw.
 	Share   float64 `json:"sponsor_share"`
 	MaxDraw float64 `json:"sponsor_max_draw"`
+	// Estimate: /api/estimate/<key> answers what a key's public activity
+	// would cost.
+	Estimate bool `json:"estimate"`
 }
 
 func (s *Server) sheet() sheet {
@@ -109,20 +112,21 @@ func (s *Server) sheet() sheet {
 		ex = append(ex, example{pr.Name, float64(pr.StoredBytes) / 1e6, float64(pr.Usage.Served) / 1e6, pr.Usage.Queries, round(p.MonthSats(pr, btc), 1)})
 	}
 	return sheet{
-		Relay:   s.Name,
-		BTCUSD:  btc,
-		MBMonth: round(sats(p.StoredMBMonth), 4),
-		GB:      round(sats(p.ServedGB), 4),
-		CPUSec:  round(sats(p.CoreHour/3600), 6),
-		QueryMS: float64(p.QueryCPU) / float64(time.Millisecond),
-		ConnMS:  float64(p.ConnCPU) / float64(time.Millisecond),
-		Default: s.Default,
-		Min:     s.Book.MinSats,
-		Max:     s.Book.MaxSats,
-		Ex:      ex,
-		Email:   s.Email,
-		Share:   s.Ledger.Share,
-		MaxDraw: s.Ledger.MaxDraw,
+		Relay:    s.Name,
+		BTCUSD:   btc,
+		MBMonth:  round(sats(p.StoredMBMonth), 4),
+		GB:       round(sats(p.ServedGB), 4),
+		CPUSec:   round(sats(p.CoreHour/3600), 6),
+		QueryMS:  float64(p.QueryCPU) / float64(time.Millisecond),
+		ConnMS:   float64(p.ConnCPU) / float64(time.Millisecond),
+		Default:  s.Default,
+		Min:      s.Book.MinSats,
+		Max:      s.Book.MaxSats,
+		Ex:       ex,
+		Email:    s.Email,
+		Share:    s.Ledger.Share,
+		MaxDraw:  s.Ledger.MaxDraw,
+		Estimate: s.Estimates != nil,
 	}
 }
 

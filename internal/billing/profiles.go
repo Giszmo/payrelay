@@ -22,6 +22,29 @@ func Profiles() []Profile {
 	}
 }
 
+// Refetch is how many times over a member is assumed to download what
+// reaches it: several devices, and clients that fetch the same events again.
+const Refetch = 3
+
+// Guess is a month of use for a key that keeps stored bytes here and whose
+// follows and mentions come to inflow bytes a month: it downloads Refetch
+// times the inflow, and its queries, their store time and its connections
+// follow the downloads along the measured Profiles, as nobody knows those
+// about their own use.
+func Guess(stored, inflow int64) Profile {
+	served := inflow * Refetch
+	pts := append([]Profile{{}}, Profiles()...)
+	i := 1
+	for i < len(pts)-1 && served > pts[i].Usage.Served {
+		i++
+	}
+	lo, hi := pts[i-1].Usage, pts[i].Usage
+	at := float64(served-lo.Served) / float64(hi.Served-lo.Served) // past the last profile: along its slope
+	mix := func(a, b int64) int64 { return max(int64(float64(a)+at*float64(b-a)), 0) }
+	return Profile{Name: "estimate", StoredBytes: stored, Usage: Usage{
+		Served: served, Queries: mix(lo.Queries, hi.Queries), Work: time.Duration(mix(int64(lo.Work), int64(hi.Work))), Conns: mix(lo.Conns, hi.Conns)}}
+}
+
 // MonthSats is what p costs over Period at btcUSD.
 func (p Prices) MonthSats(pr Profile, btcUSD float64) float64 {
 	return p.Msat(pr.Usage, pr.StoredBytes, Period, btcUSD) / 1000

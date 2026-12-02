@@ -39,6 +39,12 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
 .presets button { font: inherit; color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: 99px; padding: .25rem .8rem; cursor: pointer; }
 .presets button[aria-pressed=true] { background: var(--ink); color: var(--snow); border-color: var(--ink); }
 .note { color: var(--slate); font-size: .95rem; margin: 1.25rem 0 0; }
+.mine div { display: flex; gap: .5rem; margin-top: .35rem; }
+.mine input { flex: 1; min-width: 0; padding: .55rem .7rem; font: inherit; color: inherit; background: var(--snow); border: 1px solid var(--line); border-radius: .5rem; }
+.mine button { font: 600 1rem/1.2 var(--body); color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: .5rem; padding: .55rem .9rem; cursor: pointer; }
+.mine button[disabled] { opacity: .6; cursor: progress; }
+#estFound p { color: var(--slate); font-size: .95rem; margin: .8rem 0 0; }
+#estFound p.err { color: var(--err); }
 .sheets table + table { margin-top: 2.25rem; }
 
 .steps { list-style: none; counter-reset: step; margin: 2rem 0 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2.5rem; }
@@ -134,6 +140,11 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
         <label for="dl">Downloaded a month <output id="dlOut"></output></label>
         <input type="range" id="dl" min="0" max="2000" step="1">
         <p class="presets">Examples: <button type="button" data-i="0">median</button> <button type="button" data-i="1">heavy</button> <button type="button" data-i="2">heaviest</button></p>
+        <form class="mine" id="estMine" hidden>
+          <label for="estKey">Or from what you do on Nostr</label>
+          <div><input id="estKey" type="text" placeholder="npub1…" autocomplete="off" spellcheck="false"><button type="submit" id="estGo">Estimate</button></div>
+        </form>
+        <div id="estFound" role="status"></div>
       </div>
       <p class="note">The estimate adds the query work we assume comes with that much downloading. A text note is about half a kilobyte, so 1 MB holds roughly 2,000 of them.</p>
     </div>
@@ -179,6 +190,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
 const P = {{.Sheet}};
 const $ = (id) => document.getElementById(id);
 const fmt = (n, d = 0) => Number(n).toLocaleString('en-US', { maximumFractionDigits: d });
+{{template "estjs"}}
 
 $('copy').onclick = async () => {
   try { await navigator.clipboard.writeText($('relay').textContent); $('copy').textContent = 'Copied'; }
@@ -202,14 +214,15 @@ if (P.btc_usd && $('estControls')) {
   const span = (days) => days >= 730 ? unit(days / 365, 'year', 'years') : days >= 60 ? unit(days / 30, 'month', 'months')
     : days >= 2 ? unit(days, 'day', 'days') : unit(days * 24, 'hour', 'hours');
   const own = P.default_topup_sats - Math.floor(P.default_topup_sats * P.sponsor_share);
-  const show = () => {
-    const st = +$('st').value, dl = +$('dl').value;
+  // exact: what an estimate found, where the sliders' steps are too coarse for it
+  const show = (exact) => {
+    const st = exact ? exact.st : +$('st').value, dl = exact ? exact.dl : +$('dl').value;
     const sats = st * P.sats_per_mb_month + dl / 1000 * P.sats_per_gb_served + work(dl);
-    $('stOut').textContent = fmt(st, 1) + ' MB';
-    $('dlOut').textContent = fmt(dl) + ' MB';
-    $('estSats').textContent = fmt(sats);
-    $('estSub').textContent = sats >= 1
-      ? `About $${(sats / 1e8 * P.btc_usd).toFixed(2)}. A top-up of ${fmt(P.default_topup_sats)} sats puts ${fmt(own)} on your balance, which lasts about ${span(own / sats * 30)}.`
+    $('stOut').textContent = fmt(st, st < 1 ? 2 : 1) + ' MB';
+    $('dlOut').textContent = fmt(dl, dl < 10 ? 1 : 0) + ' MB';
+    $('estSats').textContent = fmt(sats, sats < 10 ? 1 : 0);
+    $('estSub').textContent = sats >= 0.05
+      ? `${sats / 1e8 * P.btc_usd >= 0.01 ? 'About $' + (sats / 1e8 * P.btc_usd).toFixed(2) : 'Less than a cent'}. A top-up of ${fmt(P.default_topup_sats)} sats puts ${fmt(own)} on your balance, which lasts about ${span(own / sats * 30)}.`
       : 'Next to nothing.';
     document.querySelectorAll('.presets button').forEach(b => {
       const e = P.examples[b.dataset.i];
@@ -220,10 +233,36 @@ if (P.btc_usd && $('estControls')) {
     const e = P.examples[b.dataset.i];
     $('st').value = e.stored_mb; $('dl').value = e.served_mb; show();
   });
-  $('st').oninput = $('dl').oninput = show;
+  $('st').oninput = $('dl').oninput = () => { $('estFound').textContent = ''; show(); };
+  document.querySelectorAll('.presets button').forEach(b => b.addEventListener('click', () => { $('estFound').textContent = ''; }));
   $('st').value = P.examples[0].stored_mb; $('dl').value = P.examples[0].served_mb;
   $('estControls').hidden = false;
   show();
+  // an estimate from the npub's own public activity: the sliders take what
+  // was found, so the number is made the same way as for the examples
+  if (P.estimate) {
+    $('estMine').hidden = false;
+    $('estMine').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const key = $('estKey').value.trim();
+      if (!key) return;
+      const say = (lines, err) => { $('estFound').innerHTML = ''; lines.forEach(t => { const p = document.createElement('p'); p.textContent = t; if (err) p.className = 'err'; $('estFound').append(p); }); };
+      $('estGo').disabled = true;
+      say(['Reading what this npub did in public over the last three months. This takes a few seconds.']);
+      try {
+        const r = await fetch('/api/estimate/' + encodeURIComponent(key));
+        const e = await r.json();
+        if (!r.ok) { say([e.error], true); return; }
+        for (const [id, v] of [['st', e.stored_mb], ['dl', e.download_mb_month]]) {
+          if (v > +$(id).max) $(id).max = Math.ceil(v);
+          $(id).value = v;
+        }
+        show({ st: e.stored_mb, dl: e.download_mb_month });
+        say(estimateLines(e, fmt));
+      } catch { say(['The estimate could not be fetched. Try again in a moment.'], true); }
+      finally { $('estGo').disabled = false; }
+    };
+  }
 }
 </script>
 </body>

@@ -68,6 +68,15 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
 
 - Members prepay over lightning on the relay's `/pay` page or straight from
   the invitation, and pay for what they use: see [PRICING.md](PRICING.md).
+- **An estimate from a visitor's own npub.** The home and pay pages take
+  an npub and say what its public activity would cost here
+  (`/api/estimate/<npub>`): the events it published in the last 90 days,
+  kept stored, and three times what the keys it follows publish and what
+  tags it, downloaded. The follows are measured on a sample of 25, and
+  what was not read to its end is scaled from the time the read part
+  covers. A lookup is some thirty queries to a public relay, so answers
+  are kept for six hours and fresh lookups are limited per minute, in all
+  and per address.
 - The relay serves its own website: a home page at `/` that explains the
   tiers and shows the live prices in sats with an estimator, and the pay
   page. Both are rendered on the server, so search engines and link
@@ -132,6 +141,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-public-reads` | `public-reads.json` | members' settings for paid public reads and what was spent of each day's budget; `""` turns them off |
 | `-public-ip-share`, `-public-max-day-sats` | 0.05, 100000 | the share of a member's daily budget one address may use, and the largest budget a member may set |
 | `-public-queries`, `-public-conns`, `-public-conns-per-ip`, `-public-idle` | a quarter of the cores, 2000, 20, 10m | paid queries running at once; connections that read on members' budgets without a stranger slot, in all and per address; how long one keeps its place without a paid read |
+| `-estimate-relays`, `-estimates-per-minute` | relay.primal.net, nos.lol, relay.damus.io; 10 | public relays the "estimate" on the home and pay pages reads a key's last 90 days from (the first that answers, so an aggregator first), and how many fresh lookups a minute; `""` offers no estimate |
 | `-member-ips`, `-member-ips-keep` | off, 10m | file of the addresses members are signed in from, for the firewall: see Operations |
 | `-trusted-proxies` | | the edge proxy's IPs |
 

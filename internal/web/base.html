@@ -85,6 +85,29 @@ caption { text-align: left; color: var(--slate); padding-bottom: .4rem; }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 {{end}}
 
+{{define "estjs"}}
+// estimateLines words what /api/estimate/<key> found: where the number
+// comes from, and what it leaves out.
+function estimateLines(e, fmt) {
+  if (!e.events && !e.follows && !e.mentions_mb_month) {
+    return ['We found nothing public for this npub on ' + e.relay + ', so there is nothing to estimate from. The examples are the better guide.'];
+  }
+  var mb = function (v) { return (v < 0.1 && v > 0 ? fmt(v, 3) : fmt(v, 1)) + ' MB'; };
+  var sats = function (v) { return (v < 10 ? fmt(v, 1) : fmt(v, 0)) + ' sats'; };
+  var own = 'In the last ' + e.days + ' days this npub published ' + fmt(e.events, 0) + (e.events === 1 ? ' event' : ' events') + ', ' + mb(e.published_mb)
+    + (e.published_scaled ? ' (more than we read, so scaled up from the newest)' : '') + '. Kept here that costs ' + sats(e.storage_sats)
+    + ' a month, and every further month of publishing like this adds ' + sats(e.growth_sats_month) + ' to the monthly bill. Older events you bring along cost the same per MB.';
+  var feed = e.follows
+    ? 'It follows ' + fmt(e.follows, 0) + (e.follows === 1 ? ' key' : ' keys') + ', which publish about ' + mb(e.feed_mb_month) + ' a month'
+      + (e.sampled < e.follows ? ' (measured on ' + e.sampled + ' of them)' : '') + '.'
+    : 'We found no follow list for it, so no feed to download.';
+  feed += ' Notes, reactions, zaps and messages that tag it come to ' + mb(e.mentions_mb_month) + (e.mentions_more ? ' or more' : '') + ' a month.'
+    + ' We assume you download all of that ' + e.refetch + ' times over, with several devices and clients that fetch things again: '
+    + mb(e.download_mb_month) + ', which is ' + sats(e.download_sats) + ', plus ' + sats(e.work_sats) + ' for the queries and connections that come with it.';
+  return [own, feed, 'This is read from public data on ' + e.relay + '. Private messages you publish, and whatever that relay does not have, are not in it.'];
+}
+{{end}}
+
 {{define "shelf"}}<svg class="shelf" viewBox="0 0 1200 80" preserveAspectRatio="none" aria-hidden="true" focusable="false"><path class="rim" d="M0 80V30l62-12 58 20 84-26 70 22 96-18 78 30 104-24 86 16 92-28 98 26 84-14 96 24 90-30 102 22v72z"/><path class="ice" d="M0 80V52l48-10 76 18 66-30 92 26 70-12 104 30 82-34 96 22 88-20 90 28 100-26 78 18 96-24 114 20v42z"/></svg>{{end}}
 
 {{define "foot"}}<footer class="foot">

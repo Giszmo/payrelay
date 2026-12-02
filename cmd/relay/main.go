@@ -35,6 +35,7 @@ import (
 
 	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/capacity"
+	"github.com/Giszmo/payrelay/internal/estimate"
 	"github.com/Giszmo/payrelay/internal/gate"
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/pay"
@@ -151,6 +152,8 @@ func main() {
 	flag.Float64Var(&capCfg.Level, "capacity-cpu", capCfg.Level, "CPU share that counts as capacity when strangers are already shed")
 	flag.DurationVar(&capCfg.Window, "capacity-window", capCfg.Window, "how long members must hold the relay at -capacity-cpu")
 	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
+	estRelays := flag.String("estimate-relays", "wss://relay.primal.net,wss://nos.lol,wss://relay.damus.io", "public relays the pages' cost estimate reads a key's activity from, the first that answers; an aggregator first (\"\": no estimate is offered)")
+	estPerMinute := flag.Int("estimates-per-minute", 10, "cost estimates looked up per minute; each is some thirty queries to -estimate-relays. Answers are kept for six hours")
 	memberIPs := flag.String("member-ips", "", "file kept up to date with the addresses members are signed in from, or were until -member-ips-keep ago, one per line (IPv6 as its /64): for a firewall that lets those open more connections than strangers. Members pay for each connection (\"\": not written)")
 	memberIPsKeep := flag.Duration("member-ips-keep", 10*time.Minute, "how long an address stays in -member-ips after its last member connection")
 	proxies := flag.String("trusted-proxies", "", "comma-separated peer IPs whose X-Forwarded-For is trusted (the edge proxy)")
@@ -451,6 +454,11 @@ func main() {
 					site.Pools = (&trust.PoolsFile{Path: *poolsPath}).Get
 				}
 				site.Public = g.Public
+				if *estRelays != "" {
+					src := estimate.Source{Relays: strings.Split(*estRelays, ","), Pool: nostr.NewPool(),
+						Local: func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 3000) }}
+					site.Estimates = &web.Estimator{Lookup: src.Estimate, ClientIP: g.ClientIP, PerMinute: *estPerMinute}
+				}
 				site.Tiers = &web.Tiers{Tier: members.Tier, Keys: g.TierKeys, Payer: px.Payer, Started: time.Now(),
 					Query: func(_ context.Context, f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) },
 					Count: func(f nostr.Filter) int { n, _ := db.CountEvents(f); return int(n) }}

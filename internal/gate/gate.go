@@ -475,6 +475,10 @@ func (g *Gate) rejectConnection(r *http.Request) bool {
 	return false
 }
 
+// ClientIP is the address a request comes from, for whatever else counts
+// by address next to the relay.
+func (g *Gate) ClientIP(r *http.Request) string { return g.ipOf(r) }
+
 // ipOf is the peer address, or the right-most X-Forwarded-For entry when the
 // peer is a trusted proxy (the entry that proxy appended).
 func (g *Gate) ipOf(r *http.Request) string {
