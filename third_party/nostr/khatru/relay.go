@@ -213,8 +213,13 @@ func (rl *Relay) UseEventstore(store eventstore.Store, maxQueryLimit int) {
 		return store.DeleteEvent(id)
 	}
 
-	// only when using the eventstore we automatically set up the expiration manager
-	rl.StartExpirationManager(func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
+	// only when using the eventstore we automatically set up the expiration manager.
+	// A store that can walk all its events lets the manager find every one that expires.
+	var scanAll func() iter.Seq[nostr.Event]
+	if all, ok := store.(interface{ All() iter.Seq[nostr.Event] }); ok {
+		scanAll = all.All
+	}
+	rl.startExpirationManager(func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event] {
 		return rl.QueryStored(ctx, filter)
 	}, func(ctx context.Context, id nostr.ID) error {
 		return rl.DeleteEvent(ctx, id)
@@ -222,10 +227,7 @@ func (rl *Relay) UseEventstore(store eventstore.Store, maxQueryLimit int) {
 		if rl.OnEventDeleted != nil {
 			rl.OnEventDeleted(ctx, evt)
 		}
-	})
-	if all, ok := store.(interface{ All() iter.Seq[nostr.Event] }); ok {
-		rl.expirationManager.scanAll = all.All
-	}
+	}, scanAll)
 }
 
 func (rl *Relay) getBaseURL(r *http.Request) string {

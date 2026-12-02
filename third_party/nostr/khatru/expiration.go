@@ -168,12 +168,24 @@ func (rl *Relay) StartExpirationManager(
 	deleteEvent func(ctx context.Context, id nostr.ID) error,
 	onDeleteCallback func(ctx context.Context, evt nostr.Event),
 ) {
+	rl.startExpirationManager(queryStored, deleteEvent, onDeleteCallback, nil)
+}
+
+// startExpirationManager is StartExpirationManager with a way to walk every
+// stored event for the scan at the start (see initialScan), or nil.
+func (rl *Relay) startExpirationManager(
+	queryStored func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event],
+	deleteEvent func(ctx context.Context, id nostr.ID) error,
+	onDeleteCallback func(ctx context.Context, evt nostr.Event),
+	scanAll func() iter.Seq[nostr.Event],
+) {
 	rl.expirationManager = &expirationManager{
 		events: make(expiringEventHeap, 0),
 
 		queryStored:    queryStored,
 		deleteEvent:    deleteEvent,
 		deleteCallback: onDeleteCallback,
+		scanAll:        scanAll,
 
 		interval: time.Hour,
 		kill:     make(chan struct{}),

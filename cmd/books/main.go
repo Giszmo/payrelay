@@ -194,8 +194,13 @@ func run(db *lmdb.LMDBBackend, px *payers.Index, ledgerPath string, fix bool, ou
 			return err
 		}
 	}
-	for _, id := range gone {
-		px.Take(id)
+	// in one transaction: one sync of the disk, not one per entry
+	ops := make([]payers.Op, len(gone))
+	for i, id := range gone {
+		ops[i] = payers.Op{ID: id, Gone: true}
+	}
+	if err := px.Apply(ops); err != nil {
+		return err
 	}
 	fmt.Fprintf(out, "FIXED accounts_corrected=%d bytes_taken_off=%d index_entries_dropped=%d\n", changed, totOver, len(gone))
 	return nil
