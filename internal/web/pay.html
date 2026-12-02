@@ -158,8 +158,8 @@ async function estimate() {
       const own = sats - Math.floor(sats * SHARE);
       let head = `About ${fmt(e.month_sats, e.month_sats < 10 ? 1 : 0)} sats of balance a month.`;
       if (e.month_sats > 0 && own > 0) {
-        const days = own / e.month_sats * 30;
-        head += ` A top-up of ${fmt(sats, 0)} sats puts ${fmt(own, 0)} on the balance, which would last about ${days >= 730 ? fmt(days / 365, 0) + ' years' : days >= 60 ? fmt(days / 30, 0) + ' months' : fmt(days, 0) + ' days'}.`;
+        const days = estimateDays(own, e.month_sats, e.growth_sats_month);
+        head += ` A top-up of ${fmt(sats, 0)} sats puts ${fmt(own, 0)} on the balance, which would last about ${days >= 730 ? fmt(days / 365, 0) + ' years' : days >= 60 ? fmt(days / 30, 0) + ' months' : fmt(days, 0) + ' days'}${e.growth_sats_month > 0 ? ' if you keep publishing like this' : ''}.`;
       }
       lines.unshift(head);
     }

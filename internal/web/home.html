@@ -222,7 +222,7 @@ if (P.btc_usd && $('estControls')) {
     $('dlOut').textContent = fmt(dl, dl < 10 ? 1 : 0) + ' MB';
     $('estSats').textContent = fmt(sats, sats < 10 ? 1 : 0);
     $('estSub').textContent = sats >= 0.05
-      ? `${sats / 1e8 * P.btc_usd >= 0.01 ? 'About $' + (sats / 1e8 * P.btc_usd).toFixed(2) : 'Less than a cent'}. A top-up of ${fmt(P.default_topup_sats)} sats puts ${fmt(own)} on your balance, which lasts about ${span(own / sats * 30)}.`
+      ? `${sats / 1e8 * P.btc_usd >= 0.01 ? 'About $' + (sats / 1e8 * P.btc_usd).toFixed(2) : 'Less than a cent'}. A top-up of ${fmt(P.default_topup_sats)} sats puts ${fmt(own)} on your balance, which lasts about ${span(estimateDays(own, sats, exact ? exact.growth : 0))}${exact && exact.growth > 0 ? ' if you keep publishing like this' : ''}.`
       : 'Next to nothing.';
     document.querySelectorAll('.presets button').forEach(b => {
       const e = P.examples[b.dataset.i];
@@ -257,7 +257,7 @@ if (P.btc_usd && $('estControls')) {
           if (v > +$(id).max) $(id).max = Math.ceil(v);
           $(id).value = v;
         }
-        show({ st: e.stored_mb, dl: e.download_mb_month });
+        show({ st: e.stored_mb, dl: e.download_mb_month, growth: e.growth_sats_month });
         say(estimateLines(e, fmt));
       } catch { say(['The estimate could not be fetched. Try again in a moment.'], true); }
       finally { $('estGo').disabled = false; }

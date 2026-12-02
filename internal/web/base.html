@@ -86,6 +86,13 @@ caption { text-align: left; color: var(--slate); padding-bottom: .4rem; }
 {{end}}
 
 {{define "estjs"}}
+// estimateDays is how long a balance lasts a key whose month costs sats now
+// and growth more with every month it goes on publishing: the events it
+// keeps add up, so the bill does not stay what it is.
+function estimateDays(balance, sats, growth) {
+  if (growth > 0) return (Math.sqrt(sats * sats + 2 * growth * balance) - sats) / growth * 30;
+  return sats > 0 ? balance / sats * 30 : Infinity;
+}
 // estimateLines words what /api/estimate/<key> found: where the number
 // comes from, and what it leaves out.
 function estimateLines(e, fmt) {
