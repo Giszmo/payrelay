@@ -124,6 +124,7 @@ State lives in the working directory (paths are flags):
 | `capacity.json` | relay | closed-signups state |
 | `lane.json` | relay | stranger notes of the last day (`-lane-keep`): who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
 | `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | who sponsors whom, and the T1/T2 member file a relay without billing goes by; the relay reloads them every minute and on SIGHUP. The home page tells members that a first top-up or a new follow counts within a few minutes, so run the trust job every 2 minutes: with the relay's reload that is 3 to 4 minutes at worst |
+| `pools.json` | trust job | what it found for each payer's sponsor pool: whether there is a follow list, how many keys it sponsors and how many entries are no public key. The pay page says so after a payment and in the account, so a list that sponsors nobody does not go unnoticed |
 
 - **Upgrading a ledger from before sponsor pools**: old accounts load with
   their whole balance and no pool, so they sponsor nobody until their next

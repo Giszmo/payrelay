@@ -253,3 +253,36 @@ func TestInviteFloodDoesNotStarveThePayPage(t *testing.T) {
 		t.Fatalf("pay page after an invite flood: %v", err)
 	}
 }
+
+// The pay page asks when a credit was saved, to tell whether the trust job
+// has seen the payer since. A restart must not forget it.
+func TestCreditRemembersWhoAndWhen(t *testing.T) {
+	b, f, _ := newBook(t)
+	pk := nostr.GetPublicKey(nostr.Generate())
+	inv, err := b.Invoice(context.Background(), pk, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := b.Credit(inv.Hash); ok {
+		t.Fatal("an unpaid invoice has a credit")
+	}
+	if _, _, ok := b.Credit("nothing"); ok {
+		t.Fatal("an unknown invoice has a credit")
+	}
+	before := time.Now()
+	f.Settle(inv.Hash)
+	if paid, err := b.Settle(context.Background(), inv.Hash); !paid || err != nil {
+		t.Fatalf("settle: %v %v", paid, err)
+	}
+	who, at, ok := b.Credit(inv.Hash)
+	if !ok || who != pk || at.Before(before) || at.After(time.Now()) {
+		t.Fatalf("credit: %v %v %v", who.Hex()[:8], at, ok)
+	}
+	again := &Book{Backend: f, Ledger: b.Ledger, Path: b.Path, Expiry: time.Hour}
+	if err := again.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if who, at2, ok := again.Credit(inv.Hash); !ok || who != pk || !at2.Equal(at) {
+		t.Fatalf("after a restart: %v %v, want %v", at2, ok, at)
+	}
+}

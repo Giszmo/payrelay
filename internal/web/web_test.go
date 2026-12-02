@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/pay"
+	"github.com/Giszmo/payrelay/internal/trust"
 )
 
 func newServer(t *testing.T) (*httptest.Server, *billing.Ledger, *pay.Book) {
@@ -230,5 +233,95 @@ func TestQRFillsItsImage(t *testing.T) {
 	}
 	if maxX < w*3/4 {
 		t.Errorf("the code ends at x=%d of %d", maxX, w)
+	}
+}
+
+// The pay page tells a payer whom the sponsor pool is open to, once the
+// trust job has read the payer's follow list after the payment.
+func TestPaidInvoiceAndAccountSayWhomThePoolSponsors(t *testing.T) {
+	srv, l, b, s := newSite(t)
+	sk := nostr.Generate()
+	pk := nostr.GetPublicKey(sk)
+	var found trust.Pool
+	var checked time.Time
+	known := false
+	var mu sync.Mutex
+	set := func(p trust.Pool, at time.Time, ok bool) {
+		mu.Lock()
+		found, checked, known = p, at, ok
+		mu.Unlock()
+	}
+	s.Pools = func(k nostr.PubKey) (trust.Pool, time.Time, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return found, checked, known && k == pk
+	}
+	status := func(hash string) map[string]any {
+		req, _ := http.NewRequest("GET", srv.URL+"/api/invoice/"+hash, nil)
+		_, st := do(t, req)
+		return st
+	}
+	asked := 0
+	account := func() map[string]any {
+		asked++ // a signed request is taken once, so no two may be the same
+		code, a := do(t, signed(t, sk, "GET", srv.URL+"/api/account", nil, func(e *nostr.Event) {
+			e.Tags = append(e.Tags, nostr.Tag{"nonce", strconv.Itoa(asked)})
+		}))
+		if code != 200 {
+			t.Fatalf("account: %d %v", code, a)
+		}
+		return a
+	}
+	if a := account(); a["pool"] != nil {
+		t.Fatalf("a key without a pool is told about one: %v", a["pool"])
+	}
+	body, _ := json.Marshal(map[string]any{"pubkey": pk.Hex(), "sats": 2000})
+	req, _ := http.NewRequest("POST", srv.URL+"/api/invoice", bytes.NewReader(body))
+	_, inv := do(t, req)
+	hash := inv["hash"].(string)
+	if st := status(hash); st["paid"] != false || st["pool"] != nil {
+		t.Fatalf("unpaid: %v", st)
+	}
+	// the job's last run was before the payment: it has not seen this payer
+	set(trust.Pool{List: true, Sponsored: 9}, time.Now().Add(-time.Second), true)
+	if !s.Fake.Settle(hash) {
+		t.Fatal("settle")
+	}
+	if paid, err := b.Settle(t.Context(), hash); !paid || err != nil {
+		t.Fatalf("settle: %v %v", paid, err)
+	}
+	if a, _ := l.Account(pk); a.Pool != 1_000_000 {
+		t.Fatalf("pool %d", a.Pool)
+	}
+	want := func(got any, checked, list bool, sponsored, invalid float64) {
+		t.Helper()
+		p, _ := got.(map[string]any)
+		if p == nil || p["checked"] != checked || p["list"] != list || p["sponsored"] != sponsored || p["invalid"] != invalid {
+			t.Fatalf("pool %v, want checked=%v list=%v sponsored=%v invalid=%v", got, checked, list, sponsored, invalid)
+		}
+	}
+	want(status(hash)["pool"], false, false, 0, 0)
+	// the account asks what the job knows, whenever it learned it
+	want(account()["pool"], true, true, 9, 0)
+	// a run after the payment found three keys and two entries that are none
+	set(trust.Pool{List: true, Entries: 5, Invalid: 2, Sponsored: 3}, time.Now().Add(time.Second), true)
+	want(status(hash)["pool"], true, true, 3, 2)
+	want(account()["pool"], true, true, 3, 2)
+	// or no list at all
+	set(trust.Pool{}, time.Now().Add(time.Second), true)
+	want(status(hash)["pool"], true, false, 0, 0)
+	// a payer the job's report does not have yet
+	set(trust.Pool{}, time.Now().Add(time.Second), false)
+	want(status(hash)["pool"], false, false, 0, 0)
+	want(account()["pool"], false, false, 0, 0)
+	// without sponsoring, or without the job's report, nothing is said
+	l.Share = 0
+	if st := status(hash); st["paid"] != true || st["pool"] != nil {
+		t.Fatalf("no sponsor share: %v", st)
+	}
+	l.Share = 0.5
+	s.Pools = nil
+	if st, a := status(hash), account(); st["pool"] != nil || a["pool"] != nil {
+		t.Fatalf("no report: %v %v", st["pool"], a["pool"])
 	}
 }

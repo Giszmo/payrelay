@@ -25,6 +25,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/pay"
+	"github.com/Giszmo/payrelay/internal/trust"
 )
 
 type Server struct {
@@ -42,6 +43,9 @@ type Server struct {
 	Site      Site
 	// Tiers, when set, feeds the /tiers page.
 	Tiers *Tiers
+	// Pools, when set, gives what the trust job found for a payer's sponsor
+	// pool and when it last looked; ok is false for a key it did not cover.
+	Pools func(pk nostr.PubKey) (p trust.Pool, checked time.Time, ok bool)
 
 	mu     sync.Mutex
 	polled map[string]time.Time   // hash -> the last lookup a page caused
@@ -227,7 +231,42 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		paid, _ = s.Book.Settle(ctx, hash) // a page polling is the quickest path to a credit
 		cancel()
 	}
-	writeJSON(w, map[string]any{"paid": paid, "expires": inv.Expires})
+	out := map[string]any{"paid": paid, "expires": inv.Expires}
+	if paid {
+		if pk, at, ok := s.Book.Credit(hash); ok {
+			if p := s.pool(pk, at); p != nil {
+				out["pool"] = p
+			}
+		}
+	}
+	writeJSON(w, out)
+}
+
+// poolInfo is what the page says about whom a sponsor pool is open to.
+type poolInfo struct {
+	// Checked: the trust job has looked at the key's follow list since. The
+	// rest means nothing before that.
+	Checked   bool `json:"checked"`
+	List      bool `json:"list"`      // it found a follow list
+	Sponsored int  `json:"sponsored"` // keys the pool is open to
+	Invalid   int  `json:"invalid"`   // entries of the list that are no public key
+}
+
+// pool describes pk's sponsor pool as the trust job last saw it, for a
+// payment credited at since (zero: whatever it knows). nil when there is
+// nothing to say: no sponsoring, or a key without a pool.
+func (s *Server) pool(pk nostr.PubKey, since time.Time) *poolInfo {
+	if s.Pools == nil || s.Ledger.Share <= 0 {
+		return nil
+	}
+	if a, _ := s.Ledger.Account(pk); a.Pool <= 0 {
+		return nil // nothing in it: the job does not read this key's list
+	}
+	p, checked, ok := s.Pools(pk)
+	if !ok || checked.Before(since) {
+		return &poolInfo{}
+	}
+	return &poolInfo{Checked: true, List: p.List, Sponsored: p.Sponsored, Invalid: p.Invalid}
 }
 
 func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
@@ -262,7 +301,7 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	if math.IsInf(days, 1) {
 		days = -1 // no spend this week
 	}
-	writeJSON(w, map[string]any{
+	out := map[string]any{
 		"pubkey":        pk.Hex(),
 		"tier":          s.Ledger.Tier(pk).String(),
 		"balance_sats":  float64(a.Balance) / 1000,
@@ -272,7 +311,11 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 		"days_left":     round(days, 1),
 		"notify":        s.Notifier.Get(pk),
 		"email_offered": s.Email,
-	})
+	}
+	if p := s.pool(pk, time.Time{}); p != nil {
+		out["pool"] = p
+	}
+	writeJSON(w, out)
 }
 
 func (s *Server) setNotify(w http.ResponseWriter, r *http.Request) {

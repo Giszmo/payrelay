@@ -72,6 +72,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
     <p><a id="walletLink" href="#">Open in wallet</a> or <a href="#" id="copy">copy the invoice</a></p>
     <p class="bolt" id="bolt"></p>
     <p id="payState" role="status">Waiting for payment…</p>
+    <p id="poolState" role="status"></p>
   </div>
 
   <h2>Your account</h2>
@@ -79,6 +80,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
   <button id="signin" type="button" class="plain">Sign in</button>
   <div class="box" id="acct" hidden>
     <table id="acctTable"></table>
+    <p id="acctPool" style="margin-top:.8rem" hidden></p>
     <h2>Notifications</h2>
     <p>Nostr has no reliable direct message, so tell us how to reach you when your balance runs low or runs out.</p>
     <div class="radio" id="methods">
@@ -139,11 +141,13 @@ async function getInvoice() {
   $('walletLink').href = 'lightning:' + j.bolt11;
   $('payState').textContent = 'Waiting for payment…';
   $('payState').className = '';
+  $('poolState').textContent = '';
   clearInterval(pollTimer);
   pollTimer = setInterval(async () => {
     const s = await (await fetch('/api/invoice/' + j.hash)).json();
     if (s.paid) {
       clearInterval(pollTimer);
+      watchPool(j.hash, s.pool);
       const pool = j.sats * SHARE; // the relay rounds to millisats, and evens out an overdrawn balance first
       $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + (window.nostr ? ' Sign in below to choose how we tell you when it runs low.' : '');
       $('payState').className = 'ok';
@@ -153,6 +157,32 @@ async function getInvoice() {
       $('payState').textContent = 'This invoice expired. Get a new one.';
     }
   }, 2000);
+}
+
+// poolText says whom a sponsor pool is open to, from what the relay's follow
+// list job found (pool in /api/invoice/<hash> and /api/account). A list of
+// secret keys, or none, sponsors nobody, and only this line says so.
+function poolText(p) {
+  if (!p) return '';
+  if (!p.checked) return 'Follow lists are read every few minutes. This line will then say whom the sponsor pool is open to.';
+  if (!p.list) return 'No follow list (kind 3) was found for this npub, here or on the public relays we ask, so the sponsor pool sponsors nobody yet. It does not expire, and it starts working when a list shows up.';
+  const bad = !p.invalid ? '' : ' ' + (p.invalid === 1 ? 'One entry in the follow list is not a valid public key and sponsors' : fmt(p.invalid, 0) + ' entries in the follow list are not valid public keys and sponsor') + ' nobody. A follow list holds public keys (npub), never secret ones.';
+  if (!p.sponsored) return 'The follow list names nobody the sponsor pool could be open to.' + bad;
+  return 'The sponsor pool is open to ' + (p.sponsored === 1 ? 'the one key' : 'the ' + fmt(p.sponsored, 0) + ' keys') + ' this npub follows.' + bad;
+}
+
+// watchPool shows poolText under a paid invoice. The job looks at a new
+// payer's follow list on its next run, so the line is asked for again until
+// it found one, for ten minutes at most: a new member may publish its list
+// only now.
+function watchPool(hash, p) {
+  const show = (p) => { $('poolState').textContent = poolText(p); return !p || (p.checked && p.list); };
+  if (show(p)) return;
+  const until = Date.now() + 10 * 60 * 1000;
+  const t = pollTimer = setInterval(async () => {
+    const s = await (await fetch('/api/invoice/' + hash)).json();
+    if (show(s.pool) || Date.now() > until) clearInterval(t);
+  }, 10000);
 }
 
 // npub is a hex public key as its npub: what the field asks for and what people
@@ -204,6 +234,8 @@ async function signin() {
     ['Sponsor pool', fmt(a.pool_sats, 0) + ' sats left for the people you follow'],
     ['Spent, last 30 days', fmt(a.spent_30d, 1) + ' sats'], ['Stored', fmt(a.stored_mb, 2) + ' MB'],
   ].filter(([k]) => k !== 'Sponsor pool' || a.pool_sats > 0 || SHARE > 0).map(([k, v]) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`).join('');
+  $('acctPool').textContent = poolText(a.pool);
+  $('acctPool').hidden = !a.pool;
   const m = a.notify.method || 'none';
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
   $('email').value = a.notify.email || '';

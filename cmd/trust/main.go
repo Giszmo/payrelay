@@ -26,6 +26,7 @@ func main() {
 		relays     = flag.String("relays", "wss://purplepag.es,wss://relay.damus.io,wss://relay.primal.net,wss://nos.lol", "public relays to fetch follow lists from ('' to skip)")
 		allowPath  = flag.String("allow", "allow.txt", "member file to write")
 		sponsors   = flag.String("sponsors", "sponsors.json", "who sponsors whom, to write")
+		poolsPath  = flag.String("pools", "pools.json", "what was found for each payer's sponsor pool, to write: the pay page tells the payer ('' to skip)")
 		listsPath  = flag.String("lists", "follow-lists.json", "follow lists kept between runs")
 		blackPath  = flag.String("blacklist", "blacklist.txt", "keys that neither sponsor nor get sponsored (the relay's blacklist, read only)")
 		every      = flag.Duration("every", 0, "run again after this long (0: once)")
@@ -53,7 +54,7 @@ func main() {
 		if _, err := black.Reload(); err != nil {
 			log.Printf("trust: %s: %v (keeping %d)", black.Path, err, black.Len())
 		}
-		if err := run(src, p, *ledgerPath, *listsPath, *allowPath, *sponsors); err != nil {
+		if err := run(src, p, *ledgerPath, *listsPath, *allowPath, *sponsors, *poolsPath); err != nil {
 			log.Printf("trust: %v", err)
 			if *every == 0 {
 				os.Exit(1)
@@ -66,7 +67,7 @@ func main() {
 	}
 }
 
-func run(src trust.Source, p trust.Params, ledgerPath, listsPath, allowPath, sponsorsPath string) error {
+func run(src trust.Source, p trust.Params, ledgerPath, listsPath, allowPath, sponsorsPath, poolsPath string) error {
 	t0 := time.Now()
 	ledger, err := trust.LoadLedger(ledgerPath)
 	if err != nil {
@@ -99,6 +100,17 @@ func run(src trust.Source, p trust.Params, ledgerPath, listsPath, allowPath, spo
 	}
 	if err := trust.WriteAtomic(allowPath, r.AllowFile()); err != nil {
 		return err
+	}
+	if poolsPath != "" {
+		// after the sponsors: the page should not announce keys the relay
+		// cannot have heard of yet
+		pj, err := trust.Report(t0, payers, lists, r).JSON()
+		if err != nil {
+			return err
+		}
+		if err := trust.WriteAtomic(poolsPath, pj); err != nil {
+			return err
+		}
 	}
 	t2 := 0
 	for _, t := range r.Tiers {

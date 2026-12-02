@@ -62,6 +62,9 @@ type entry struct {
 	Invoice  Invoice   `json:"invoice"`
 	Created  time.Time `json:"created"`
 	Credited bool      `json:"credited,omitempty"`
+	// At is when the credit was saved. Invoices credited before this field
+	// existed have none.
+	At time.Time `json:"credited_at,omitzero"`
 }
 
 // Book issues invoices and credits the ledger when they are paid. Every
@@ -273,6 +276,19 @@ func (b *Book) Status(hash string) (Invoice, bool, error) {
 	return e.Invoice, e.Credited, nil
 }
 
+// Credit reports the key a credited invoice went to and when its credit
+// was saved; ok is false for an invoice that is unknown or not credited.
+func (b *Book) Credit(hash string) (pk nostr.PubKey, at time.Time, ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.entries[hash]
+	if e == nil || !e.Credited {
+		return pk, at, false
+	}
+	pk, err := nostr.PubKeyFromHex(e.Key)
+	return pk, e.At, err == nil
+}
+
 // Settle checks the invoice with the backend and credits it if it is paid
 // and not credited yet. The backend's word decides, never the caller's, so a
 // forged push or a replayed one changes nothing.
@@ -309,7 +325,7 @@ func (b *Book) Settle(ctx context.Context, hash string) (bool, error) {
 			return false, fmt.Errorf("saving the credit: %w", err) // retried by the next poll; the ledger will not credit twice
 		}
 	}
-	e.Credited = true
+	e.Credited, e.At = true, b.now()
 	b.appendLocked(e)
 	b.mu.Unlock()
 	if fresh {

@@ -57,22 +57,27 @@ type Result struct {
 	// draw on, sorted. A key with its own balance is listed too: it falls
 	// back on them when the balance runs out.
 	Sponsors map[nostr.PubKey][]nostr.PubKey `json:"sponsors"`
+	// Sponsored counts, for each payer with a pool, the keys its pool is
+	// open to: what Sponsors says, seen from the payer.
+	Sponsored map[nostr.PubKey]int `json:"-"`
 }
 
 // Compute decides the tiers. follows holds each payer's newest follow list;
 // keys missing from it sponsor nobody.
 func Compute(l Ledger, follows map[nostr.PubKey][]nostr.PubKey, p Params) Result {
-	r := Result{Tiers: map[nostr.PubKey]gate.Tier{}, Sponsors: map[nostr.PubKey][]nostr.PubKey{}}
+	r := Result{Tiers: map[nostr.PubKey]gate.Tier{}, Sponsors: map[nostr.PubKey][]nostr.PubKey{}, Sponsored: map[nostr.PubKey]int{}}
 	for pk, e := range l {
 		if e.Balance > 0 && !p.banned(pk) {
 			r.Tiers[pk] = gate.T1
 		}
 	}
 	for _, payer := range l.Sponsors() { // sorted, so the output does not depend on map order
+		r.Sponsored[payer] = 0
 		if p.banned(payer) {
 			continue
 		}
 		for _, f := range slices.DeleteFunc(distinct(follows[payer], payer), p.banned) {
+			r.Sponsored[payer]++
 			r.Sponsors[f] = append(r.Sponsors[f], payer)
 			if r.Tiers[f] != gate.T1 {
 				r.Tiers[f] = gate.T2

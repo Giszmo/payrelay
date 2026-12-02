@@ -39,6 +39,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/pay"
 	"github.com/Giszmo/payrelay/internal/payers"
+	"github.com/Giszmo/payrelay/internal/trust"
 	"github.com/Giszmo/payrelay/internal/web"
 )
 
@@ -88,6 +89,7 @@ func main() {
 		whiteFile   = flag.String("whitelist", "whitelist.txt", "hex pubkeys that are always members and never billed; the trust job never writes it; reloaded with the member file")
 		blackFile   = flag.String("blacklist", "blacklist.txt", "hex pubkeys that are never members and may not write, whatever they paid; reloaded with the member file")
 		sponsorPath = flag.String("sponsors", "sponsors.json", "who sponsors whom, from the trust job, reloaded with the member file")
+		poolsPath   = flag.String("pools", "pools.json", "what the trust job found for each payer's sponsor pool, which the pay page tells the payer (\"\": it says nothing)")
 		poolShare   = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
 		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
@@ -421,6 +423,9 @@ func main() {
 				}
 				site = &web.Server{Book: book, Ledger: ledger, Notifier: nt, BTCUSD: rate.USD, Name: *relayName,
 					Default: *topup, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL}
+				if *poolsPath != "" {
+					site.Pools = (&trust.PoolsFile{Path: *poolsPath}).Get
+				}
 				site.Tiers = &web.Tiers{Tier: members.Tier, Keys: g.TierKeys, Payer: px.Payer, Started: time.Now(),
 					Query: func(_ context.Context, f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) },
 					Count: func(f nostr.Filter) int { n, _ := db.CountEvents(f); return int(n) }}
