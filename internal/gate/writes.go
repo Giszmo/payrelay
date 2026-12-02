@@ -39,9 +39,10 @@ const (
 	opSave = iota
 	opReplace
 	opDelete
-	// opBill stores nothing: a member took over a stranger's note that the
-	// store has (see Lane.Claim). It queues with the writes because it is a
-	// change to the books like theirs.
+	// opBill stores nothing: a member took over a stranger's note (see
+	// Lane.Claim) and pays for it from now on, if the store still has it.
+	// It queues with the writes because it is a change to the books like
+	// theirs.
 	opBill
 )
 
@@ -108,7 +109,7 @@ func (g *Gate) turn(ctx context.Context) (key nostr.PubKey, c *conn, ok bool) {
 	return laneTurn, c, true
 }
 
-// bill charges pk, if not nil, for the event e that the store already has.
+// bill charges pk, if not nil, for the event e if the store has it.
 func (g *Gate) bill(pk *nostr.PubKey, e nostr.Event) {
 	if g.Meter == nil || pk == nil {
 		return
@@ -139,7 +140,10 @@ func (w *write) apply(tx eventstore.Tx) (err error) {
 			w.removed = []nostr.Event{gone}
 		}
 	case opBill:
-		w.stored = true
+		// only what is there: the note may have been deleted since the
+		// lane gave it away, and the upload that follows this stores it
+		// again and is billed for it then
+		w.stored, err = tx.HasEvent(w.e.ID)
 	}
 	return err
 }

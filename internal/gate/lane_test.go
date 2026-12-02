@@ -361,6 +361,56 @@ func TestBigEventIDAfterContent(t *testing.T) {
 	}
 }
 
+// A member republishes a stranger's note that the store lost meanwhile (it
+// was deleted, or it expired): the claim finds nothing to bill, the upload
+// stores the note again and is billed for it, once. The claim used to bill
+// without looking, and the member paid for the note twice.
+func TestClaimedNoteThatIsGoneIsBilledOnce(t *testing.T) {
+	e, l := laneEnv(t)
+	m := &perKey{}
+	e.gate.Meter = m
+	sk := nostr.Generate()
+	cl := e.dial()
+	cl.refusedAuth(sk)
+	ev := reply(sk, "nice post!", e.pTag())
+	if ok, msg := cl.publishEvent(ev); !ok {
+		t.Fatal(msg)
+	}
+	waitFor(t, "saved", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return len(l.notes) == 1 && l.notes[0].Saved })
+	if err := e.db.DeleteEvent(ev.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	mc := e.dial()
+	mc.auth(e.member)
+	if ok, msg := mc.publishEvent(ev); !ok {
+		t.Fatalf("member republish refused: %s", msg)
+	}
+	if !e.stored(ev.ID) {
+		t.Fatal("the note is not stored again")
+	}
+	if got := m.of(e.member); got != EventSize(ev) {
+		t.Fatalf("billed %d bytes for a note of %d", got, EventSize(ev))
+	}
+	if pk, ok := e.payer(ev.ID); !ok || pk != nostr.GetPublicKey(e.member) {
+		t.Fatal("payer not recorded")
+	}
+	// when its author deletes it, all of the bill is taken off again
+	sc := e.dial()
+	sc.auth(e.member) // a member's connection delivers the author's deletion request
+	mustPublish(t, sc, signed(sk, nostr.Event{Kind: 5, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"e", ev.ID.Hex()}}}))
+	if e.stored(ev.ID) {
+		t.Fatal("the note was not deleted")
+	}
+	del := 0
+	for d := range e.db.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{5}}, 2) {
+		del += EventSize(d)
+	}
+	if got := m.of(e.member); got != del {
+		t.Fatalf("after the note was deleted its claimer pays for %d bytes, want the %d of the deletion request it delivered", got, del)
+	}
+}
+
 // a member republishing a stranger's note claims it: billed to the member,
 // never swept
 func TestLaneNoteClaimedByMember(t *testing.T) {

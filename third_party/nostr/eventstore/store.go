@@ -45,6 +45,9 @@ type Tx interface {
 	// DeleteEvent is Store.DeleteEvent, and returns the event it deleted,
 	// if there was one.
 	DeleteEvent(nostr.ID) (deleted nostr.Event, found bool, err error)
+
+	// HasEvent tells whether the event is stored, as of this transaction.
+	HasEvent(nostr.ID) (bool, error)
 }
 
 // A Batcher is a Store that can take several writes in one transaction.

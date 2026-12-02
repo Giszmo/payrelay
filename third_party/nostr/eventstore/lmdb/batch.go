@@ -36,3 +36,11 @@ func (t batch) ReplaceEvent(evt nostr.Event) ([]nostr.Event, bool, error) {
 }
 
 func (t batch) DeleteEvent(id nostr.ID) (nostr.Event, bool, error) { return t.b.delete(t.txn, id) }
+
+func (t batch) HasEvent(id nostr.ID) (bool, error) {
+	_, err := t.txn.Get(t.b.indexId, id[0:8])
+	if lmdb.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}

@@ -56,6 +56,15 @@ func TestBatch(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, stored)
 
+		for _, id := range []nostr.ID{notes[4].ID, v2.ID} {
+			has, err := tx.HasEvent(id)
+			require.NoError(t, err)
+			require.True(t, has) // stored in this transaction
+		}
+		has, err := tx.HasEvent(v1.ID)
+		require.NoError(t, err)
+		require.False(t, has) // replaced in this transaction
+
 		gone, found, err := tx.DeleteEvent(notes[4].ID)
 		require.NoError(t, err)
 		require.True(t, found)
@@ -64,6 +73,9 @@ func TestBatch(t *testing.T) {
 		_, found, err = tx.DeleteEvent(notes[4].ID)
 		require.NoError(t, err)
 		require.False(t, found)
+		has, err = tx.HasEvent(notes[4].ID)
+		require.NoError(t, err)
+		require.False(t, has)
 		return nil
 	}))
 	for _, evt := range notes[:4] {
