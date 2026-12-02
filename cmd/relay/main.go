@@ -151,6 +151,8 @@ func main() {
 	flag.Float64Var(&capCfg.Level, "capacity-cpu", capCfg.Level, "CPU share that counts as capacity when strangers are already shed")
 	flag.DurationVar(&capCfg.Window, "capacity-window", capCfg.Window, "how long members must hold the relay at -capacity-cpu")
 	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
+	memberIPs := flag.String("member-ips", "", "file kept up to date with the addresses members are signed in from, or were until -member-ips-keep ago, one per line (IPv6 as its /64): for a firewall that lets those open more connections than strangers. Members pay for each connection (\"\": not written)")
+	memberIPsKeep := flag.Duration("member-ips-keep", 10*time.Minute, "how long an address stays in -member-ips after its last member connection")
 	proxies := flag.String("trusted-proxies", "", "comma-separated peer IPs whose X-Forwarded-For is trusted (the edge proxy)")
 	flag.Parse()
 	if u := *relayURL; u != "" && !strings.HasPrefix(u, "wss://") && !strings.HasPrefix(u, "ws://") {
@@ -560,6 +562,30 @@ func main() {
 				}
 			}
 		}()
+
+		if *memberIPs != "" {
+			go func() {
+				// written when it changes, and every few minutes anyway: the
+				// firewall forgets entries it is not told again
+				var last string
+				var at time.Time
+				for ; ; time.Sleep(5 * time.Second) {
+					list := strings.Join(g.MemberAddrs(time.Now(), *memberIPsKeep), "\n")
+					if list == last && time.Since(at) < 4*time.Minute {
+						continue
+					}
+					out := list
+					if out != "" {
+						out += "\n"
+					}
+					if err := billing.WriteAtomic(*memberIPs, []byte(out)); err != nil {
+						log.Printf("member-ips: %v", err)
+						continue
+					}
+					last, at = list, time.Now()
+				}
+			}()
+		}
 
 		hup := make(chan os.Signal, 1)
 		signal.Notify(hup, syscall.SIGHUP)

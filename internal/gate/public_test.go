@@ -46,9 +46,11 @@ func (e *env) dialFrom(ip string) *client {
 	}
 	e.t.Cleanup(func() { c.Close() })
 	cl := &client{t: e.t, c: c, url: e.url}
-	if msg := cl.read(); msg[0] != "AUTH" {
+	msg := cl.read()
+	if msg[0] != "AUTH" {
 		e.t.Fatalf("first message %v", msg)
 	}
+	cl.challenge = msg[1].(string)
 	return cl
 }
 

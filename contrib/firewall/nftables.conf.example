@@ -1,0 +1,45 @@
+#!/usr/sbin/nft -f
+# A firewall for a payrelay behind a TLS proxy on the same machine.
+#
+# New TLS connections are counted per address before anything is known about
+# who connects: a stranger's address gets 60 a minute after a burst of 120.
+# Members pay for every connection they open, so an address a member is
+# signed in from (the relay's -member-ips file, loaded by
+# payrelay-member-ips.service) gets ten times that. Whoever shares such an
+# address passes the firewall with it; the relay closes connections that do
+# not sign in.
+flush ruleset
+
+table inet filter {
+	# addresses to drop before TLS costs anything:
+	#   nft add element inet filter banned4 { 192.0.2.1 timeout 1h }
+	set banned4 { type ipv4_addr; flags timeout; }
+	set banned6 { type ipv6_addr; flags timeout; }
+	# where members are signed in from. An entry that is not loaded again is
+	# gone after 15 minutes; the relay writes its file every 4 minutes at least.
+	# members6 holds the network addresses of /64s.
+	set members4 { type ipv4_addr; flags timeout; timeout 15m; size 65535; }
+	set members6 { type ipv6_addr; flags timeout; timeout 15m; size 65535; }
+
+	chain input {
+		type filter hook input priority 0; policy drop;
+		iif lo accept
+		ct state established,related accept
+		ct state invalid drop
+		ip saddr @banned4 drop
+		ip6 saddr @banned6 drop
+		meta l4proto { icmp, ipv6-icmp } limit rate 20/second accept
+		tcp dport 22 ct state new accept
+		tcp dport 80 ct state new accept
+		tcp dport 443 ct state new ip saddr @members4 meter mtls4 { ip saddr timeout 2m limit rate over 600/minute burst 1200 packets } drop
+		tcp dport 443 ct state new ip saddr @members4 accept
+		tcp dport 443 ct state new ip6 saddr and ffff:ffff:ffff:ffff:: @members6 meter mtls6 { ip6 saddr and ffff:ffff:ffff:ffff:: timeout 2m limit rate over 600/minute burst 1200 packets } drop
+		tcp dport 443 ct state new ip6 saddr and ffff:ffff:ffff:ffff:: @members6 accept
+		tcp dport 443 ct state new meter tls4 { ip saddr timeout 2m limit rate over 60/minute burst 120 packets } drop
+		tcp dport 443 ct state new meter tls6 { ip6 saddr and ffff:ffff:ffff:ffff:: timeout 2m limit rate over 60/minute burst 120 packets } drop
+		tcp dport 443 ct state new accept
+		udp dport 443 accept
+	}
+	chain forward { type filter hook forward priority 0; policy drop; }
+	chain output { type filter hook output priority 0; policy accept; }
+}

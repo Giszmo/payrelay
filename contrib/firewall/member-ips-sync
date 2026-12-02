@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Load the relay's -member-ips file into two nftables sets.
+
+usage: member-ips-sync <file> [family table [set4 set6]]   (default: inet filter members4 members6)
+
+Runs as root, started by payrelay-member-ips.path whenever the relay rewrites
+the file. The relay's user writes that file, so each line is parsed as an
+address and only what parses reaches nft: a public IPv4 address, or a public
+IPv6 /64, which goes in as its network address (the rules mask the source the
+same way). Both sets are replaced in one transaction. Entries carry the sets'
+timeout, so an address the relay stops naming, or a relay that stops writing,
+is forgotten without this script.
+"""
+import ipaddress
+import os
+import subprocess
+import sys
+
+MAX = 20000  # entries per set; the relay has far fewer members connected
+
+
+def read(path):
+    v4, v6 = set(), set()
+    try:
+        lines = open(path, encoding="ascii", errors="replace").read(4 << 20).splitlines()
+    except FileNotFoundError:
+        return [], []
+    for line in lines:
+        try:
+            net = ipaddress.ip_network(line.strip(), strict=True)
+        except ValueError:
+            continue
+        if not net.is_global:
+            continue  # never this machine, a private network or a reserved range
+        if net.version == 4 and net.prefixlen == 32:
+            v4.add(net.network_address)
+        elif net.version == 6 and net.prefixlen == 64:
+            v6.add(net.network_address)
+    return sorted(v4)[:MAX], sorted(v6)[:MAX]
+
+
+def script(v4, v6, family, table, set4, set6):
+    out = []
+    for name, addrs in ((set4, v4), (set6, v6)):
+        out.append(f"flush set {family} {table} {name}")
+        if addrs:
+            out.append(f"add element {family} {table} {name} {{ {', '.join(str(a) for a in addrs)} }}")
+    return "\n".join(out) + "\n"
+
+
+def main(argv):
+    if len(argv) not in (2, 4, 6):
+        sys.exit(__doc__)
+    names = (argv[2:] + ["inet", "filter", "members4", "members6"][len(argv) - 2:])
+    for n in names:
+        if not n.replace("_", "").isalnum():
+            sys.exit(f"bad name {n!r}")
+    v4, v6 = read(argv[1])
+    nft = os.environ.get("NFT", "nft")
+    subprocess.run([nft, "-f", "-"], input=script(v4, v6, *names), text=True, check=True)
+    print(f"member-ips-sync: {len(v4)} IPv4 addresses, {len(v6)} IPv6 networks")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

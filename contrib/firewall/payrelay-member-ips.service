@@ -1,0 +1,13 @@
+# Loads the relay's member addresses into the firewall's sets. Root, because nft is;
+# the script passes on nothing but parsed addresses.
+[Unit]
+Description=payrelay: load member addresses into nftables
+After=nftables.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/payrelay/member-ips-sync /var/lib/payrelay/member-ips.txt
+
+[Install]
+# also once at boot, after the firewall's own rules flushed the sets
+WantedBy=multi-user.target

@@ -165,6 +165,9 @@ type Gate struct {
 	strikeMu sync.Mutex
 	strikes  map[string]int
 
+	memberMu   sync.Mutex
+	memberSeen map[string]time.Time // addresses members signed in from, and when last (memberips.go)
+
 	pubQ        *slots // paid public queries running
 	publicMu    sync.Mutex
 	publicConns int
@@ -616,6 +619,7 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 		c.pk.Store(&pk)
 		c.tier.Store(int32(t))
 		if !c.admitted.Swap(true) {
+			g.sawMember(c.ip, time.Now())
 			g.Stats.Admitted.Add(1)
 			if g.Meter != nil {
 				g.Meter.Connected(pk)

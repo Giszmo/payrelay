@@ -132,6 +132,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-public-reads` | `public-reads.json` | members' settings for paid public reads and what was spent of each day's budget; `""` turns them off |
 | `-public-ip-share`, `-public-max-day-sats` | 0.05, 100000 | the share of a member's daily budget one address may use, and the largest budget a member may set |
 | `-public-queries`, `-public-conns`, `-public-conns-per-ip`, `-public-idle` | a quarter of the cores, 2000, 20, 10m | paid queries running at once; connections that read on members' budgets without a stranger slot, in all and per address; how long one keeps its place without a paid read |
+| `-member-ips`, `-member-ips-keep` | off, 10m | file of the addresses members are signed in from, for the firewall: see Operations |
 | `-trusted-proxies` | | the edge proxy's IPs |
 
 Sponsoring: `-sponsor-share` (0.5) is the part of every payment that goes to
@@ -165,6 +166,21 @@ State lives in the working directory (paths are flags):
   so each payer is named; the others stay as they are. Replace the relay and the trust job together, and run the trust
   job once before starting the relay: each refuses the other's old
   `sponsors.json`.
+- **A firewall in front** counts new connections per address before it can
+  know who connects, so it holds members to the limit it sets for
+  strangers. Members pay for every connection they open
+  (`-cost-conn-cpu`) and may open as many as they pay for. With
+  `-member-ips member-ips.txt` the relay keeps a file of the addresses
+  members are signed in from, or were until 10 minutes ago
+  (`-member-ips-keep`), IPv6 as its /64. `contrib/firewall` has what loads
+  it into nftables: an example ruleset in which those addresses get ten
+  times a stranger's 60 new connections a minute, a script that puts the
+  file into two sets (it runs as root and passes on nothing but parsed
+  public addresses), and a systemd path unit that runs it when the file
+  changes. A member's first connections from a new address still pass the
+  stranger limit, and whoever shares a member's address passes the
+  firewall with it; the relay closes a connection that does not sign in.
+  The relay must see the client's address: `-trusted-proxies`.
 - **Stop** with SIGTERM: the relay prices the last minute of use and saves the
   ledger before exiting. SIGKILL loses up to one flush of debits.
 - **Lightning**: phoenixd buys inbound liquidity automatically (1% plus the
