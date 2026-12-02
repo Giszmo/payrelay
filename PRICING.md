@@ -23,6 +23,12 @@ CPU   = measured store time of each query
   included, since each one is paid for. Strangers' reads are not billed, so
   they do not count. When reads drop below, the payer pays again.
 - **Traffic** counts every event sent: query results and live events.
+- **Public reads** are a member's own choice: for the kinds it lists on the
+  pay page, the connections, filters, store time and bytes of anyone
+  reading its events are charged to it at the same prices, up to the daily
+  budget it set. At the default costs a sat pays for about 4,000 filters
+  that each return one event of 1 kB. They count as reads of the member's
+  old events too, toward making those free to keep.
 - **Queries** cost the time the store spent on them, excluding the time spent
   waiting for the client to read. `limit: 1` costs less than `limit: 1000`, and
   `limit: -1` (everything) costs what it scanned and sent. A filter without a

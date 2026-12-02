@@ -126,6 +126,8 @@ type conn struct {
 	admitted atomic.Bool
 	tier     atomic.Int32 // the admitted member's Tier
 	stranger atomic.Bool  // counted in strangerConns
+	public   atomic.Bool  // reads on publishers' budgets without a stranger slot (public.go)
+	paidAt   atomic.Int64 // unix time of its last read a publisher paid for
 	since    atomic.Int64 // order the stranger slot was taken in; the newest are shed first
 	graced   atomic.Bool  // refused and given its one short wait to AUTH
 	closed   atomic.Bool  // closed by the gate; khatru's cleanup may lag
@@ -163,6 +165,11 @@ type Gate struct {
 	strikeMu sync.Mutex
 	strikes  map[string]int
 
+	pubQ        *slots // paid public queries running
+	publicMu    sync.Mutex
+	publicConns int
+	publicIPs   map[string]int // public connections per address
+
 	// Meter, when set, is told what each admitted member uses.
 	Meter Meter
 	// Store is the event store, for the relay's writes: they go to it in
@@ -173,6 +180,9 @@ type Gate struct {
 	Payers Payers
 	// Lane, when set, lets strangers post short replies to members.
 	Lane *Lane
+	// Public, when set, lets anyone read what publishers pay for (public.go).
+	// It needs the Meter. Set it before Install.
+	Public *Public
 	// Invite, when set, gives the NOTIFY text sent after a non-member's
 	// AUTH is refused ("" sends none).
 	Invite func(pk nostr.PubKey) string
@@ -255,17 +265,23 @@ func (g *Gate) Install(rl *khatru.Relay) {
 		g.backlog.max, g.backlog.maxBytes = g.cfg.MemberBacklog, backlogBytes
 		rl.OnMessage = g.onMessage
 	}
-	rl.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, e nostr.Event) bool {
+	if g.Public != nil {
+		g.pubQ = newSlots(max(g.Public.Cfg.Queries, 1))
+		g.publicIPs = map[string]int{}
+	}
+	rl.PreventBroadcast = func(ws *khatru.WebSocket, f nostr.Filter, e nostr.Event) bool {
 		c := g.byWS(ws)
 		if !g.shows(c, e) {
 			return true
 		}
-		if g.Meter != nil {
-			if c != nil && c.admitted.Load() {
-				if pk := c.pk.Load(); pk != nil {
-					g.Meter.Served(*pk, EventSize(e))
-				}
+		if c != nil && c.admitted.Load() {
+			if pk := c.pk.Load(); pk != nil && g.Meter != nil {
+				g.Meter.Served(*pk, EventSize(e))
 			}
+			return false
+		}
+		if c != nil && g.Public != nil && c.view == nil {
+			return !g.publicLive(c, f, e)
 		}
 		return false
 	}
@@ -340,6 +356,7 @@ func (g *Gate) ResetStrikes() {
 func (g *Gate) Step(cpu float64) {
 	g.stepMu.Lock()
 	defer g.stepMu.Unlock()
+	g.sweepPublic(time.Now()) // before the count: who lost its place may take a stranger's
 	a := Allotment{CPUOn: g.load.CPUOn, Max: g.cfg.StrangerMax}
 	if a.CPUOn <= 0 {
 		a.CPUOn = 0.8
@@ -525,7 +542,7 @@ func (g *Gate) onConnect(ctx context.Context) {
 			c.timer.Reset(wait) // a message still arriving, such as a big event before AUTH
 			return
 		}
-		if !c.admitted.Load() && !c.stranger.Load() {
+		if !c.admitted.Load() && !c.stranger.Load() && !c.public.Load() {
 			g.Stats.Timeout.Add(1)
 			if g.load.Strained() {
 				g.strike(c.ip)
@@ -571,6 +588,7 @@ func (g *Gate) onDisconnect(ctx context.Context) {
 		if c.stranger.Swap(false) {
 			g.strangerConns.Add(-1)
 		}
+		g.dropPublic(c)
 	}
 }
 
@@ -607,6 +625,7 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 		if c.stranger.Swap(false) {
 			g.strangerConns.Add(-1)
 		}
+		g.dropPublic(c)
 	}
 }
 
@@ -639,7 +658,7 @@ func (g *Gate) onAuthRejected(ctx context.Context, pk nostr.PubKey) {
 	if c.admitted.Load() {
 		return // an earlier AUTH on this connection was a member's
 	}
-	if g.load.Strained() && !c.stranger.Load() {
+	if g.load.Strained() && !c.stranger.Load() && !c.public.Load() {
 		g.drop(c)
 		return
 	}
@@ -671,10 +690,19 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 	if f.Search != "" {
 		return true, "restricted: search is for members"
 	}
-	if !c.stranger.Load() {
+	// a filter a publisher pays for needs no stranger slot: the connection
+	// reads on the publisher's budget, among the public connections
+	paid := false
+	if g.Public != nil && c.view == nil {
+		if pks := g.Public.payers(f); pks != nil && g.Public.open(pks, c.ip) {
+			paid = c.stranger.Load() || g.takePublic(c, pks[0])
+		}
+	}
+	if !paid && !c.stranger.Load() {
 		if ok, msg := g.takeSlot(c); !ok {
 			return true, msg
 		}
+		g.dropPublic(c) // it reads as a visitor too now, on a visitor's slot
 	}
 	// after the slot is taken: a client that came for its messages and is
 	// told to authenticate waits for its signer as a stranger, however long
@@ -699,7 +727,9 @@ func (g *Gate) onRead(ctx context.Context, f nostr.Filter) (bool, string) {
 			return true, "rate-limited: too many subscriptions for a non-member"
 		}
 	}
-	g.Stats.StrangerReads.Add(1)
+	if !paid {
+		g.Stats.StrangerReads.Add(1)
+	}
 	return false, ""
 }
 
@@ -949,6 +979,18 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 					if old > 0 && evt.CreatedAt < old && g.Payers != nil {
 						g.Payers.Read(evt.ID, size)
 					}
+				}
+			}
+		}
+		if g.Public != nil && c.view == nil && !internal {
+			if pks := g.Public.payers(f); pks != nil {
+				// onRead let the filter in on a budget. If that is gone by
+				// now and the connection has no stranger slot to read on,
+				// this one query is a visitor's all the same: the stranger
+				// queue could only answer it with nothing
+				open := g.Public.open(pks, c.ip)
+				if open || (c.public.Load() && !c.stranger.Load()) {
+					return g.publicQuery(ctx, c, q, f, pks, shown, open)
 				}
 			}
 		}

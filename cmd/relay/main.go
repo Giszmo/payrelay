@@ -83,6 +83,14 @@ func main() {
 	flag.IntVar(&laneCfg.PerIP, "lane-per-ip", laneCfg.PerIP, "stranger notes delivered from one IP in 24 hours")
 	flag.IntVar(&laneCfg.Total, "lane-total", laneCfg.Total, "stranger notes from all strangers in 24 hours")
 	flag.DurationVar(&laneCfg.Keep, "lane-keep", laneCfg.Keep, "stranger notes are deleted after this unless their author became a member; the caps count 24 hours whatever this is")
+	pubCfg := gate.DefaultPublicConfig()
+	publicPath := flag.String("public-reads", "public-reads.json", "paid public reads: the kinds each paying member lets anyone read at the member's cost, the daily budget it set and what was spent of it (\"\": not offered)")
+	publicMaxDay := flag.Int64("public-max-day-sats", pubCfg.MaxDayMsat/1000, "the largest daily budget a member may set for public reads")
+	flag.Float64Var(&pubCfg.IPShare, "public-ip-share", pubCfg.IPShare, "the most one address (an IPv6 /64) may use of a member's daily budget for public reads, as a share of it; past it the address is served as a visitor")
+	flag.IntVar(&pubCfg.Queries, "public-queries", pubCfg.Queries, "paid public queries running at once: they wait for one another, never for members")
+	flag.IntVar(&pubCfg.Conns, "public-conns", pubCfg.Conns, "connections that read on members' budgets without a stranger slot, and are not shed with the strangers")
+	flag.IntVar(&pubCfg.ConnsPerIP, "public-conns-per-ip", pubCfg.ConnsPerIP, "such connections from one address")
+	flag.DurationVar(&pubCfg.Idle, "public-idle", pubCfg.Idle, "such a connection becomes a visitor after this long without a paid read")
 	var (
 		billingOn   = flag.Bool("billing", true, "tiers from the ledger and metered use; false: the member file alone decides, nothing is billed (benchmarks)")
 		ledgerPath  = flag.String("ledger", "ledger.json", "the ledger, owned by this process: saved every flush and on exit")
@@ -314,6 +322,20 @@ func main() {
 			if threshold > 0 {
 				log.Printf("billing: events stored over %v ago are free for their payer after %d member reads in %d days", cfg.ReadAge, threshold, payers.Days)
 			}
+			if *publicPath != "" {
+				pubCfg.MaxDayMsat = *publicMaxDay * 1000
+				pubCfg.Limit = cfg.PageSize
+				pub := &gate.Public{Cfg: pubCfg, Path: *publicPath,
+					Price: func(served, queries int64, work time.Duration, conns int64) float64 {
+						return ledger.Prices.Msat(billing.Usage{Served: served, Queries: queries, Work: work, Conns: conns}, 0, 0, rate.USD())
+					},
+					// a whitelisted key is never billed, so it has nothing to pay public reads with
+					Funded: func(pk nostr.PubKey) bool { return ledger.Funded(pk) && !listed.Banned(pk) && !listed.Free(pk) }}
+				if err := pub.Load(); err != nil {
+					log.Fatalf("public reads: %v", err)
+				}
+				g.Public = pub
+			}
 			iv := &billing.Inviter{Ledger: ledger, Relay: *relayName, JoinURL: cfg.JoinURL, Every: *inviteEvery, Closed: capDet.SignupsClosed}
 			g.Invite = iv.Text
 
@@ -426,6 +448,7 @@ func main() {
 				if *poolsPath != "" {
 					site.Pools = (&trust.PoolsFile{Path: *poolsPath}).Get
 				}
+				site.Public = g.Public
 				site.Tiers = &web.Tiers{Tier: members.Tier, Keys: g.TierKeys, Payer: px.Payer, Started: time.Now(),
 					Query: func(_ context.Context, f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) },
 					Count: func(f nostr.Filter) int { n, _ := db.CountEvents(f); return int(n) }}
@@ -484,6 +507,11 @@ func main() {
 				}
 				if err := ledger.Save(*ledgerPath); err != nil {
 					log.Printf("billing: save ledger: %v", err)
+				}
+				if g.Public != nil {
+					if err := g.Public.Save(); err != nil {
+						log.Printf("public reads: save: %v", err)
+					}
 				}
 			}
 			go func() {
@@ -572,6 +600,17 @@ func main() {
 			}
 		}()
 
+		go func() {
+			for range time.Tick(time.Hour) {
+				if g.Public == nil {
+					return
+				}
+				p := &g.Public.Stats
+				log.Printf("public reads: connections=%d (open now %d) queries=%d events=%d live=%d; turned to visitors: budget=%d address-share=%d no-place=%d idle=%d",
+					p.Conns.Load(), g.PublicConns(), p.Queries.Load(), p.Events.Load(), p.Live.Load(), p.NoBudget.Load(), p.NoShare.Load(), p.Full.Load(), p.Idle.Load())
+			}
+		}()
+
 		relay.Info.Limitation = &nip11.RelayLimitationDocument{
 			AuthRequired:     false, // strangers may read while the relay is calm
 			PaymentRequired:  true,
@@ -595,6 +634,9 @@ func main() {
 			}
 			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage, Contact: *contact,
 				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off", Views: cfg.Views}
+			if g.Public != nil {
+				site.Site.PublicReads, site.Site.PublicShare = true, pubCfg.IPShare
+			}
 			if g.Lane != nil {
 				site.Site.LaneChars, site.Site.LaneKeep = laneCfg.MaxChars, laneCfg.Keep
 				site.Tiers.Lane = g.Lane

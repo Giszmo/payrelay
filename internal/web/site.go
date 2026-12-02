@@ -53,13 +53,18 @@ type Site struct {
 	LaneKeep  time.Duration
 	FreeAge   time.Duration // events older than this can become free for their payer; 0: never
 	NIPs      func() []int  // what NIP-11 lists
+	// PublicReads: members can let anyone read kinds of their events at
+	// their cost. PublicShare is the share of a member's daily budget one
+	// address may use.
+	PublicReads bool
+	PublicShare float64
 	// Contact is how to reach the operator, for the terms page: an email
 	// address, an https URL or any other text. Empty: no contact section.
 	Contact string
 }
 
 // TermsDate is when terms.html last changed.
-const TermsDate = "30 November 2026"
+const TermsDate = "2 December 2026"
 
 type example struct {
 	Name      string  `json:"name"`
@@ -315,6 +320,14 @@ func (v view) faq() []qa {
 	}
 	if v.FreeAge > 0 {
 		out = append(out, qa{"Do I pay forever for a note that many people read?", "No. Once an event is older than " + span(v.FreeAge.Hours()/24) + " and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."})
+	}
+	if v.PublicReads {
+		a := "Yes. On the pay page you can list kinds of your events for public reading and set the most this may cost you a day. Anyone can then read those events here without being a member, ahead of other visitors and also when the relay is too busy for them, and your balance is charged for it as if you had read them yourself."
+		if v.PublicShare > 0 && v.PublicShare < 1 {
+			a += " One address can use at most " + pct(v.PublicShare) + " of a day's budget, so a single reader cannot use it up."
+		}
+		a += " When the budget is spent, readers are ordinary visitors again until the next day (UTC)."
+		out = append(out, qa{"Can I pay so that everyone can read my events?", a})
 	}
 	if v.Views && v.Strangers {
 		out = append(out, qa{"Can I read only what members write?", "Yes. Two read-only addresses each serve one group of authors: " + v.RelayURL + "/tier1 the paying members and " + v.RelayURL + "/tier2 the people they sponsor. Add one to your client like any other relay. " + v.HomeURL + "/tiers shows the newest notes of each group, and of everyone else."})

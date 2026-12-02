@@ -81,6 +81,16 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
   <div class="box" id="acct" hidden>
     <table id="acctTable"></table>
     <p id="acctPool" style="margin-top:.8rem" hidden></p>
+    <div id="public" hidden>
+      <h2>Public reads</h2>
+      <p>Let anyone read some of your events here without being a member. Readers of the kinds you list are served ahead of other visitors, also when the relay is too busy for visitors, and your balance pays for it as if you had read the events yourself. It counts for requests that name you as the author and ask for kinds you listed, nothing else. <span id="publicShare"></span>Once a day's budget is spent, readers are ordinary visitors again until the next day (UTC).</p>
+      <label for="publicKinds">Kinds anyone may read, separated by commas</label>
+      <input id="publicKinds" type="text" inputmode="numeric" placeholder="1, 30023" autocomplete="off">
+      <label for="publicSats">At most, in sats per day (0 turns it off)</label>
+      <input id="publicSats" type="number" min="0" step="1">
+      <button class="btn" id="savePublic" type="button">Save</button>
+      <p id="publicState" role="status"></p>
+    </div>
     <h2>Notifications</h2>
     <p>Nostr has no reliable direct message, so tell us how to reach you when your balance runs low or runs out.</p>
     <div class="radio" id="methods">
@@ -236,11 +246,44 @@ async function signin() {
   ].filter(([k]) => k !== 'Sponsor pool' || a.pool_sats > 0 || SHARE > 0).map(([k, v]) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`).join('');
   $('acctPool').textContent = poolText(a.pool);
   $('acctPool').hidden = !a.pool;
+  showPublic(a.public_reads);
   const m = a.notify.method || 'none';
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
   $('email').value = a.notify.email || '';
   $('emailBox').hidden = m !== 'email';
   if (!$('key').value) $('key').value = npub(a.pubkey);
+}
+
+// showPublic fills the public reads form from the account, if the relay offers them.
+function showPublic(p, saved) {
+  $('public').hidden = !p;
+  if (!p) return;
+  $('publicKinds').value = p.kinds.join(', ');
+  $('publicSats').value = p.day_sats;
+  $('publicSats').max = p.max_day_sats;
+  $('publicShare').textContent = p.address_share > 0 && p.address_share < 1 ? `One address can use at most ${fmt(p.address_share * 100, 1)}% of a day's budget. ` : '';
+  if (prices && prices.btc_usd) { // a filter and the bytes of one small event
+    const read = prices.query_cpu_ms / 1000 * prices.sats_per_cpu_sec + prices.sats_per_gb_served / 1e6;
+    $('publicShare').textContent += `At today's prices one sat pays for about ${fmt(Math.round(1 / read / 100) * 100, 0)} requests that each return one event of 1 kB. `;
+  }
+  const used = `Used today: ${fmt(p.used_today_sats, 3)} of ${fmt(p.day_sats, 0)} sats. Ever: ${fmt(p.used_total_sats, 3)} sats.`;
+  const on = p.kinds.length && p.day_sats > 0;
+  $('publicState').textContent = (saved ? 'Saved. ' : '') + (on ? used : 'Public reads are off.' + (p.used_total_sats ? ` Ever used: ${fmt(p.used_total_sats, 3)} sats.` : ''));
+  $('publicState').className = saved ? 'ok' : '';
+}
+
+async function savePublic() {
+  const parts = $('publicKinds').value.split(/[\s,]+/).filter(x => x);
+  if (parts.some(x => !/^\d+$/.test(x))) {
+    $('publicState').textContent = 'Kinds are numbers, like 1 or 30023.';
+    $('publicState').className = 'err';
+    return;
+  }
+  const body = JSON.stringify({ kinds: parts.map(Number), day_sats: Number($('publicSats').value) || 0 });
+  const [r, j] = await authed('PUT', '/api/public-reads', body);
+  if (r.ok) return showPublic(j, true);
+  $('publicState').textContent = j.error;
+  $('publicState').className = 'err';
 }
 
 async function saveNotify() {
@@ -257,6 +300,7 @@ document.querySelectorAll('input[name=m]').forEach(el => el.addEventListener('ch
 $('payBtn').onclick = getInvoice;
 $('signin').onclick = signin;
 $('saveNotify').onclick = saveNotify;
+$('savePublic').onclick = savePublic;
 $('copy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('bolt').textContent); };
 $('usekey').onclick = async () => { $('key').value = npub(await window.nostr.getPublicKey()); };
 setTimeout(() => { if (window.nostr) $('usekey').hidden = false; }, 300);

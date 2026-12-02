@@ -23,6 +23,31 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
   page shows the newest notes of all three tiers side by side, with what
   the lane took and refused, to judge by eye whether the rules keep spam
   out.
+- **Paid public reads.** A paying member can list kinds of its own events
+  and a daily budget on the pay page. Anyone may then read those events
+  without being a member, and the member's balance pays for it as if the
+  member had read them itself: the connection, the filter, the store's time
+  and the bytes. Such a reader needs no stranger slot, is not shed when the
+  relay gets busy (not even with `-strangers off`), gets up to 500 events
+  per filter instead of a stranger's 100, and gets new events as they
+  arrive. A filter is paid for when it names authors and kinds, every
+  author offers every kind, and there are at most 20 authors; each event is
+  charged to its author. Since strangers spend somebody else's money, four
+  bounds keep an attacker from doing much with it:
+  - the budget is per UTC day, and once it is used up readers are ordinary
+    visitors again until the next day;
+  - one address (an IPv6 /64) may use 5% of a day's budget
+    (`-public-ip-share`), after which that address is a visitor;
+  - what a filter costs is measured and charged, each event before it is
+    sent, so a budget is overdrawn by one query's work at most;
+  - paid queries run on a few slots of their own (`-public-queries`), and
+    the connections reading this way are bounded (`-public-conns`, 20 per
+    address) and lose their place after 10 minutes without a paid read, so
+    no amount of them takes the store from members.
+
+  A reader past any of these is served as a visitor: on a stranger slot if
+  there is one, never refused for the budget's sake. The per-tier addresses
+  serve no paid reads.
 - T1 members may send events up to 32 MB after AUTH; everyone else up to
   512 kB.
 - Nothing limits how fast a member writes. Writes wait in a line in which
@@ -102,6 +127,9 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-write-batch` | 64 | writes that go to the event store in one transaction when that many wait, and 1 MB of events at most (a larger event goes alone). A larger batch stores an upload faster and makes a note sent meanwhile wait longer for the batch in the works; `1` gives every write its own transaction |
 | `-free-reads`, `-read-age` | 0 (from the prices), 720h | an event stored longer than `-read-age` and sent to members this often in 7 days costs its payer nothing; `-1` turns it off |
 | `-capacity-cpu`, `-capacity-window`, `-capacity-cooldown` | 90%, 15 min, 24 h | when new signups close |
+| `-public-reads` | `public-reads.json` | members' settings for paid public reads and what was spent of each day's budget; `""` turns them off |
+| `-public-ip-share`, `-public-max-day-sats` | 0.05, 100000 | the share of a member's daily budget one address may use, and the largest budget a member may set |
+| `-public-queries`, `-public-conns`, `-public-conns-per-ip`, `-public-idle` | a quarter of the cores, 2000, 20, 10m | paid queries running at once; connections that read on members' budgets without a stranger slot, in all and per address; how long one keeps its place without a paid read |
 | `-trusted-proxies` | | the edge proxy's IPs |
 
 Sponsoring: `-sponsor-share` (0.5) is the part of every payment that goes to
@@ -124,6 +152,7 @@ State lives in the working directory (paths are flags):
 | `capacity.json` | relay | closed-signups state |
 | `lane.json` | relay | stranger notes of the last day (`-lane-keep`): who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
 | `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | who sponsors whom, and the T1/T2 member file a relay without billing goes by; the relay reloads them every minute and on SIGHUP. The home page tells members that a first top-up or a new follow counts within a few minutes, so run the trust job every 2 minutes: with the relay's reload that is 3 to 4 minutes at worst |
+| `public-reads.json` | relay | which kinds each member lets anyone read at its cost, its daily budget, and what was spent today and ever. Saved every flush. What each address used of a day is kept in memory only, so a restart gives every address its share again, but not the day its budget |
 | `pools.json` | trust job | what it found for each payer's sponsor pool: whether there is a follow list, how many keys it sponsors and how many entries are no public key. The pay page says so after a payment and in the account, so a list that sponsors nobody does not go unnoticed |
 
 - **Upgrading a ledger from before sponsor pools**: old accounts load with
@@ -161,7 +190,7 @@ State lives in the working directory (paths are flags):
   email, or not at all (the default). Nostr has no reliable DM, so the relay
   asks instead of guessing. Messages: payment received, balance low, balance
   ran out.
-- **Logs** worth watching: `billing:` per flush, `pay: credited`, `pay: no invoice for`, `capacity:`,
+- **Logs** worth watching: `billing:` per flush, `public reads:` hourly (connections, queries and events members paid for, and how often a budget, an address's share or the places ran out), `pay: credited`, `pay: no invoice for`, `capacity:`,
   `allotment`, the 5-second `strained=` line with stranger counts, and the
   hourly `lane:` line: stranger notes accepted, refused by reason, and swept.
   The `strained=` line ends with `writes-waiting=<writes>/<keys>-keys`, what

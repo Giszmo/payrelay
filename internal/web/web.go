@@ -23,6 +23,7 @@ import (
 	"rsc.io/qr"
 
 	"github.com/Giszmo/payrelay/internal/billing"
+	"github.com/Giszmo/payrelay/internal/gate"
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/pay"
 	"github.com/Giszmo/payrelay/internal/trust"
@@ -46,6 +47,8 @@ type Server struct {
 	// Pools, when set, gives what the trust job found for a payer's sponsor
 	// pool and when it last looked; ok is false for a key it did not cover.
 	Pools func(pk nostr.PubKey) (p trust.Pool, checked time.Time, ok bool)
+	// Public, when set, holds the members' public-read settings.
+	Public *gate.Public
 
 	mu     sync.Mutex
 	polled map[string]time.Time   // hash -> the last lookup a page caused
@@ -123,6 +126,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/invoice/{hash}/qr.png", s.qr)
 	mux.HandleFunc("GET /api/account", s.account)
 	mux.HandleFunc("PUT /api/notify", s.setNotify)
+	if s.Public != nil {
+		mux.HandleFunc("PUT /api/public-reads", s.setPublic)
+	}
 	if s.Fake != nil {
 		mux.HandleFunc("POST /api/fake/settle/{hash}", func(w http.ResponseWriter, r *http.Request) {
 			if !s.Fake.Settle(r.PathValue("hash")) {
@@ -315,7 +321,75 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	if p := s.pool(pk, time.Time{}); p != nil {
 		out["pool"] = p
 	}
+	if s.Public != nil {
+		out["public_reads"] = s.publicInfo(pk)
+	}
 	writeJSON(w, out)
+}
+
+// publicInfo is a member's public-read setting and what it cost, in sats.
+func (s *Server) publicInfo(pk nostr.PubKey) map[string]any {
+	f := s.Public.Get(pk)
+	kinds := make([]int, len(f.Kinds))
+	for i, k := range f.Kinds {
+		kinds[i] = int(k)
+	}
+	return map[string]any{
+		"kinds":           kinds,
+		"day_sats":        float64(f.DayMsat) / 1000,
+		"used_today_sats": round(f.Spent/1000, 3),
+		"used_total_sats": round(f.Total/1000, 3),
+		"address_share":   s.Public.Cfg.IPShare,
+		"max_kinds":       s.Public.Cfg.MaxKinds,
+		"max_day_sats":    s.Public.Cfg.MaxDayMsat / 1000,
+	}
+}
+
+// setPublic stores which kinds of the signer's events anyone may read at
+// the signer's cost, and the most that may cost a day. No kinds or a budget
+// of 0 turns it off.
+func (s *Server) setPublic(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	pk, err := s.auth(r, body)
+	if err != nil {
+		fail(w, http.StatusUnauthorized, err)
+		return
+	}
+	var req struct {
+		Kinds   []int   `json:"kinds"`
+		DaySats float64 `json:"day_sats"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || math.IsNaN(req.DaySats) {
+		fail(w, http.StatusBadRequest, errors.New("expected {kinds, day_sats}"))
+		return
+	}
+	kinds := make([]nostr.Kind, len(req.Kinds))
+	for i, k := range req.Kinds {
+		if k < 0 || k > 65535 {
+			fail(w, http.StatusBadRequest, errors.New("kinds are numbers from 0 to 65535"))
+			return
+		}
+		kinds[i] = nostr.Kind(k)
+	}
+	on := len(kinds) > 0 && req.DaySats > 0
+	if on && req.DaySats < 1 {
+		fail(w, http.StatusBadRequest, errors.New("the daily budget is at least 1 sat"))
+		return
+	}
+	// only a balance can pay for readers; turning it off is always possible
+	if on && !s.Ledger.Funded(pk) {
+		fail(w, http.StatusPaymentRequired, errors.New("public reads are paid from your balance: top up first"))
+		return
+	}
+	if err := s.Public.Set(pk, kinds, int64(math.Round(min(req.DaySats, 1e12)*1000))); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, s.publicInfo(pk))
 }
 
 func (s *Server) setNotify(w http.ResponseWriter, r *http.Request) {

@@ -690,6 +690,15 @@ func comparePK(a, b nostr.PubKey) int {
 	return 0
 }
 
+// Funded reports whether pk has a balance of its own to pay with. A key
+// that only draws on its sponsors does not.
+func (l *Ledger) Funded(pk nostr.PubKey) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.accounts[pk]
+	return a != nil && a.Balance > 0
+}
+
 // Known reports whether pk ever paid, so it may top up while new signups
 // are closed.
 func (l *Ledger) Known(pk nostr.PubKey) bool {

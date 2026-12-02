@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"fiatjaf.com/nostr"
 
 	"github.com/Giszmo/payrelay/internal/billing"
+	"github.com/Giszmo/payrelay/internal/gate"
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/pay"
 	"github.com/Giszmo/payrelay/internal/trust"
@@ -323,5 +325,94 @@ func TestPaidInvoiceAndAccountSayWhomThePoolSponsors(t *testing.T) {
 	s.Pools = nil
 	if st, a := status(hash), account(); st["pool"] != nil || a["pool"] != nil {
 		t.Fatalf("no report: %v %v", st["pool"], a["pool"])
+	}
+}
+
+// A member lists kinds anyone may read at its cost and a daily budget, and
+// sees what was used of it.
+func TestPublicReadsSetting(t *testing.T) {
+	_, l, _, s := newSite(t)
+	pub := &gate.Public{Cfg: gate.DefaultPublicConfig(), Path: filepath.Join(t.TempDir(), "public.json")}
+	if err := pub.Load(); err != nil {
+		t.Fatal(err)
+	}
+	s.Public = pub
+	s.Site.PublicReads, s.Site.PublicShare = true, pub.Cfg.IPShare
+	mux := http.NewServeMux() // registered again, now with the setting's route
+	s.Register(mux)
+	srv2 := httptest.NewServer(mux)
+	t.Cleanup(srv2.Close)
+	sk := nostr.Generate()
+	pk := nostr.GetPublicKey(sk)
+	n := 0
+	put := func(body string) (int, map[string]any) {
+		n++
+		return do(t, signed(t, sk, "PUT", srv2.URL+"/api/public-reads", []byte(body), func(e *nostr.Event) {
+			e.Tags = append(e.Tags, nostr.Tag{"nonce", strconv.Itoa(n)})
+		}))
+	}
+	// no balance, nothing to pay readers with
+	if code, m := put(`{"kinds":[1],"day_sats":50}`); code != http.StatusPaymentRequired {
+		t.Fatalf("without a balance: %d %v", code, m)
+	}
+	l.Credit(pk, 1_000_000)
+	code, m := put(`{"kinds":[30023,1,1],"day_sats":50}`)
+	if code != 200 || m["day_sats"] != 50.0 || len(m["kinds"].([]any)) != 2 || m["used_today_sats"] != 0.0 || m["address_share"] != 0.05 {
+		t.Fatalf("set: %d %v", code, m)
+	}
+	if f := pub.Get(pk); f.DayMsat != 50_000 || len(f.Kinds) != 2 {
+		t.Fatalf("stored: %+v", f)
+	}
+	for name, body := range map[string]string{
+		"gift wraps":      `{"kinds":[1059],"day_sats":50}`,
+		"no kind number":  `{"kinds":[70000],"day_sats":50}`,
+		"a negative kind": `{"kinds":[-1],"day_sats":50}`,
+		"under a sat":     `{"kinds":[1],"day_sats":0.5}`,
+		"over the most":   `{"kinds":[1],"day_sats":1e9}`,
+		"not json":        `kinds=1`,
+	} {
+		if code, m := put(body); code != 400 {
+			t.Errorf("%s: %d %v", name, code, m)
+		}
+	}
+	if f := pub.Get(pk); f.DayMsat != 50_000 {
+		t.Fatalf("a refused setting changed the stored one: %+v", f)
+	}
+	n++
+	_, acct := do(t, signed(t, sk, "GET", srv2.URL+"/api/account", nil, func(e *nostr.Event) {
+		e.Tags = append(e.Tags, nostr.Tag{"nonce", strconv.Itoa(n)})
+	}))
+	if p, _ := acct["public_reads"].(map[string]any); p == nil || p["day_sats"] != 50.0 {
+		t.Fatalf("account: %v", acct["public_reads"])
+	}
+	// somebody else's signature sets somebody else's
+	if f := pub.Get(nostr.GetPublicKey(nostr.Generate())); f.DayMsat != 0 {
+		t.Fatalf("a stranger has a setting: %+v", f)
+	}
+	// off again, which needs no balance
+	l.Credit(pk, -1_000_000)
+	if code, m := put(`{"kinds":[],"day_sats":50}`); code != 200 || m["day_sats"] != 0.0 || len(m["kinds"].([]any)) != 0 {
+		t.Fatalf("off: %d %v", code, m)
+	}
+	// the home page and the terms say so only where it is offered
+	for _, path := range []string{"/", "/terms"} {
+		resp, err := http.Get(srv2.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(b), "public read") && !strings.Contains(string(b), "turns on public reads") {
+			t.Errorf("%s does not mention public reads", path)
+		}
+	}
+	s.Site.PublicReads = false
+	for _, path := range []string{"/", "/terms"} {
+		resp, _ := http.Get(srv2.URL + path)
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if strings.Contains(string(b), "public read") {
+			t.Errorf("%s mentions public reads where they are not offered", path)
+		}
 	}
 }
