@@ -457,7 +457,8 @@ func main() {
 				if *estRelays != "" {
 					src := estimate.Source{Relays: strings.Split(*estRelays, ","), Pool: nostr.NewPool(),
 						Local: func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 3000) }}
-					site.Estimates = &web.Estimator{Lookup: src.Estimate, ClientIP: g.ClientIP, PerMinute: *estPerMinute}
+					site.Estimates = &web.Estimator{Lookup: src.Estimate, PerMinute: *estPerMinute,
+						ClientIP: func(r *http.Request) string { return gate.AddrKey(g.ClientIP(r)) }}
 				}
 				site.Tiers = &web.Tiers{Tier: members.Tier, Keys: g.TierKeys, Payer: px.Payer, Started: time.Now(),
 					Query: func(_ context.Context, f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) },

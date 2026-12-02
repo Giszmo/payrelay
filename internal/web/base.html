@@ -99,7 +99,7 @@ function estimateLines(e, fmt) {
     + ' a month, and every further month of publishing like this adds ' + sats(e.growth_sats_month) + ' to the monthly bill. Older events you bring along cost the same per MB.';
   var feed = e.follows
     ? 'It follows ' + fmt(e.follows, 0) + (e.follows === 1 ? ' key' : ' keys') + ', which publish about ' + mb(e.feed_mb_month) + ' a month'
-      + (e.sampled < e.follows ? ' (measured on ' + e.sampled + ' of them)' : '') + '.'
+      + (e.sampled < e.follows ? ' (measured on ' + e.sampled + ' of them)' : '') + ', counting everything they publish, which is more than most clients fetch.'
     : 'We found no follow list for it, so no feed to download.';
   feed += ' Notes, reactions, zaps and messages that tag it come to ' + mb(e.mentions_mb_month) + (e.mentions_more ? ' or more' : '') + ' a month.'
     + ' We assume you download all of that ' + e.refetch + ' times over, with several devices and clients that fetch things again: '

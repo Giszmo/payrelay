@@ -100,16 +100,19 @@ func (e *Estimator) get(r *http.Request, pk nostr.PubKey) (estimate.Result, erro
 		if timeout <= 0 {
 			timeout = 25 * time.Second
 		}
-		// not the request's context: whoever asked may leave, and the
-		// answer is still worth keeping for the next one
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		res, err := e.Lookup(ctx, pk)
-		cancel()
+		return e.lookup(pk, done, timeout)
+	}
+}
 
+// lookup runs one lookup and keeps its answer. Whatever happens in it, the
+// key and its place are given back, or nobody could ask for that key again.
+func (e *Estimator) lookup(pk nostr.PubKey, done chan struct{}, timeout time.Duration) (res estimate.Result, err error) {
+	ok := false
+	defer func() {
 		e.mu.Lock()
 		e.running--
 		delete(e.flying, pk)
-		if err == nil {
+		if ok && err == nil {
 			if len(e.cache) >= 2000 { // a full table starts over rather than grow
 				e.cache = map[nostr.PubKey]estimated{}
 			}
@@ -117,8 +120,14 @@ func (e *Estimator) get(r *http.Request, pk nostr.PubKey) (estimate.Result, erro
 		}
 		e.mu.Unlock()
 		close(done)
-		return res, err
-	}
+	}()
+	// not the request's context: whoever asked may leave, and the answer
+	// is still worth keeping for the next one
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	res, err = e.Lookup(ctx, pk)
+	ok = true
+	return res, err
 }
 
 // estimateInfo is the answer: what was found, in MB, and what it comes to

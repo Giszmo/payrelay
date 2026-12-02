@@ -294,6 +294,10 @@ func (p *Public) payers(f nostr.Filter) []nostr.PubKey {
 // charged the filter's fixed cost, whatever is left of its budget.
 const maxPublicAuthors = 20
 
+// AddrKey is what an address is counted as wherever one address gets a
+// share of something: itself, or its /48 for IPv6.
+func AddrKey(ip string) string { return ipKey(ip) }
+
 // ipKey is what an address is counted as: itself, or its /48 for IPv6.
 func ipKey(ip string) string {
 	if a, err := netip.ParseAddr(ip); err == nil && a.Is6() && !a.Is4In6() {

@@ -8,6 +8,7 @@ package estimate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"math/rand/v2"
 	"slices"
@@ -37,6 +38,10 @@ type Source struct {
 	MaxTagged int           // events tagging the key read at most (0: 2000)
 	Parallel  int           // queries at once (0: 6)
 	PageWait  time.Duration // per page (0: 8 s)
+	// SmallPage is fewer events than any relay caps a page at, so a page
+	// smaller than this, and than what was asked for, is the last one and
+	// no further page is asked for to hear so (0: 50).
+	SmallPage int
 }
 
 // Result is what was found, in bytes over the window unless it says a month.
@@ -74,6 +79,10 @@ var tagged = []nostr.Kind{1, 4, 6, 7, 16, 1059, 1111, 9735}
 const Month = 30 * 24 * time.Hour
 
 var ErrNoRelay = errors.New("none of the public relays answered")
+
+// ErrIncomplete: the relay answered some questions and not others. Half an
+// answer would read as a key that does little, so there is none.
+var ErrIncomplete = errors.New("the public relay did not answer everything")
 
 func (s Source) or(v, def int) int {
 	if v > 0 {
@@ -116,11 +125,11 @@ func (s Source) Estimate(ctx context.Context, pk nostr.PubKey) (Result, error) {
 	}
 
 	// the key's own events: on the public relay and in our own store
-	own := map[nostr.ID]int{}
-	var oldest nostr.Timestamp
-	scaled := false
-	if seen, _, old, cut, err := s.collect(ctx, relay, nostr.Filter{Authors: []nostr.PubKey{pk}, Since: since}, s.or(s.MaxOwn, 3000)); err == nil {
-		own, oldest, scaled = seen, old, cut
+	// a relay that answered the small question and refuses this one (a rate
+	// limit, a dropped connection) must not pass for a key that did nothing
+	own, _, oldest, scaled, err := s.collect(ctx, relay, nostr.Filter{Authors: []nostr.PubKey{pk}, Since: since}, s.or(s.MaxOwn, 3000))
+	if err != nil {
+		return res, fmt.Errorf("%w: its own events: %v", ErrIncomplete, err)
 	}
 	var list nostr.Event // the newest follow list, which may be older than the window
 	if s.Local != nil {
@@ -173,23 +182,26 @@ func (s Source) Estimate(ctx context.Context, pk nostr.PubKey) (Result, error) {
 
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	var feed, mentions float64 // bytes over the window
+	var feed float64 // bytes over the window
+	var tagErr error
 	sem := make(chan struct{}, s.or(s.Parallel, 6))
-	run := func(f nostr.Filter, max int, add func(bytes int64, cut bool, oldest nostr.Timestamp)) {
+	run := func(f nostr.Filter, max int, add func(bytes int64, cut bool, oldest nostr.Timestamp, err error)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if _, b, oldest, cut, err := s.collect(ctx, relay, f, max); err == nil {
-				mu.Lock()
-				add(b, cut, oldest)
-				mu.Unlock()
-			}
+			_, b, oldest, cut, err := s.collect(ctx, relay, f, max)
+			mu.Lock()
+			add(b, cut, oldest, err)
+			mu.Unlock()
 		}()
 	}
 	for _, f := range sample {
-		run(nostr.Filter{Authors: []nostr.PubKey{f}, Since: since}, s.or(s.MaxFollow, 500), func(b int64, cut bool, oldest nostr.Timestamp) {
+		run(nostr.Filter{Authors: []nostr.PubKey{f}, Since: since}, s.or(s.MaxFollow, 500), func(b int64, cut bool, oldest nostr.Timestamp, err error) {
+			if err != nil {
+				return // not in the sample
+			}
 			res.Sampled++
 			if cut {
 				feed += float64(b) * stretch(now, since, oldest)
@@ -198,16 +210,29 @@ func (s Source) Estimate(ctx context.Context, pk nostr.PubKey) (Result, error) {
 			}
 		})
 	}
-	run(nostr.Filter{Tags: nostr.TagMap{"p": {pk.Hex()}}, Kinds: tagged, Since: since}, s.or(s.MaxTagged, 2000), func(b int64, cut bool, _ nostr.Timestamp) {
-		mentions, res.MentionsMore = float64(b), cut
+	perMonth := float64(Month) / float64(window)
+	run(nostr.Filter{Tags: nostr.TagMap{"p": {pk.Hex()}}, Kinds: tagged, Since: since}, s.or(s.MaxTagged, 2000), func(b int64, cut bool, oldest nostr.Timestamp, err error) {
+		tagErr = err
+		res.MentionsMore = cut
+		res.MentionsMonth = int64(float64(b) * perMonth)
+		// more than were read: not scaled up, and not shrunk either. The
+		// newest that were read are a month's worth unless they took
+		// longer than a month to arrive.
+		if covered := now.Unix() - int64(oldest); cut {
+			res.MentionsMonth = int64(float64(b) * min(float64(Month/time.Second)/float64(max(covered, 1)), 1))
+		}
 	})
 	wg.Wait()
-
-	perMonth := float64(Month) / float64(window)
+	if tagErr != nil {
+		return res, fmt.Errorf("%w: what tags it: %v", ErrIncomplete, tagErr)
+	}
+	// a sample of which most went unanswered says nothing about the rest
+	if res.Sampled*2 < len(sample) {
+		return res, fmt.Errorf("%w: %d of %d follows answered for", ErrIncomplete, res.Sampled, len(sample))
+	}
 	if res.Sampled > 0 {
 		res.FeedMonth = int64(feed / float64(res.Sampled) * float64(len(all)) * perMonth)
 	}
-	res.MentionsMonth = int64(mentions * perMonth)
 	return res, nil
 }
 
@@ -217,6 +242,10 @@ func (s Source) wait() time.Duration {
 	}
 	return 8 * time.Second
 }
+
+// enough is how many events a query that broke off must have brought for
+// them to be scaled to the window; with fewer it has failed.
+const enough = 100
 
 // stretch is the factor that scales events read back to oldest up to the
 // whole window since since: whoever publishes more than is read does so
@@ -229,9 +258,11 @@ func stretch(now time.Time, since, oldest nostr.Timestamp) float64 {
 
 // collect pages through f on r, newest first, until the relay has no more
 // or max events were read. Whatever limit the relay applies, a page that
-// brings nothing new ends it. cut reports that older events were left
-// unread: max was reached, or a page did not come in time. A relay that
-// sends nothing in time is an error.
+// brings nothing new ends it, and so does one too small to have been cut
+// short by the relay. cut reports that older events were left unread: max
+// was reached, or a page broke off (it did not come in time, the relay
+// refused it, the connection ended) after enough events to scale from. A
+// query that broke off before that is an error, not a key with few events.
 func (s Source) collect(ctx context.Context, r *nostr.Relay, f nostr.Filter, max int) (seen map[nostr.ID]int, bytes int64, oldest nostr.Timestamp, cut bool, err error) {
 	seen = map[nostr.ID]int{}
 	f.Limit = min(max, 500)
@@ -245,21 +276,24 @@ func (s Source) collect(ctx context.Context, r *nostr.Relay, f nostr.Filter, max
 			return seen, bytes, oldest, false, serr
 		}
 		var page []nostr.Event
-		late := false
+		var broke error // the page did not end with the relay saying that was all
 		for done := false; !done; {
 			select {
 			case e, ok := <-sub.Events:
 				if !ok {
-					done = true
+					done, broke = true, errors.New("the connection ended")
 					break
 				}
 				page = append(page, e)
+				if len(page) > 2*f.Limit+10 { // a relay that ignores the limit is not read for as long as it sends
+					done, broke = true, errors.New("the relay ignores the limit")
+				}
 			case <-sub.EndOfStoredEvents:
 				done = true
-			case <-sub.ClosedReason:
-				done = true
+			case reason := <-sub.ClosedReason:
+				done, broke = true, fmt.Errorf("refused: %s", reason)
 			case <-pctx.Done():
-				done, late = true, true
+				done, broke = true, context.DeadlineExceeded
 			}
 		}
 		sub.Unsub()
@@ -288,12 +322,19 @@ func (s Source) collect(ctx context.Context, r *nostr.Relay, f nostr.Filter, max
 			}
 		}
 		switch {
-		case late && len(seen) == 0:
-			return seen, bytes, oldest, false, context.DeadlineExceeded
-		case late:
-			return seen, bytes, oldest, true, nil // what came in time counts, for the time it covers
+		case broke != nil && len(seen) < enough:
+			// too little to scale from: one note read before a refusal is
+			// not a rate
+			return seen, bytes, oldest, false, broke
+		case broke != nil:
+			return seen, bytes, oldest, true, nil // what came counts, for the time it covers
 		case len(page) == 0 || fresh == 0 || len(seen) >= max:
 			return seen, bytes, oldest, len(seen) >= max, nil
+		case len(page) < f.Limit && len(page) < s.or(s.SmallPage, 50):
+			// fewer than was asked for, and fewer than any relay's own
+			// limit: that was all, and asking again to hear so is a query
+			// the relay can do without
+			return seen, bytes, oldest, false, nil
 		}
 		f.Until = oldest // inclusive: the ids seen drop the overlap
 	}

@@ -172,3 +172,26 @@ func waitUntil(t *testing.T, cond func() bool) {
 	}
 	t.Fatal("timed out")
 }
+
+// a lookup that blows up gives its key and its place back
+func TestEstimateSurvivesALookupThatPanics(t *testing.T) {
+	boom := true
+	url, e := estSite(t, func(context.Context, nostr.PubKey) (estimate.Result, error) {
+		if boom {
+			panic("boom")
+		}
+		return estimate.Result{Days: 90, Relay: "wss://r"}, nil
+	})
+	e.AtOnce = 1
+	k := nostr.GetPublicKey(nostr.Generate()).Hex()
+	if resp, err := http.Get(url + "/api/estimate/" + k); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode == 200 {
+			t.Fatal("a panic answered 200")
+		}
+	}
+	boom = false
+	if code, m := getJSON(t, url+"/api/estimate/"+k); code != 200 {
+		t.Fatalf("the same key after a panic: %d %v", code, m)
+	}
+}

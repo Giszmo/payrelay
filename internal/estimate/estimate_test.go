@@ -2,6 +2,7 @@ package estimate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"net/http/httptest"
@@ -25,10 +26,18 @@ type world struct {
 
 // newWorld is a public relay that gives at most page events per query.
 func newWorld(t *testing.T, page int) *world {
+	return newWorldWith(t, page, nil)
+}
+
+// newWorldWith lets setup change the relay before it serves.
+func newWorldWith(t *testing.T, page int, setup func(*khatru.Relay)) *world {
 	st := &slicestore.SliceStore{}
 	st.Init()
 	rl := khatru.NewRelay()
 	rl.UseEventstore(st, page)
+	if setup != nil {
+		setup(rl)
+	}
 	srv := httptest.NewServer(rl)
 	t.Cleanup(srv.Close)
 	return &world{t: t, store: st, url: "ws" + strings.TrimPrefix(srv.URL, "http"), now: time.Unix(1_800_000_000, 0)}
@@ -87,7 +96,9 @@ func TestEstimateAddsUpWhatAKeyDidInPublic(t *testing.T) {
 	// a stranger's follow list names the key as well, and is no mention
 	w.post(stranger, 3, day, "", nostr.Tag{"p", nostr.GetPublicKey(me).Hex()})
 
-	res, err := w.source().Estimate(context.Background(), nostr.GetPublicKey(me))
+	src := w.source()
+	src.SmallPage = 1 // this relay's pages are smaller than any real one's: none is taken for the last
+	res, err := src.Estimate(context.Background(), nostr.GetPublicKey(me))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,11 +231,138 @@ func TestEstimateDoesNotScaleABurst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.MentionsMore || res.MentionsMonth != 100*tagged/3 {
-		t.Errorf("mentions %d a month (more: %v), want the %d read, as a month of the window", res.MentionsMonth, res.MentionsMore, 100*tagged/3)
+	// the 100 that were read all came today: a month has at least those, not a third of them
+	if !res.MentionsMore || res.MentionsMonth != 100*tagged {
+		t.Errorf("mentions %d a month (more: %v), want the %d read", res.MentionsMonth, res.MentionsMore, 100*tagged)
 	}
 	// 100 notes read, taken to cover a day: 9,000 in the window, 3,000 a month
 	if want := 3000 * note; res.FeedMonth < want-want/100 || res.FeedMonth > want+want/100 {
 		t.Errorf("feed %d a month, want %d", res.FeedMonth, want)
+	}
+}
+
+// more mentions than are read, spread over more than a month: the newest
+// are brought down to a month by the time they cover, never up
+func TestEstimateOfSteadyMentionsPastTheLimit(t *testing.T) {
+	w := newWorld(t, 50)
+	me, fan := nostr.Generate(), nostr.Generate()
+	var tagged int64
+	for i := range 200 { // one every 9.6 hours over 80 days
+		tagged = w.post(fan, 7, time.Duration(i)*80*day/200, "+", nostr.Tag{"p", nostr.GetPublicKey(me).Hex()})
+	}
+	s := w.source()
+	s.MaxTagged = 100
+	res, err := s.Estimate(context.Background(), nostr.GetPublicKey(me))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the newest 100 cover 39.6 days: 75.8 of them a month
+	want := float64(100*tagged) * 30 / 39.6
+	if got := float64(res.MentionsMonth); !res.MentionsMore || got < want*0.98 || got > want*1.02 {
+		t.Errorf("mentions %.0f a month (more: %v), want about %.0f", got, res.MentionsMore, want)
+	}
+}
+
+// a relay that answers the first small question and refuses the rest (a
+// rate limit) gives no estimate: half an answer would read as a key that
+// does nothing, and be kept as that
+func TestEstimateFromARelayThatRefusesIsAnError(t *testing.T) {
+	refuse := func(what func(nostr.Filter) bool) func(*khatru.Relay) {
+		return func(rl *khatru.Relay) {
+			rl.OnRequest = func(_ context.Context, f nostr.Filter) (bool, string) {
+				if what(f) {
+					return true, "rate-limited: slow down"
+				}
+				return false, ""
+			}
+		}
+	}
+	seed := func(w *world) nostr.PubKey {
+		me := nostr.Generate()
+		var tags nostr.Tags
+		for range 6 {
+			f := nostr.Generate()
+			tags = append(tags, nostr.Tag{"p", nostr.GetPublicKey(f).Hex()})
+			w.post(f, 1, day, "a note")
+		}
+		w.post(me, 3, day, "", tags...)
+		w.post(me, 1, day, "mine")
+		return nostr.GetPublicKey(me)
+	}
+	isList := func(f nostr.Filter) bool { return len(f.Kinds) == 1 && f.Kinds[0] == 3 }
+	for name, what := range map[string]func(nostr.Filter) bool{
+		"everything but the follow list": func(f nostr.Filter) bool { return !isList(f) },
+		"what tags the key":              func(f nostr.Filter) bool { return len(f.Tags) > 0 },
+	} {
+		w := newWorldWith(t, 50, refuse(what))
+		res, err := w.source().Estimate(context.Background(), seed(w))
+		if !errors.Is(err, ErrIncomplete) {
+			t.Errorf("%s refused: %+v, %v; want ErrIncomplete", name, res, err)
+		}
+	}
+	// most of the follows unanswered: the sample says nothing
+	n := 0
+	w := newWorldWith(t, 50, refuse(func(f nostr.Filter) bool {
+		if len(f.Authors) == 1 && len(f.Kinds) == 0 && len(f.Tags) == 0 {
+			n++
+			return n > 3 // the key itself and two of its six follows get through
+		}
+		return false
+	}))
+	s := w.source()
+	s.Parallel = 1
+	if res, err := s.Estimate(context.Background(), seed(w)); !errors.Is(err, ErrIncomplete) {
+		t.Errorf("four of six follows refused: %+v, %v; want ErrIncomplete", res, err)
+	}
+	// one follow in six unanswered is a smaller sample, not a failure
+	n = 0
+	w = newWorldWith(t, 50, refuse(func(f nostr.Filter) bool {
+		if len(f.Authors) == 1 && len(f.Kinds) == 0 && len(f.Tags) == 0 {
+			n++
+			return n == 4
+		}
+		return false
+	}))
+	s = w.source()
+	s.Parallel = 1
+	if res, err := s.Estimate(context.Background(), seed(w)); err != nil || res.Sampled != 5 || res.Follows != 6 || res.FeedMonth == 0 {
+		t.Errorf("one of six follows refused: %+v, %v", res, err)
+	}
+}
+
+// a query refused after a first page: with enough read it is scaled from
+// what came, with a handful it has failed
+func TestEstimateOfAQueryThatBreaksOff(t *testing.T) {
+	for _, c := range []struct {
+		notes, page int
+		fails       bool
+	}{{400, 150, false}, {120, 60, true}} {
+		n := 0
+		w := newWorldWith(t, c.page, func(rl *khatru.Relay) {
+			rl.OnRequest = func(_ context.Context, f nostr.Filter) (bool, string) {
+				if len(f.Authors) == 1 && len(f.Kinds) == 0 {
+					n++
+					return n > 1, "rate-limited: slow down"
+				}
+				return false, ""
+			}
+		})
+		me := nostr.Generate()
+		var size int64
+		for i := range c.notes {
+			size = w.post(me, 1, time.Duration(i)*80*day/time.Duration(c.notes), "a note")
+		}
+		res, err := w.source().Estimate(context.Background(), nostr.GetPublicKey(me))
+		if c.fails {
+			if !errors.Is(err, ErrIncomplete) {
+				t.Errorf("%d notes read before the refusal: %+v, %v; want ErrIncomplete", c.page, res, err)
+			}
+			continue
+		}
+		// 150 of 400 notes over 80 days were read: scaled to the 90, as if it went on like that
+		want := float64(int64(c.notes)*size) * 90 / 80
+		if got := float64(res.Published); err != nil || !res.OwnScaled || got < want*0.97 || got > want*1.03 {
+			t.Errorf("%d notes read before the refusal: %.0f bytes (scaled %v, %v), want about %.0f", c.page, got, res.OwnScaled, err, want)
+		}
 	}
 }
