@@ -155,6 +155,30 @@ async function getInvoice() {
   }, 2000);
 }
 
+// npub is a hex public key as its npub: what the field asks for and what people
+// know as theirs, where 64 hex digits could as well be a secret key. Anything
+// else is returned as it came.
+function npub(hex) {
+  if (!/^[0-9a-f]{64}$/.test(hex)) return hex;
+  const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  const data = [];
+  let acc = 0, bits = 0;
+  for (let i = 0; i < 64; i += 2) {
+    acc = ((acc << 8) | parseInt(hex.slice(i, i + 2), 16)) & 0xfff;
+    for (bits += 8; bits >= 5; bits -= 5) data.push((acc >> (bits - 5)) & 31);
+  }
+  data.push((acc << (5 - bits)) & 31); // 256 bits leave one over
+  let c = 1; // the bech32 checksum over "npub" and the data
+  for (const v of [3, 3, 3, 3, 0, 14, 16, 21, 2, ...data, 0, 0, 0, 0, 0, 0]) {
+    const top = c >>> 25;
+    c = ((c & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i++) if ((top >> i) & 1) c ^= gen[i];
+  }
+  c ^= 1;
+  for (let i = 5; i >= 0; i--) data.push((c >>> (5 * i)) & 31);
+  return 'npub1' + data.map(d => 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'[d]).join('');
+}
+
 async function sha256hex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -184,7 +208,7 @@ async function signin() {
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
   $('email').value = a.notify.email || '';
   $('emailBox').hidden = m !== 'email';
-  if (!$('key').value) $('key').value = a.pubkey;
+  if (!$('key').value) $('key').value = npub(a.pubkey);
 }
 
 async function saveNotify() {
@@ -202,7 +226,7 @@ $('payBtn').onclick = getInvoice;
 $('signin').onclick = signin;
 $('saveNotify').onclick = saveNotify;
 $('copy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('bolt').textContent); };
-$('usekey').onclick = async () => { $('key').value = await window.nostr.getPublicKey(); };
+$('usekey').onclick = async () => { $('key').value = npub(await window.nostr.getPublicKey()); };
 setTimeout(() => { if (window.nostr) $('usekey').hidden = false; }, 300);
 const q = new URLSearchParams(location.search).get('npub');
 if (q) $('key').value = q;
