@@ -36,10 +36,12 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
   bounds keep an attacker from doing much with it:
   - the budget is per UTC day, and once it is used up readers are ordinary
     visitors again until the next day;
-  - one address (an IPv6 /64) may use 5% of a day's budget
+  - one address (an IPv6 /48) may use 5% of a day's budget
     (`-public-ip-share`), after which that address is a visitor;
-  - what a filter costs is measured and charged, each event before it is
-    sent, so a budget is overdrawn by one query's work at most;
+  - a filter's fixed cost and each event are taken from the budget before
+    the query runs and before the event is sent; only the store's time is
+    charged afterwards, so a budget is overdrawn by the work of the few
+    queries running at that moment at most;
   - paid queries run on a few slots of their own (`-public-queries`), and
     the connections reading this way are bounded (`-public-conns`, 20 per
     address) and lose their place after 10 minutes without a paid read, so

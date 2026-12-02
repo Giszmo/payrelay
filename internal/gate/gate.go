@@ -983,21 +983,20 @@ func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Ev
 			}
 		}
 		if g.Public != nil && c.view == nil && !internal {
-			if pks := g.Public.payers(f); pks != nil {
-				// onRead let the filter in on a budget. If that is gone by
-				// now and the connection has no stranger slot to read on,
-				// this one query is a visitor's all the same: the stranger
-				// queue could only answer it with nothing
-				open := g.Public.open(pks, c.ip)
-				if open || (c.public.Load() && !c.stranger.Load()) {
-					return g.publicQuery(ctx, c, q, f, pks, shown, open)
-				}
+			if pks := g.Public.payers(f); pks != nil && g.Public.open(pks, c.ip) {
+				return g.publicQuery(ctx, c, q, f, pks, shown)
 			}
 		}
 		if f.Limit <= 0 || f.Limit > g.cfg.StrangerLimit {
 			f.Limit = g.cfg.StrangerLimit
 		}
 		return func(yield func(nostr.Event) bool) {
+			// onRead let a filter in on a publisher's budget that is gone by
+			// now: a visitor's query, for which the connection needs a
+			// visitor's slot
+			if !g.visitorSlot(c) {
+				return
+			}
 			if !g.strangerQ.acquire(ctx, 2*time.Second) {
 				return // busy: the stranger gets EOSE with nothing
 			}

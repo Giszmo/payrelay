@@ -120,8 +120,9 @@ func TestPublicBudgetRunsOutIntoVisitorService(t *testing.T) {
 	if n := served / 339; n < 15 || n > 25 {
 		t.Fatalf("paid for about %d events (%d bytes), want about 20", n, served)
 	}
-	if f := pub.Get(e.pk()); f.Spent > 9+1.01 {
-		t.Fatalf("spent %v of 9: overdrawn by more than the query's own cost", f.Spent)
+	// nothing but the store's time is charged after the fact, and that costs nothing here
+	if f := pub.Get(e.pk()); f.Spent > 9 || f.Spent < 8 {
+		t.Fatalf("spent %v of 9", f.Spent)
 	}
 	if pub.Stats.NoBudget.Load() == 0 {
 		t.Fatal("the budget running out was not counted")
@@ -135,7 +136,7 @@ func TestPublicBudgetRunsOutIntoVisitorService(t *testing.T) {
 	}
 	// tomorrow there is a budget again
 	pub.Now = func() time.Time { return time.Now().Add(24 * time.Hour) }
-	if f := pub.Get(e.pk()); f.Spent != 0 || f.Total < 9 {
+	if f := pub.Get(e.pk()); f.Spent != 0 || f.Total < 8 {
 		t.Fatalf("next day: spent %v total %v", f.Spent, f.Total)
 	}
 	fresh := e.dialFrom("203.0.113.9")
@@ -166,7 +167,7 @@ func TestPublicShareOfOneAddress(t *testing.T) {
 	if !strings.HasPrefix(reason, "auth-required:") {
 		t.Fatalf("an address past its share still reads without a slot: %d events", n)
 	}
-	if f := pub.Get(e.pk()); f.Spent > 20+12 {
+	if f := pub.Get(e.pk()); f.Spent > 20 || f.Spent < 19 {
 		t.Fatalf("one address spent %v with a share of 20", f.Spent)
 	}
 	if pub.Stats.NoShare.Load() == 0 {
@@ -177,8 +178,8 @@ func TestPublicShareOfOneAddress(t *testing.T) {
 	if n, _ := other.req("a", e.paid()); n != 30 || m.served.Load() == served {
 		t.Fatalf("another address: %d events, charged %d", n, m.served.Load()-served)
 	}
-	// an IPv6 subscriber has a /64 of addresses, and one share
-	if a, b := ipKey("2001:db8:1:2:aaaa::1"), ipKey("2001:db8:1:2:bbbb::2"); a != b || a == ipKey("2001:db8:1:3::1") || ipKey("203.0.113.1") != "203.0.113.1" {
+	// an IPv6 address counts as its /48, which is what one person gets for free
+	if a, b := ipKey("2001:db8:1:2:aaaa::1"), ipKey("2001:db8:1:ffff:bbbb::2"); a != b || a == ipKey("2001:db8:2:2::1") || ipKey("203.0.113.1") != "203.0.113.1" {
 		t.Fatalf("address keys: %q %q", a, b)
 	}
 }
@@ -388,4 +389,37 @@ func slicesRepeat(pk nostr.PubKey, n int) []nostr.PubKey {
 	}
 	out[0] = pk
 	return out
+}
+
+// a burst of filters let in while a little of a share was left: when their
+// turn comes, those that find nothing left are not charged, and without a
+// stranger slot they get nothing
+func TestPublicBurstIsNotChargedPastTheShare(t *testing.T) {
+	cfg := testConfig()
+	cfg.StrangerConns, cfg.StrangerMax = 0, 0
+	e, pub, m := publicEnv(t, cfg, 1, func(pc *PublicConfig) { pc.IPShare, pc.Queries = 0.001, 1 }) // 10 msat of 10,000
+	cl := e.dial()
+	const burst = 200
+	id := strings.Repeat("0", 64) // matches nothing: only the filter's fixed cost of 1 msat
+	for i := range burst {
+		cl.send("REQ", fmt.Sprint("b", i), map[string]any{"ids": []string{id}, "authors": []string{e.pk().Hex()}, "kinds": []int{1}})
+	}
+	done := 0
+	for done < burst {
+		switch m := cl.read(); m[0] {
+		case "EOSE", "CLOSED":
+			done++
+		}
+	}
+	f := pub.Get(e.pk())
+	if f.Spent > 10 {
+		t.Fatalf("a burst from one address spent %v with a share of 10", f.Spent)
+	}
+	// the connection (1) and at most 9 filters were paid, and that is what the ledger is told
+	if q := m.queries.Load(); q > 9 || q < 1 {
+		t.Fatalf("%d queries metered with a share of 10", q)
+	}
+	if e.gate.StrangerConns() != 0 {
+		t.Fatalf("strangers %d with no allotment", e.gate.StrangerConns())
+	}
 }

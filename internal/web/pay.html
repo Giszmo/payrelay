@@ -175,10 +175,12 @@ async function getInvoice() {
 function poolText(p) {
   if (!p) return '';
   if (!p.checked) return 'Follow lists are read every few minutes. This line will then say whom the sponsor pool is open to.';
-  if (!p.list) return 'No follow list (kind 3) was found for this npub, here or on the public relays we ask, so the sponsor pool sponsors nobody yet. It does not expire, and it starts working when a list shows up.';
+  const mins = Math.round(p.checked_ago_s / 60);
+  const when = ' Follow lists were last read ' + (mins < 1 ? 'less than a minute' : mins === 1 ? 'a minute' : fmt(mins, 0) + ' minutes') + ' ago.';
+  if (!p.list) return 'No follow list (kind 3) was found for this npub, here or on the public relays we ask, so the sponsor pool sponsors nobody yet. It does not expire, and it starts working when a list shows up. To be sure yours is seen, publish it to this relay.' + when;
   const bad = !p.invalid ? '' : ' ' + (p.invalid === 1 ? 'One entry in the follow list is not a valid public key and sponsors' : fmt(p.invalid, 0) + ' entries in the follow list are not valid public keys and sponsor') + ' nobody. A follow list holds public keys (npub), never secret ones.';
-  if (!p.sponsored) return 'The follow list names nobody the sponsor pool could be open to.' + bad;
-  return 'The sponsor pool is open to ' + (p.sponsored === 1 ? 'the one key' : 'the ' + fmt(p.sponsored, 0) + ' keys') + ' this npub follows.' + bad;
+  if (!p.sponsored) return 'The follow list names nobody the sponsor pool could be open to.' + bad + when;
+  return 'The sponsor pool is open to ' + (p.sponsored === 1 ? 'the one key' : 'the ' + fmt(p.sponsored, 0) + ' keys') + ' this npub follows.' + bad + when;
 }
 
 // watchPool shows poolText under a paid invoice. The job looks at a new

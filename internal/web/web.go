@@ -256,6 +256,9 @@ type poolInfo struct {
 	List      bool `json:"list"`      // it found a follow list
 	Sponsored int  `json:"sponsored"` // keys the pool is open to
 	Invalid   int  `json:"invalid"`   // entries of the list that are no public key
+	// Ago is how many seconds ago the job looked: a list changed since
+	// then is not in the counts yet.
+	Ago int64 `json:"checked_ago_s"`
 }
 
 // pool describes pk's sponsor pool as the trust job last saw it, for a
@@ -272,7 +275,8 @@ func (s *Server) pool(pk nostr.PubKey, since time.Time) *poolInfo {
 	if !ok || checked.Before(since) {
 		return &poolInfo{}
 	}
-	return &poolInfo{Checked: true, List: p.List, Sponsored: p.Sponsored, Invalid: p.Invalid}
+	return &poolInfo{Checked: true, List: p.List, Sponsored: p.Sponsored, Invalid: p.Invalid,
+		Ago: max(int64(time.Since(checked).Seconds()), 0)}
 }
 
 func (s *Server) qr(w http.ResponseWriter, r *http.Request) {

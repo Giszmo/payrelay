@@ -31,9 +31,13 @@ import (
 //     it. An attacker burns one day's budget at most.
 //   - One address may use a share of a day's budget (IPShare), after which
 //     that address is a visitor. Draining a budget takes many addresses.
+//     An IPv6 address counts as its /48.
 //   - Only filters that name publishers as authors and kinds each of them
-//     listed are paid for, up to Limit events. What such a filter costs is
-//     measured and charged, so an expensive one eats its asker's share.
+//     listed are paid for, up to Limit events. A filter's fixed cost and
+//     each event are taken from the budget beforehand, and where there is
+//     not enough left the query is a visitor's. Only the store's time is
+//     charged afterwards, so a budget is overdrawn by the work of the
+//     queries running at that moment at most, and those are few.
 //   - Public queries run on a few slots of their own (Queries), and the
 //     connections that only read this way are bounded (Conns, ConnsPerIP),
 //     so no amount of them takes the store from members.
@@ -44,7 +48,9 @@ import (
 // from the publisher's sponsors, and is, for one flush interval at most.
 type PublicConfig struct {
 	// IPShare is the most one address may use of a publisher's daily
-	// budget, as a share of it. An IPv6 address counts as its /64.
+	// budget, as a share of it. An IPv6 address counts as its /48: that is
+	// what a tunnel broker hands anyone for free, and 65,536 /64s of one
+	// person would be as many shares.
 	IPShare float64
 	// MaxKinds is how many kinds a publisher may list.
 	MaxKinds int
@@ -103,9 +109,10 @@ type Public struct {
 	Funded func(pk nostr.PubKey) bool
 	Now    func() time.Time
 
-	mu    sync.Mutex
-	funds map[nostr.PubKey]*PublicFund
-	dirty bool
+	saveMu sync.Mutex // one Save at a time: a later one must not land before an earlier one
+	mu     sync.Mutex
+	funds  map[nostr.PubKey]*PublicFund
+	dirty  bool
 
 	Stats PublicStats
 }
@@ -147,6 +154,8 @@ func (p *Public) Load() error {
 
 // Save writes the settings and budgets if they changed.
 func (p *Public) Save() error {
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
 	p.mu.Lock()
 	if !p.dirty || p.Path == "" {
 		p.dirty = false
@@ -285,11 +294,10 @@ func (p *Public) payers(f nostr.Filter) []nostr.PubKey {
 // charged the filter's fixed cost, whatever is left of its budget.
 const maxPublicAuthors = 20
 
-// ipKey is what an address is counted as: itself, or its /64 for IPv6,
-// where one subscriber has that many addresses.
+// ipKey is what an address is counted as: itself, or its /48 for IPv6.
 func ipKey(ip string) string {
 	if a, err := netip.ParseAddr(ip); err == nil && a.Is6() && !a.Is4In6() {
-		if pf, err := a.Prefix(64); err == nil {
+		if pf, err := a.Prefix(48); err == nil {
 			return pf.Masked().String()
 		}
 	}
@@ -327,11 +335,12 @@ func (p *Public) add(f *PublicFund, ip string, msat float64) {
 	p.dirty = true
 }
 
-// open reports whether every one of pks can pay for a read from ip now: it
-// has a balance, and its budget and ip's share of it are not used up. A
-// filter is paid by all its authors or by none.
+// open reports whether every one of pks can pay for a filter from ip now:
+// it has a balance, and its budget and ip's share of it have a filter's
+// fixed cost left. A filter is paid by all its authors or by none.
 func (p *Public) open(pks []nostr.PubKey, ip string) bool {
-	if len(pks) == 0 || p.Price == nil || p.Price(0, 1, 0, 0) <= 0 {
+	fee := p.price(0, 1, 0, 0)
+	if len(pks) == 0 || fee <= 0 {
 		return false
 	}
 	for _, pk := range pks {
@@ -347,7 +356,7 @@ func (p *Public) open(pks []nostr.PubKey, ip string) bool {
 		if f == nil || f.DayMsat <= 0 {
 			return false
 		}
-		if left, short := p.left(f, ip); left <= 0 {
+		if left, short := p.left(f, ip); left < fee {
 			short.Add(1)
 			return false
 		}
@@ -378,6 +387,36 @@ func (p *Public) spend(pk nostr.PubKey, ip string, msat float64) bool {
 	return true
 }
 
+// reserve takes msat from the budget of each of pks for a read from ip, from
+// all of them or from none.
+func (p *Public) reserve(pks []nostr.PubKey, ip string, msat float64) bool {
+	if msat <= 0 {
+		return false
+	}
+	for _, pk := range pks {
+		if p.Funded != nil && !p.Funded(pk) {
+			return false
+		}
+	}
+	ip = ipKey(ip)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pk := range pks {
+		f := p.funds[pk]
+		if f == nil || f.DayMsat <= 0 {
+			return false
+		}
+		if left, short := p.left(f, ip); left < msat {
+			short.Add(1)
+			return false
+		}
+	}
+	for _, pk := range pks {
+		p.add(p.funds[pk], ip, msat)
+	}
+	return true
+}
+
 // charge counts msat that was used already, whatever is left.
 func (p *Public) charge(pk nostr.PubKey, ip string, msat float64) {
 	ip = ipKey(ip)
@@ -405,7 +444,7 @@ func (p *Public) price(served, queries int64, work time.Duration, conns int64) f
 func (g *Gate) takePublic(c *conn, first nostr.PubKey) bool {
 	c.admit.Lock()
 	defer c.admit.Unlock()
-	if c.public.Load() {
+	if c.public.Load() || c.admitted.Load() { // a member by now needs no place
 		return true
 	}
 	ip := ipKey(c.ip)
@@ -424,6 +463,10 @@ func (g *Gate) takePublic(c *conn, first nostr.PubKey) bool {
 	if _, ok := g.conns.Load(c.ws); !ok {
 		g.dropPublic(c) // it disconnected meanwhile, and nothing else would give the place back
 		return false
+	}
+	if c.admitted.Load() {
+		g.dropPublic(c) // its AUTH got through meanwhile
+		return true
 	}
 	g.Public.Stats.Conns.Add(1)
 	g.Public.charge(first, c.ip, g.Public.price(0, 0, 0, 1))
@@ -473,17 +516,32 @@ func (g *Gate) sweepPublic(now time.Time) {
 	})
 }
 
-// asVisitor moves a public connection to a stranger slot, and reports
-// whether there was one. Without one the connection is closed, as a
+// asVisitor takes c's place among the public connections: it goes on as a
+// visitor on a stranger slot, or is closed when there is none, as a
 // stranger above the allotment is.
-func (g *Gate) asVisitor(c *conn) bool {
-	if c.admitted.Load() {
-		return true
+func (g *Gate) asVisitor(c *conn) {
+	if !g.visitorSlot(c) {
+		g.dropPublic(c)
+		g.close(c)
 	}
-	if !c.stranger.Load() {
+}
+
+// visitorSlot reports whether c may be served as a visitor: it holds a
+// stranger slot, or takes one now and gives its public place back. A member
+// needs neither.
+func (g *Gate) visitorSlot(c *conn) bool {
+	if !c.admitted.Load() && !c.stranger.Load() {
+		if c.closed.Load() {
+			return false
+		}
 		if ok, _ := g.takeSlot(c); !ok {
-			g.dropPublic(c)
-			g.close(c)
+			return false
+		}
+		if _, ok := g.conns.Load(c.ws); !ok {
+			// it disconnected meanwhile, and nothing else would give the slot back
+			if c.stranger.Swap(false) {
+				g.strangerConns.Add(-1)
+			}
 			return false
 		}
 	}
@@ -493,17 +551,15 @@ func (g *Gate) asVisitor(c *conn) bool {
 
 // publicQuery runs f, which pks pay for, for the stranger c. It waits its
 // turn among the paid queries, so they never take more of the store than
-// their slots. Each event is taken from its author's budget before it is
-// sent; when a budget or the asker's share of it runs out mid-query, the
-// rest is a visitor's query and ends at a visitor's limit. With paid false
-// it is a visitor's from the start, and nobody is charged.
-func (g *Gate) publicQuery(ctx context.Context, c *conn, q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], f nostr.Filter, pks []nostr.PubKey, shown func(iter.Seq[nostr.Event]) iter.Seq[nostr.Event], paid bool) iter.Seq[nostr.Event] {
+// their slots. The filter's fixed cost is taken from every payer's budget
+// once the query has its turn, and each event from its author's before it
+// is sent. Where a budget, or the asker's share of it, does not reach, the
+// query is a visitor's from there on: it needs a visitor's slot if it has
+// sent nothing yet, and ends at a visitor's limit.
+func (g *Gate) publicQuery(ctx context.Context, c *conn, q func(context.Context, nostr.Filter) iter.Seq[nostr.Event], f nostr.Filter, pks []nostr.PubKey, shown func(iter.Seq[nostr.Event]) iter.Seq[nostr.Event]) iter.Seq[nostr.Event] {
 	limit := g.Public.Cfg.Limit
 	if limit <= 0 {
 		limit = defaultPage
-	}
-	if !paid {
-		limit = g.cfg.StrangerLimit
 	}
 	if f.Limit <= 0 || f.Limit > limit {
 		f.Limit = limit
@@ -512,24 +568,36 @@ func (g *Gate) publicQuery(ctx context.Context, c *conn, q func(context.Context,
 		if !g.pubQ.acquire(ctx, 10*time.Second) {
 			return // busy: EOSE with nothing, as a stranger gets
 		}
-		defer g.pubQ.release()
-		if paid {
-			g.Public.Stats.Queries.Add(1)
-			c.paidAt.Store(time.Now().Unix())
+		// only now: of a burst of filters let in while a little was left,
+		// those that find nothing left when their turn comes are not charged
+		if !g.Public.reserve(pks, c.ip, g.Public.price(0, 1, 0, 0)) {
+			g.pubQ.release()
+			if !g.visitorSlot(c) || !g.strangerQ.acquire(ctx, 2*time.Second) {
+				return
+			}
+			defer g.strangerQ.release()
+			f.Limit = min(f.Limit, max(g.cfg.StrangerLimit, 1))
+			for evt := range shown(q(ctx, f)) {
+				if c.closed.Load() || !yield(evt) {
+					return
+				}
+			}
+			return
 		}
-		start, handed, sent, paying := time.Now(), time.Duration(0), 0, paid
+		defer g.pubQ.release()
+		g.Public.Stats.Queries.Add(1)
+		c.paidAt.Store(time.Now().Unix())
+		start, handed, sent, paying := time.Now(), time.Duration(0), 0, true
 		var old nostr.Timestamp // reads of events before this count toward making them free
 		if g.cfg.ReadAge > 0 {
 			old = nostr.Timestamp(start.Add(-g.cfg.ReadAge).Unix())
 		}
 		defer func() {
-			if !paid {
-				return
-			}
-			// the filter's fixed cost and the store's time, shared by its payers
+			// the store's time, shared by the payers; the meter adds the
+			// fixed cost that was reserved above
 			work := (time.Since(start) - handed) / time.Duration(len(pks))
 			for _, pk := range pks {
-				g.Public.charge(pk, c.ip, g.Public.price(0, 1, work, 0))
+				g.Public.charge(pk, c.ip, g.Public.price(0, 0, work, 0))
 				if g.Meter != nil {
 					g.Meter.Queried(pk, work)
 				}
@@ -585,12 +653,5 @@ func (g *Gate) publicLive(c *conn, f nostr.Filter, e nostr.Event) bool {
 			return true
 		}
 	}
-	if c.stranger.Load() {
-		return true
-	}
-	if ok, _ := g.takeSlot(c); ok {
-		g.dropPublic(c)
-		return true
-	}
-	return false
+	return g.visitorSlot(c)
 }

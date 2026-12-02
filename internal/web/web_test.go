@@ -309,6 +309,11 @@ func TestPaidInvoiceAndAccountSayWhomThePoolSponsors(t *testing.T) {
 	set(trust.Pool{List: true, Entries: 5, Invalid: 2, Sponsored: 3}, time.Now().Add(time.Second), true)
 	want(status(hash)["pool"], true, true, 3, 2)
 	want(account()["pool"], true, true, 3, 2)
+	// how old the counts are goes with them
+	set(trust.Pool{List: true, Entries: 5, Invalid: 2, Sponsored: 3}, time.Now().Add(-5*time.Minute), true)
+	if ago := account()["pool"].(map[string]any)["checked_ago_s"].(float64); ago < 299 || ago > 302 {
+		t.Fatalf("checked %v s ago, want 300", ago)
+	}
 	// or no list at all
 	set(trust.Pool{}, time.Now().Add(time.Second), true)
 	want(status(hash)["pool"], true, false, 0, 0)

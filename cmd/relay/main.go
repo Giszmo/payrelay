@@ -86,7 +86,7 @@ func main() {
 	pubCfg := gate.DefaultPublicConfig()
 	publicPath := flag.String("public-reads", "public-reads.json", "paid public reads: the kinds each paying member lets anyone read at the member's cost, the daily budget it set and what was spent of it (\"\": not offered)")
 	publicMaxDay := flag.Int64("public-max-day-sats", pubCfg.MaxDayMsat/1000, "the largest daily budget a member may set for public reads")
-	flag.Float64Var(&pubCfg.IPShare, "public-ip-share", pubCfg.IPShare, "the most one address (an IPv6 /64) may use of a member's daily budget for public reads, as a share of it; past it the address is served as a visitor")
+	flag.Float64Var(&pubCfg.IPShare, "public-ip-share", pubCfg.IPShare, "the most one address (an IPv6 /48) may use of a member's daily budget for public reads, as a share of it; past it the address is served as a visitor")
 	flag.IntVar(&pubCfg.Queries, "public-queries", pubCfg.Queries, "paid public queries running at once: they wait for one another, never for members")
 	flag.IntVar(&pubCfg.Conns, "public-conns", pubCfg.Conns, "connections that read on members' budgets without a stranger slot, and are not shed with the strangers")
 	flag.IntVar(&pubCfg.ConnsPerIP, "public-conns-per-ip", pubCfg.ConnsPerIP, "such connections from one address")
