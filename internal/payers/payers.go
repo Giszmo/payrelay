@@ -111,13 +111,15 @@ func (p payer) encode() []byte {
 
 // Set records pk as the payer of id, stored now.
 func (ix *Index) Set(id nostr.ID, pk nostr.PubKey) error {
-	return ix.set(id, pk, time.Now())
+	return ix.setAt(id, pk, time.Now())
 }
 
-func (ix *Index) set(id nostr.ID, pk nostr.PubKey, at time.Time) error {
-	return ix.env.Update(func(txn *lmdb.Txn) error {
-		return txn.Put(ix.dbi, id[:], payer{pk: pk, stored: at.Unix()}.encode(), 0)
-	})
+func (ix *Index) setAt(id nostr.ID, pk nostr.PubKey, at time.Time) error {
+	return ix.env.Update(func(txn *lmdb.Txn) error { return ix.set(txn, id, pk, at) })
+}
+
+func (ix *Index) set(txn *lmdb.Txn, id nostr.ID, pk nostr.PubKey, at time.Time) error {
+	return txn.Put(ix.dbi, id[:], payer{pk: pk, stored: at.Unix()}.encode(), 0)
 }
 
 // Payer is the key that pays, or paid, for id, if the index knows it.
@@ -137,22 +139,62 @@ func (ix *Index) Payer(id nostr.ID) (nostr.PubKey, bool) {
 
 // Take removes id's payer and returns it if the payer is billed for id: a
 // free event relieves nobody, since its payer no longer pays for it.
-func (ix *Index) Take(id nostr.ID) (nostr.PubKey, bool) {
-	var pk nostr.PubKey
-	found := false
-	ix.env.Update(func(txn *lmdb.Txn) error {
-		if err := txn.Del(ix.reads, id[:], nil); err != nil && !lmdb.IsNotFound(err) {
-			return err
-		}
-		v, err := txn.Get(ix.dbi, id[:])
-		if err != nil {
-			return nil
-		}
-		p, ok := decodePayer(v)
-		pk, found = p.pk, ok && !p.free
-		return txn.Del(ix.dbi, id[:], nil)
+func (ix *Index) Take(id nostr.ID) (pk nostr.PubKey, billed bool) {
+	ix.env.Update(func(txn *lmdb.Txn) (err error) {
+		pk, billed, err = ix.take(txn, id)
+		return err
 	})
-	return pk, found
+	return pk, billed
+}
+
+func (ix *Index) take(txn *lmdb.Txn, id nostr.ID) (pk nostr.PubKey, billed bool, err error) {
+	if err := txn.Del(ix.reads, id[:], nil); err != nil && !lmdb.IsNotFound(err) {
+		return pk, false, err
+	}
+	v, err := txn.Get(ix.dbi, id[:])
+	if err != nil {
+		return pk, false, nil
+	}
+	p, ok := decodePayer(v)
+	return p.pk, ok && !p.free, txn.Del(ix.dbi, id[:], nil)
+}
+
+// Op is one change to who pays for what: Payer pays for the event ID from
+// now on, or, if Gone, the event is gone and nobody does.
+type Op struct {
+	ID   nostr.ID
+	Gone bool
+	// Payer is given unless Gone. For a Gone one Apply sets it, and Billed,
+	// which says that Payer was billed for the event up to now: a free
+	// event, and one without a payer, relieve nobody.
+	Payer  nostr.PubKey
+	Billed bool
+}
+
+// Apply makes the changes in the order given and in one transaction: all of
+// them or, with an error, none, and what it set in ops then means nothing.
+// One transaction is one sync of the disk, which is most of what a change
+// costs.
+func (ix *Index) Apply(ops []Op) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	now := time.Now()
+	return ix.env.Update(func(txn *lmdb.Txn) error {
+		for i := range ops {
+			op := &ops[i]
+			var err error
+			if op.Gone {
+				op.Payer, op.Billed, err = ix.take(txn, op.ID)
+			} else {
+				err = ix.set(txn, op.ID, op.Payer, now)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // Read counts one billed read of id, an event of size bytes. It only adds

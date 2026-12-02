@@ -40,9 +40,9 @@ func newEnv(t *testing.T, cfg Config, seed int) *env {
 	return newEnvWith(t, cfg, seed, nil)
 }
 
-// newEnvWith is newEnv with setup run on the relay before the gate is
-// installed, to put something between the gate and the store.
-func newEnvWith(t *testing.T, cfg Config, seed int, setup func(*khatru.Relay)) *env {
+// newEnvWith is newEnv with setup run on the relay and the gate before the
+// gate is installed, to put something between the gate and the store.
+func newEnvWith(t *testing.T, cfg Config, seed int, setup func(*khatru.Relay, *Gate)) *env {
 	t.Helper()
 	member := nostr.Generate()
 	rl := khatru.NewRelay()
@@ -70,7 +70,7 @@ func newEnvWith(t *testing.T, cfg Config, seed int, setup func(*khatru.Relay)) *
 	t.Cleanup(px.Close)
 	g.Payers = px
 	if setup != nil {
-		setup(rl)
+		setup(rl, g)
 	}
 	g.Install(rl)
 	srv := httptest.NewServer(g.Handler(rl))

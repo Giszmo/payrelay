@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/khatru"
 
 	"github.com/Giszmo/payrelay/internal/payers"
@@ -25,25 +26,56 @@ func until(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// testLine is a line of functions. Its Run tells batches what it was given.
+type testLine = line[*testJob]
+
+type testJob struct {
+	fn  func() error
+	err error
+}
+
+func newTestLine(max, maxBytes int, batches chan<- int) *testLine {
+	return &testLine{Max: max, MaxBytes: maxBytes, Run: func(batch []*testJob) {
+		for _, j := range batch {
+			j.err = j.fn()
+		}
+		if batches != nil {
+			batches <- len(batch)
+		}
+	}}
+}
+
+func do(l *testLine, key nostr.PubKey, fn func() error) error {
+	j := &testJob{fn: fn}
+	l.Do(key, j, 100)
+	return j.err
+}
+
 // queue adds a job for key to l and returns once it waits there.
-func queue(t *testing.T, l *line, key nostr.PubKey, fn func() error) chan error {
+func queue(t *testing.T, l *testLine, key nostr.PubKey, fn func() error) chan error {
 	t.Helper()
 	was, _ := l.Waiting()
 	res := make(chan error, 1)
-	go func() { res <- l.Do(key, fn) }()
+	go func() { res <- do(l, key, fn) }()
 	until(t, "the job waits in line", func() bool { n, _ := l.Waiting(); return n == was+1 })
 	return res
 }
 
-// heldLine is a line whose server is busy with a job that ends when the returned
-// function is called, so that what is queued meanwhile waits.
-func heldLine(t *testing.T) (*line, func()) {
+// hold keeps l's server busy with a job that ends when the returned function
+// is called, so that what is queued meanwhile waits.
+func hold(t *testing.T, l *testLine) func() {
 	t.Helper()
-	l := &line{}
 	started, release := make(chan struct{}), make(chan struct{})
-	go l.Do(nostr.PubKey{0xff}, func() error { close(started); <-release; return nil })
+	go do(l, nostr.PubKey{0xff}, func() error { close(started); <-release; return nil })
 	<-started
-	return l, func() { close(release) }
+	return func() { close(release) }
+}
+
+// heldLine is a held line that gives every write its own batch.
+func heldLine(t *testing.T) (*testLine, func()) {
+	t.Helper()
+	l := newTestLine(1, 0, nil)
+	return l, hold(t, l)
 }
 
 func TestLineGivesEveryKeyATurn(t *testing.T) {
@@ -100,19 +132,69 @@ func TestLineGivesEveryKeyATurn(t *testing.T) {
 		t.Fatalf("peak wait %v (%v before): a job that waited 20 ms behind its own key's counted", late, early)
 	}
 	// a key that comes back joins at the end again, and the line serves on
-	if err := l.Do(a, say("again")); err != nil || order[len(order)-1] != "again" {
+	if err := do(l, a, say("again")); err != nil || order[len(order)-1] != "again" {
 		t.Fatalf("after the line emptied: %v %v", err, order)
 	}
 }
 
 func TestLineReturnsWhatTheJobReturned(t *testing.T) {
-	l := &line{}
+	l := newTestLine(1, 0, nil)
 	key := nostr.PubKey{1}
-	if err := l.Do(key, func() error { return errors.New("its own error") }); err == nil || err.Error() != "its own error" {
+	if err := do(l, key, func() error { return errors.New("its own error") }); err == nil || err.Error() != "its own error" {
 		t.Fatalf("a job's error: %v", err)
 	}
-	if err := l.Do(key, func() error { return nil }); err != nil {
+	if err := do(l, key, func() error { return nil }); err != nil {
 		t.Fatalf("a job without error: %v", err)
+	}
+}
+
+// A batch is one write of each waiting key, round after round, until it is
+// full: the keys that write little are in the next batch whole, and the one
+// that writes a lot fills what is left.
+func TestLineTakesBatchesInRotation(t *testing.T) {
+	batches := make(chan int, 10)
+	l := newTestLine(4, 1<<20, batches)
+	release := hold(t, l)
+	a, b, c := nostr.PubKey{1}, nostr.PubKey{2}, nostr.PubKey{3}
+	var mu sync.Mutex
+	var order []string
+	say := func(s string) func() error {
+		return func() error { mu.Lock(); order = append(order, s); mu.Unlock(); return nil }
+	}
+	var all []chan error
+	for i := range 6 {
+		all = append(all, queue(t, l, a, say(fmt.Sprint("a", i))))
+	}
+	all = append(all, queue(t, l, b, say("b0")), queue(t, l, c, say("c0")), queue(t, l, c, say("c1")))
+	release()
+	for _, res := range all {
+		<-res
+	}
+	if want := []string{"a0", "b0", "c0", "a1", "c1", "a2", "a3", "a4", "a5"}; !slices.Equal(order, want) {
+		t.Fatalf("order %v, want %v", order, want)
+	}
+	if got := []int{<-batches, <-batches, <-batches, <-batches}; !slices.Equal(got, []int{1, 4, 4, 1}) {
+		t.Fatalf("batches of %v writes, want the held one, 4, 4 and 1", got)
+	}
+
+	// bytes bound a batch too, and a write over the bound is one by itself;
+	// every job here is 100 bytes
+	l = newTestLine(100, 250, batches)
+	release = hold(t, l)
+	all = all[:0]
+	for range 5 {
+		all = append(all, queue(t, l, a, say("")))
+	}
+	release()
+	for _, res := range all {
+		<-res
+	}
+	if got := []int{<-batches, <-batches, <-batches, <-batches}; !slices.Equal(got, []int{1, 2, 2, 1}) {
+		t.Fatalf("batches of %v writes under a bound of 250 bytes, want the held one, 2, 2 and 1", got)
+	}
+	l = newTestLine(100, 50, batches)
+	if err := do(l, a, say("")); err != nil || <-batches != 1 {
+		t.Fatal("a write larger than the bound did not go alone")
 	}
 }
 
@@ -167,23 +249,83 @@ func TestBacklogHoldsAKeyBack(t *testing.T) {
 	(<-entered)()
 }
 
+// hookedStore puts a function in front of every save, in a batch or not,
+// and counts the writes of each batch.
+type hookedStore struct {
+	eventstore.Batcher
+	save func(e nostr.Event, save func() error) error
+
+	mu      sync.Mutex
+	batches []int
+}
+
+func (h *hookedStore) Batch(fn func(eventstore.Tx) error) error {
+	tx := &hookedTx{h: h}
+	err := h.Batcher.Batch(func(inner eventstore.Tx) error {
+		tx.Tx = inner
+		return fn(tx)
+	})
+	h.mu.Lock()
+	h.batches = append(h.batches, tx.n)
+	h.mu.Unlock()
+	return err
+}
+
+func (h *hookedStore) sizes() []int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.batches)
+}
+
+type hookedTx struct {
+	eventstore.Tx
+	h *hookedStore
+	n int
+}
+
+func (t *hookedTx) SaveEvent(e nostr.Event) error {
+	t.n++
+	return t.h.save(e, func() error { return t.Tx.SaveEvent(e) })
+}
+
+func (t *hookedTx) ReplaceEvent(e nostr.Event) ([]nostr.Event, bool, error) {
+	t.n++
+	return t.Tx.ReplaceEvent(e)
+}
+
+func (t *hookedTx) DeleteEvent(id nostr.ID) (nostr.Event, bool, error) {
+	t.n++
+	return t.Tx.DeleteEvent(id)
+}
+
+// hook puts save in front of the gate's store; use it as newEnvWith's setup.
+func hook(save func(e nostr.Event, save func() error) error) (*hookedStore, func(*khatru.Relay, *Gate)) {
+	h := &hookedStore{save: save}
+	return h, func(_ *khatru.Relay, g *Gate) {
+		h.Batcher = g.Store
+		g.Store = h
+	}
+}
+
 // slowStore makes every save of a note wait for a token from step, and tells
 // entered which note the store is about to save.
 type slowStore struct {
+	*hookedStore
 	step    chan struct{}
 	mu      sync.Mutex
 	entered []string
 }
 
-func (s *slowStore) setup(rl *khatru.Relay) {
-	save := rl.StoreEvent
-	rl.StoreEvent = func(ctx context.Context, e nostr.Event) error {
+func (s *slowStore) setup(rl *khatru.Relay, g *Gate) {
+	var set func(*khatru.Relay, *Gate)
+	s.hookedStore, set = hook(func(e nostr.Event, save func() error) error {
 		s.mu.Lock()
 		s.entered = append(s.entered, e.Content)
 		s.mu.Unlock()
 		<-s.step
-		return save(ctx, e)
-	}
+		return save()
+	})
+	set(rl, g)
 }
 
 func (s *slowStore) order() []string {
@@ -215,6 +357,7 @@ func TestMemberWritesWhileAnotherFloods(t *testing.T) {
 	s := &slowStore{step: make(chan struct{})}
 	cfg := testConfig()
 	cfg.MemberBacklog = 0 // the whole flood is to wait in line
+	cfg.WriteBatch = 1    // and to go in one by one, to see the turns
 	e := newEnvWith(t, cfg, 0, s.setup)
 	other := e.addMember()
 	flood := e.dial()
@@ -304,10 +447,15 @@ func TestWritesOfAnEndedConnectionAreBilled(t *testing.T) {
 	until(t, "both notes are stored", func() bool { return e.stored(first.ID) && e.stored(second.ID) })
 	until(t, "both notes are billed", func() bool { return m.stored.Load() == int64(EventSize(first)+EventSize(second)) })
 	for _, id := range []nostr.ID{first.ID, second.ID} {
-		if pk, ok := e.gate.Payers.(*payers.Index).Payer(id); !ok || pk != nostr.GetPublicKey(e.member) {
+		if pk, ok := e.payer(id); !ok || pk != nostr.GetPublicKey(e.member) {
 			t.Fatalf("payer of a stored note: %v %v", pk, ok)
 		}
 	}
+}
+
+// payer is the key recorded as paying for the stored event id.
+func (e *env) payer(id nostr.ID) (nostr.PubKey, bool) {
+	return e.gate.Payers.(*payers.Index).Payer(id)
 }
 
 func (e *env) noConns() bool {
@@ -321,18 +469,21 @@ func (e *env) noConns() bool {
 func TestDeletionWaitsItsTurn(t *testing.T) {
 	var e *env
 	started, release := make(chan struct{}), make(chan struct{})
-	e = newEnvWith(t, testConfig(), 0, func(rl *khatru.Relay) {
-		save := rl.StoreEvent
-		rl.StoreEvent = func(ctx context.Context, ev nostr.Event) error {
-			err := save(ctx, ev)
-			if ev.Kind == nostr.KindDeletion {
-				// keep the line busy from the moment the request is stored
-				go e.gate.writes.Do(nostr.PubKey{0xff}, func() error { close(started); <-release; return nil })
-				until(t, "the line is kept busy", func() bool { jobs, _ := e.gate.writes.Waiting(); return jobs == 1 })
-			}
-			return err
+	_, setup := hook(func(ev nostr.Event, save func() error) error {
+		if ev.Content == "busy" {
+			close(started)
+			<-release
+			return nil
 		}
+		err := save()
+		if ev.Kind == nostr.KindDeletion {
+			// keep the line busy from the moment the request is stored
+			go e.gate.writes.Do(nostr.PubKey{0xfe}, &write{op: opSave, e: nostr.Event{Content: "busy"}}, 0)
+			until(t, "the line is kept busy", func() bool { jobs, _ := e.gate.writes.Waiting(); return jobs == 1 })
+		}
+		return err
 	})
+	e = newEnvWith(t, testConfig(), 0, setup)
 	m := &testMeter{}
 	e.gate.Meter = m
 	cl := e.dial()
@@ -358,9 +509,9 @@ func TestHeldBackConnectionStaysOpen(t *testing.T) {
 	s := &slowStore{step: make(chan struct{})}
 	cfg := testConfig()
 	cfg.MemberBacklog = 1
-	e := newEnvWith(t, cfg, 0, func(rl *khatru.Relay) {
+	e := newEnvWith(t, cfg, 0, func(rl *khatru.Relay, g *Gate) {
 		rl.PongWait, rl.PingPeriod = 1200*time.Millisecond, 300*time.Millisecond
-		s.setup(rl)
+		s.setup(rl, g)
 	})
 	cl := e.dial()
 	cl.auth(e.member)

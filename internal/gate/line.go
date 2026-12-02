@@ -8,54 +8,72 @@ import (
 	"fiatjaf.com/nostr"
 )
 
-// A line is the queue in front of a store that takes one write at a time.
-// Every key with writes waiting gets one turn in rotation, so a member's note
-// goes in after at most one write of each other waiting key, while somebody
-// else's twenty thousand wait behind their own. Nobody is refused and nothing
-// is slowed: a key that is alone gets every turn.
+// A line is the queue in front of a store that takes one write transaction
+// at a time. Every key with writes waiting gets a turn in rotation, and a
+// batch is one write of each waiting key, round after round, until it is
+// full or nothing waits. So a member's note goes into the batch after the one
+// in the works, while somebody else's twenty thousand wait behind their own.
+// Nobody is refused and nothing is slowed: a key that is alone gets every
+// turn, and a write that finds the store idle is a batch by itself.
 //
 // Without it each waiting write sits in the store's own lock, which serves in
 // no order and holds an OS thread per waiter: ten thousand of them end the
 // process.
-type line struct {
+type line[T any] struct {
+	// Run does the writes of a batch, in the order given, and tells each
+	// what became of it.
+	Run func(batch []T)
+	// Max and MaxBytes bound a batch: it takes writes until it has Max of
+	// them or the next would take it past MaxBytes. It always takes one.
+	// Zero is a batch of one write.
+	Max      int
+	MaxBytes int
+
 	mu         sync.Mutex
-	keys       map[nostr.PubKey]*waiting // keys with jobs waiting
-	head, tail *waiting                  // the rotation: head is next
-	running    bool                      // a goroutine is serving the line
-	jobs       int                       // waiting, the one being run not counted
-	peak       time.Duration             // see Peak
+	keys       map[nostr.PubKey]*waiting[T] // keys with jobs waiting
+	head, tail *waiting[T]                  // the rotation: head is next
+	running    bool                         // a goroutine is serving the line
+	jobs       int                          // waiting, those being run not counted
+	peak       time.Duration                // see Peak
 }
 
 // waiting is one key's jobs, oldest first.
-type waiting struct {
+type waiting[T any] struct {
 	key        nostr.PubKey
-	head, tail *job
-	next       *waiting
+	head, tail *job[T]
+	next       *waiting[T]
 }
 
-type job struct {
-	fn    func() error
-	err   error
+type job[T any] struct {
+	item  T
+	size  int
 	at    time.Time
 	alone bool // its key had nothing else waiting when it came
 	done  chan struct{}
-	next  *job
+	next  *job[T]
 }
 
-// laneTurn is the turn all strangers' notes share: no member key is zero.
-var laneTurn nostr.PubKey
+// laneTurn is the turn all strangers' notes share, and ownTurn the one of
+// what the relay writes by itself: neither is a member's key, being no
+// point on the curve.
+var laneTurn, ownTurn = nostr.PubKey{}, func() (k nostr.PubKey) {
+	for i := range k {
+		k[i] = 0xff
+	}
+	return k
+}()
 
-// Do runs fn in key's turn and returns what it returned.
-func (l *line) Do(key nostr.PubKey, fn func() error) error {
-	j := &job{fn: fn, at: time.Now(), done: make(chan struct{})}
+// Do has item, of size bytes, done in key's turn and returns when it is.
+func (l *line[T]) Do(key nostr.PubKey, item T, size int) {
+	j := &job[T]{item: item, size: size, at: time.Now(), done: make(chan struct{})}
 	l.mu.Lock()
 	if l.keys == nil {
-		l.keys = map[nostr.PubKey]*waiting{}
+		l.keys = map[nostr.PubKey]*waiting[T]{}
 	}
 	w := l.keys[key]
 	if w == nil {
 		j.alone = true
-		w = &waiting{key: key}
+		w = &waiting[T]{key: key}
 		l.keys[key] = w
 		l.push(w)
 	}
@@ -72,11 +90,10 @@ func (l *line) Do(key nostr.PubKey, fn func() error) error {
 	}
 	l.mu.Unlock()
 	<-j.done
-	return j.err
 }
 
 // push puts w at the end of the rotation. l.mu is held.
-func (l *line) push(w *waiting) {
+func (l *line[T]) push(w *waiting[T]) {
 	w.next = nil
 	if l.tail == nil {
 		l.head = w
@@ -86,47 +103,60 @@ func (l *line) push(w *waiting) {
 	l.tail = w
 }
 
-// serve runs one job of each waiting key in turn until none waits.
-func (l *line) serve() {
+// serve runs batch after batch until nothing waits.
+func (l *line[T]) serve() {
+	var batch []*job[T]
+	var items []T
 	for {
+		batch, items = batch[:0], items[:0]
+		size := 0
 		l.mu.Lock()
-		w := l.head
-		if w == nil {
+		for w := l.head; w != nil; w = l.head {
+			j := w.head
+			if len(batch) > 0 && (len(batch) >= l.Max || size+j.size > l.MaxBytes) {
+				break
+			}
+			if l.head = w.next; l.head == nil {
+				l.tail = nil
+			}
+			if w.head = j.next; w.head == nil {
+				delete(l.keys, w.key) // a later job of this key joins at the end
+			} else {
+				l.push(w)
+			}
+			l.jobs--
+			if d := time.Since(j.at); j.alone && d > l.peak {
+				l.peak = d
+			}
+			batch, items, size = append(batch, j), append(items, j.item), size+j.size
+		}
+		if len(batch) == 0 {
 			l.running = false
 			l.mu.Unlock()
 			return
 		}
-		if l.head = w.next; l.head == nil {
-			l.tail = nil
-		}
-		j := w.head
-		if w.head = j.next; w.head == nil {
-			delete(l.keys, w.key) // a later job of this key joins at the end
-		} else {
-			l.push(w)
-		}
-		l.jobs--
-		if d := time.Since(j.at); j.alone && d > l.peak {
-			l.peak = d
-		}
 		l.mu.Unlock()
-		j.err = j.fn()
-		close(j.done)
+		l.Run(items)
+		for i, j := range batch {
+			close(j.done)
+			batch[i] = nil
+		}
+		clear(items)
 	}
 }
 
 // Waiting is how many jobs wait for a turn, and of how many keys.
-func (l *line) Waiting() (jobs, keys int) {
+func (l *line[T]) Waiting() (jobs, keys int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.jobs, len(l.keys)
 }
 
-// Peak is the longest a job waited for its turn whose key had nothing else
+// Peak is the longest a job waited for its batch whose key had nothing else
 // waiting when it came, since Peak was last asked. That is what a member
-// feels who writes a note now and then: the time the other keys' turns take.
-// What a flood waits behind its own writes does not count.
-func (l *line) Peak() time.Duration {
+// feels who writes a note now and then: the time the batch in the works
+// takes. What a flood waits behind its own writes does not count.
+func (l *line[T]) Peak() time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	d := l.peak

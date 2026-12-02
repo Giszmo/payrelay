@@ -69,6 +69,7 @@ func main() {
 	flag.IntVar(&cfg.StrikesMax, "strikes", def.StrikesMax, "ban an IP after this many drops under strain per minute (0 = never)")
 	flag.StringVar(&cfg.JoinURL, "join-url", "", "where non-members can pay or sign up")
 	flag.IntVar(&cfg.MemberBacklog, "member-backlog", def.MemberBacklog, "messages of one member key handled at once; past it the member's connections are not read from until some are done, which holds a flood to the store's pace without refusing anything (0: no bound)")
+	flag.IntVar(&cfg.WriteBatch, "write-batch", def.WriteBatch, "writes that go to the event store in one transaction when that many wait, a member's and everybody else's in turn; one sync of the disk for all of them is what makes an upload fast, and a write that finds the store idle does not wait for others (1: every write its own transaction)")
 	flag.DurationVar(&cfg.ReadAge, "read-age", def.ReadAge, "reads of events older than this count toward -free-reads")
 	flag.BoolVar(&cfg.Views, "tier-views", def.Views, "serve /tier1 and /tier2: read-only addresses of this relay that show only the events by authors of that tier")
 	flag.Int64Var(&cfg.T1MessageSize, "t1-message-size", def.T1MessageSize, "largest message in bytes from a T1 connection after AUTH (everyone else: 512000)")
@@ -237,6 +238,7 @@ func main() {
 			cfg.ReadAge = 0
 		}
 		g := gate.New(cfg, members, load)
+		g.Store = db
 		capDet, err := capacity.New(capCfg, *capState, g.MemberConns)
 		if err != nil {
 			log.Fatal(err)
@@ -301,7 +303,6 @@ func main() {
 		}
 		if ledger != nil {
 			g.Meter = gate.FreeMeter{Inner: ledger, Free: listed.Free}
-			g.Store = db
 			px, err := payers.Open(*payersPath)
 			if err != nil {
 				log.Fatalf("payers: %v", err)

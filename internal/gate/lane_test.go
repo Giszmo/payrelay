@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -63,7 +64,10 @@ func TestT1MessageSizeCap(t *testing.T) {
 	if ok, msg := cl.publishEvent(bigNote(e.member, 900_000)); !ok {
 		t.Fatalf("900 kB refused: %s", msg)
 	}
-	cl.send("EVENT", bigNote(e.member, 1_100_000)) // past the T1 limit, which is also the most the relay reads
+	// past the T1 limit, which is also the most the relay reads: it may hang
+	// up before all of it is written, so a failed write is no failure here
+	b, _ := json.Marshal([]any{"EVENT", bigNote(e.member, 1_100_000)})
+	cl.c.WriteMessage(websocket.TextMessage, b)
 	cl.closed(2 * time.Second)
 }
 
@@ -383,7 +387,7 @@ func TestLaneNoteClaimedByMember(t *testing.T) {
 	if who := m.who.Load(); who == nil || *who != nostr.GetPublicKey(e.member) {
 		t.Fatal("not billed to the member")
 	}
-	if pk, ok := e.gate.Payers.Take(ev.ID); !ok || pk != nostr.GetPublicKey(e.member) {
+	if pk, ok := e.payer(ev.ID); !ok || pk != nostr.GetPublicKey(e.member) {
 		t.Fatal("payer not recorded")
 	}
 	l.Sweep(time.Now().Add(8*24*time.Hour), func(nostr.PubKey) Tier { return T3 }, e.db.DeleteEvent)

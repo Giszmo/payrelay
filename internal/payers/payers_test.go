@@ -129,7 +129,7 @@ func TestReadsOfNewlyStoredEventsDoNotCount(t *testing.T) {
 	var id nostr.ID
 	id[0] = 4
 	now := time.Unix(1_800_000_000, 0)
-	ix.set(id, nostr.GetPublicKey(nostr.Generate()), now.Add(-29*24*time.Hour))
+	ix.setAt(id, nostr.GetPublicKey(nostr.Generate()), now.Add(-29*24*time.Hour))
 	ix.Read(id, 10)
 	ix.Flush(now)
 	if ch, _, _ := ix.Roll(now, 1); len(ch) != 0 {
@@ -178,5 +178,46 @@ func TestLegacyPayerValue(t *testing.T) {
 	ix.Roll(time.Now(), 0)
 	if got, ok := ix.Take(id); !ok || got != pk {
 		t.Fatal("legacy payer lost")
+	}
+}
+
+// Apply makes its changes in order: an event that came and went in one
+// batch relieves the payer recorded a moment before.
+func TestApplyKeepsTheOrder(t *testing.T) {
+	ix, err := Open(filepath.Join(t.TempDir(), "payers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	a, b := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	id := func(n byte) (id nostr.ID) { id[0] = n; return id }
+	ix.Set(id(4), b)
+	ops := []Op{
+		{ID: id(1), Payer: a},
+		{ID: id(1), Gone: true},
+		{ID: id(2), Gone: true}, // never had a payer
+		{ID: id(3), Payer: b},
+		{ID: id(4), Gone: true}, // recorded before
+	}
+	if err := ix.Apply(ops); err != nil {
+		t.Fatal(err)
+	}
+	if !ops[1].Billed || ops[1].Payer != a {
+		t.Fatalf("an event stored and gone in one batch: %+v", ops[1])
+	}
+	if ops[2].Billed {
+		t.Fatalf("an event without a payer relieved somebody: %+v", ops[2])
+	}
+	if !ops[4].Billed || ops[4].Payer != b {
+		t.Fatalf("an event recorded earlier: %+v", ops[4])
+	}
+	if _, ok := ix.Payer(id(1)); ok {
+		t.Fatal("a gone event kept its payer")
+	}
+	if pk, ok := ix.Payer(id(3)); !ok || pk != b {
+		t.Fatalf("payer of the stored event: %v %v", pk, ok)
+	}
+	if err := ix.Apply(nil); err != nil {
+		t.Fatal(err)
 	}
 }

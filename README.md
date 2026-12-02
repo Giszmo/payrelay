@@ -26,10 +26,14 @@ A pay-first nostr relay built on [khatru](https://fiatjaf.com/nostr/khatru).
 - T1 members may send events up to 32 MB after AUTH; everyone else up to
   512 kB.
 - Nothing limits how fast a member writes. Writes wait in a line in which
-  every member key with writes waiting gets one turn in rotation, so a note
-  goes in after at most one write of each other key that is writing, while
+  every member key with writes waiting gets a turn in rotation, and go to
+  the store in batches: one write of each waiting key, round after round,
+  until the batch is full. So a note goes in with the next batch, while
   somebody's archive of a million events waits behind its own. A key alone
-  gets the store's full speed. All strangers together share one turn.
+  gets the store's full speed, and a write that finds the store idle does
+  not wait for others to join it. All strangers together share one turn.
+  A batch is one transaction, and its one sync of the disk is what makes an
+  upload fast.
 - Strangers that authenticate (NIP-42) get `OK false` and a `NOTIFY` pay
   invitation, the flow Amethyst shows as a payable dialog.
 - When members alone keep the relay at capacity, new signups close for 24 h
@@ -95,6 +99,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-lane-keep` | 24h | when stranger notes of authors still not members are deleted |
 | `-t1-message-size` | 32000000 | largest message from a T1 after AUTH (go-nostr clients read at most 33 MB) |
 | `-member-backlog` | 256 | messages of one member key handled at once, over all its connections, and 16 MB of them at most. Past that the key's connections are not read from until some are done: an upload faster than the store is held to the store's pace by TCP instead of waiting in memory. Nothing is refused; `0` removes the bound |
+| `-write-batch` | 64 | writes that go to the event store in one transaction when that many wait, and 1 MB of events at most (a larger event goes alone). A larger batch stores an upload faster and makes a note sent meanwhile wait longer for the batch in the works; `1` gives every write its own transaction |
 | `-free-reads`, `-read-age` | 0 (from the prices), 720h | an event stored longer than `-read-age` and sent to members this often in 7 days costs its payer nothing; `-1` turns it off |
 | `-capacity-cpu`, `-capacity-window`, `-capacity-cooldown` | 90%, 15 min, 24 h | when new signups close |
 | `-trusted-proxies` | | the edge proxy's IPs |
@@ -160,11 +165,11 @@ State lives in the working directory (paths are flags):
   hourly `lane:` line: stranger notes accepted, refused by reason, and swept.
   The `strained=` line ends with `writes-waiting=<writes>/<keys>-keys`, what
   waits for the store right now, and `peak-write-wait=`, the longest a
-  write waited for other keys' turns in those 5 seconds: what a member
+  write waited for the batch in the works in those 5 seconds: what a member
   feels who writes a note now and then. What an upload waits behind its
   own writes does not count, so one key uploading shows a few hundred
-  waiting and a peak of milliseconds. A peak that stays high means members
-  wait for each other: the store is too slow for what they write.
+  waiting and a peak of some milliseconds. A peak that stays high means
+  members wait for each other: the store is too slow for what they write.
 - **Storage format**: events with more than 64 KB of content are stored with
   a flag in the record's first byte. Relay builds from before 2026-11-29
   misread them, so rolling back past that needs those records deleted first.

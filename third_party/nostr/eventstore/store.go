@@ -31,3 +31,26 @@ type Store interface {
 	// CountEvents counts all events that match a given filter
 	CountEvents(nostr.Filter) (uint32, error)
 }
+
+// Tx is a write transaction that takes several events: what it stores and
+// deletes is committed together, with one sync of the disk, or not at all.
+type Tx interface {
+	// SaveEvent is Store.SaveEvent.
+	SaveEvent(nostr.Event) error
+
+	// ReplaceEvent is Store.ReplaceEvent, and tells whether evt was stored:
+	// it is not when the store has it already or holds a newer version.
+	ReplaceEvent(evt nostr.Event) (deleted []nostr.Event, stored bool, err error)
+
+	// DeleteEvent is Store.DeleteEvent, and returns the event it deleted,
+	// if there was one.
+	DeleteEvent(nostr.ID) (deleted nostr.Event, found bool, err error)
+}
+
+// A Batcher is a Store that can take several writes in one transaction.
+// When fn returns an error, or the commit fails, nothing of it is kept.
+// After an operation of the Tx failed with anything but ErrDupEvent, fn must
+// return an error: the transaction may hold half of that operation.
+type Batcher interface {
+	Batch(fn func(Tx) error) error
+}

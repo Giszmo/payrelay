@@ -17,34 +17,39 @@ func (b *LMDBBackend) SaveEvent(evt nostr.Event) error {
 	defer b.guard.Exit()
 
 	return b.lmdbEnv.Update(func(txn *lmdb.Txn) error {
-		if b.EnableHLLCacheFor != nil {
-			// modify hyperloglog caches relative to this
-			useCache, skipSaving := b.EnableHLLCacheFor(evt.Kind)
+		return b.saveNew(txn, evt)
+	})
+}
 
-			if useCache {
-				err := b.updateHyperLogLogCachedValues(txn, evt)
-				if err != nil {
-					return fmt.Errorf("failed to update hll cache: %w", err)
-				}
-				if skipSaving {
-					return nil
-				}
+// saveNew saves evt unless the store has it, which is ErrDupEvent.
+func (b *LMDBBackend) saveNew(txn *lmdb.Txn, evt nostr.Event) error {
+	if b.EnableHLLCacheFor != nil {
+		// modify hyperloglog caches relative to this
+		useCache, skipSaving := b.EnableHLLCacheFor(evt.Kind)
+
+		if useCache {
+			err := b.updateHyperLogLogCachedValues(txn, evt)
+			if err != nil {
+				return fmt.Errorf("failed to update hll cache: %w", err)
+			}
+			if skipSaving {
+				return nil
 			}
 		}
+	}
 
-		// check if we already have this id
-		_, err := txn.Get(b.indexId, evt.ID[0:8])
-		if operr, ok := err.(*lmdb.OpError); ok && operr.Errno == lmdb.NotFound {
-			// we will only proceed if we get a NotFound
-			return b.save(txn, evt)
-		}
+	// check if we already have this id
+	_, err := txn.Get(b.indexId, evt.ID[0:8])
+	if operr, ok := err.(*lmdb.OpError); ok && operr.Errno == lmdb.NotFound {
+		// we will only proceed if we get a NotFound
+		return b.save(txn, evt)
+	}
 
-		if err == nil {
-			return eventstore.ErrDupEvent
-		}
+	if err == nil {
+		return eventstore.ErrDupEvent
+	}
 
-		return err
-	})
+	return err
 }
 
 func (b *LMDBBackend) save(txn *lmdb.Txn, evt nostr.Event) error {
