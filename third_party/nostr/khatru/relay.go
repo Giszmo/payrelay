@@ -223,6 +223,9 @@ func (rl *Relay) UseEventstore(store eventstore.Store, maxQueryLimit int) {
 			rl.OnEventDeleted(ctx, evt)
 		}
 	})
+	if all, ok := store.(interface{ All() iter.Seq[nostr.Event] }); ok {
+		rl.expirationManager.scanAll = all.All
+	}
 }
 
 func (rl *Relay) getBaseURL(r *http.Request) string {

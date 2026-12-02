@@ -42,6 +42,10 @@ type expirationManager struct {
 	// a function to query the relay database, generally the same as relay.queryStored
 	queryStored func(ctx context.Context, filter nostr.Filter) iter.Seq[nostr.Event]
 
+	// every stored event, for the scan at the start; without it the scan
+	// asks queryStored, which returns its one page
+	scanAll func() iter.Seq[nostr.Event]
+
 	// a function to delete an event from the relay database, generally the same as relay.DeleteEvent
 	deleteEvent func(ctx context.Context, id nostr.ID) error
 
@@ -81,42 +85,52 @@ func (em *expirationManager) start(ctx context.Context) {
 	}
 }
 
+// initialScan finds the stored events that expire. It has to see all of
+// them: queryStored returns one page, the newest events, and with that alone
+// an older event's expiration was forgotten at every restart, for good.
 func (em *expirationManager) initialScan(ctx context.Context) {
-	em.mu.Lock()
-	defer em.mu.Unlock()
-
-	// query all events
 	ctx = context.WithValue(ctx, internalCallKey, struct{}{})
-	for evt := range em.queryStored(ctx, nostr.Filter{}) {
+	src := em.queryStored(ctx, nostr.Filter{})
+	if em.scanAll != nil {
+		src = em.scanAll()
+	}
+	// the scan takes its time, and trackEvent must not wait for it
+	var found []expiringEvent
+	for evt := range src {
 		if expiresAt := nip40.GetExpiration(evt.Tags); expiresAt != -1 {
-			heap.Push(&em.events, expiringEvent{
+			found = append(found, expiringEvent{
 				id:        evt.ID,
 				expiresAt: expiresAt,
 			})
 		}
 	}
 
+	em.mu.Lock()
+	defer em.mu.Unlock()
+	em.events = append(em.events, found...)
 	heap.Init(&em.events)
 }
 
 func (em *expirationManager) checkExpiredEvents(ctx context.Context) {
-	em.mu.Lock()
-	defer em.mu.Unlock()
-
 	now := nostr.Now()
 
-	// keep deleting events from the heap as long as they're expired
-	for em.events.Len() > 0 {
-		next := em.events[0]
-		if now < next.expiresAt {
-			break
+	// take what is due off the heap first. Deleting takes its time, a store
+	// write per event, and every event that arrives with an expiration and
+	// every deletion request waits for this lock before it is answered.
+	em.mu.Lock()
+	var due []nostr.ID
+	for em.events.Len() > 0 && em.events[0].expiresAt <= now {
+		due = append(due, heap.Pop(&em.events).(expiringEvent).id)
+	}
+	em.mu.Unlock()
+
+	ctx = context.WithValue(ctx, internalCallKey, struct{}{})
+	for _, id := range due {
+		if ctx.Err() != nil {
+			return
 		}
-
-		heap.Pop(&em.events)
-
-		ctx := context.WithValue(ctx, internalCallKey, struct{}{})
-		if nil == em.deleteEvent(ctx, next.id) && em.deleteCallback != nil {
-			for evt := range em.queryStored(ctx, nostr.Filter{IDs: []nostr.ID{next.id}}) {
+		if nil == em.deleteEvent(ctx, id) && em.deleteCallback != nil {
+			for evt := range em.queryStored(ctx, nostr.Filter{IDs: []nostr.ID{id}}) {
 				em.deleteCallback(ctx, evt)
 			}
 		}
