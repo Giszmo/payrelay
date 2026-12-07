@@ -14,6 +14,7 @@ import (
 type Funnel struct {
 	Home, Pay, PayInvited, Terms, Tiers atomic.Int64
 	// What the relay list lookups came to, and what people did then.
+	// Unsure: too few lookup relays answered to say anything.
 	Looked, Listed, NoList, Unsure, Busy atomic.Int64
 	CopiedRelay, Added, AddRefused       atomic.Int64
 	// The note that tells a member's follows about its sponsor pool.
@@ -45,7 +46,7 @@ func (f *Funnel) Addresses() int {
 
 // Line is the page side of the funnel for the log.
 func (f *Funnel) Line() string {
-	return fmt.Sprintf("views home=%d pay=%d (from an invitation %d) terms=%d tiers=%d addresses=%d; relay list looked up=%d: named=%d not-named=%d none=%d unsure=%d, busy=%d; address copied=%d, added here=%d (refused %d); sponsor note shown=%d copied=%d",
+	return fmt.Sprintf("views home=%d pay=%d (with an npub in the link %d) terms=%d tiers=%d addresses=%d; relay list looked up=%d: named=%d not-named=%d none=%d unsure=%d, busy=%d; address copied=%d, added here=%d (refused %d); sponsor note shown=%d copied=%d",
 		f.Home.Load(), f.Pay.Load(), f.PayInvited.Load(), f.Terms.Load(), f.Tiers.Load(), f.Addresses(),
 		f.Looked.Load(), f.Listed.Load(), f.Looked.Load()-f.Listed.Load()-f.NoList.Load()-f.Unsure.Load(), f.NoList.Load(), f.Unsure.Load(), f.Busy.Load(),
 		f.CopiedRelay.Load(), f.Added.Load(), f.AddRefused.Load(), f.NoteShown.Load(), f.CopiedNote.Load())

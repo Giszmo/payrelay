@@ -419,7 +419,7 @@ func main() {
 				// know its own address or has no relays to ask
 				var finder *relaylist.Finder
 				if *relayURL != "" && *listRelays != "" {
-					finder = &relaylist.Finder{Relay: listAddress(*relayURL), Lookup: strings.Split(*listRelays, ","), Pool: nostr.NewPool(),
+					finder = &relaylist.Finder{Relay: listAddress(*relayURL), Lookup: strings.Split(*listRelays, ","),
 						Local: func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) }}
 				}
 				var firstPayments, greeted atomic.Int64
@@ -435,8 +435,11 @@ func main() {
 						hint := false
 						if finder != nil {
 							ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-							hint = !finder.Find(ctx, pk).Listed
+							f := finder.Find(ctx, pk)
 							cancel()
+							// only when the lookup relays answered: if they are
+							// down, members that did add the relay are not told to
+							hint = f.Looked && !f.Listed
 						}
 						if hint {
 							text += "\n\n" + addHint(finder.Relay, cfg.JoinURL)
@@ -494,7 +497,7 @@ func main() {
 				}
 				funnelLine = func(ctx context.Context) string {
 					st := &book.Stats
-					line := fmt.Sprintf("funnel: %s; invitations sent=%d; invoices handed out: page=%d invitation=%d; paid: page=%d (%d sats) invitation=%d (%d sats), first payments=%d, greeted=%d",
+					line := fmt.Sprintf("funnel: %s; invitations sent=%d; invoices handed out: page=%d invitation=%d; paid: page=%d (%d sats) invitation=%d (%d sats), first payments=%d, greetings sent=%d",
 						site.Funnel.Line(), g.Stats.Notified.Load(), st.Asked[0].Load(), st.Asked[1].Load(),
 						st.Paid[0].Load(), st.PaidSats[0].Load(), st.Paid[1].Load(), st.PaidSats[1].Load(), firstPayments.Load(), greeted.Load())
 					if finder != nil && ctx != nil {

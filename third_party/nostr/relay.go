@@ -52,6 +52,7 @@ func (c closeCause) Error() string {
 type Relay struct {
 	URL           string
 	requestHeader http.Header // e.g. for origin header
+	readLimit     int64       // largest message read, 0: the default
 
 	// websocket connection
 	conn       *ws.Conn
@@ -97,6 +98,7 @@ func NewRelay(ctx context.Context, url string, opts RelayOptions) *Relay {
 		authHandler:                   opts.AuthHandler,
 		closed:                        &atomic.Bool{},
 		AssumeValid:                   opts.AssumeValid,
+		readLimit:                     opts.ReadLimit,
 	}
 
 	go func() {
@@ -154,6 +156,10 @@ type RelayOptions struct {
 
 	// AssumeValid disables signature verification for events received from this relay
 	AssumeValid bool
+
+	// ReadLimit is the largest message read from this relay, in bytes; a
+	// larger one ends the connection. 0: 33 MB.
+	ReadLimit int64
 }
 
 // String just returns the relay URL.
@@ -243,7 +249,11 @@ func (r *Relay) newConnection(ctx context.Context, httpClient *http.Client) erro
 	if err != nil {
 		return err
 	}
-	c.SetReadLimit(2 << 24) // 33MB
+	if r.readLimit > 0 {
+		c.SetReadLimit(r.readLimit)
+	} else {
+		c.SetReadLimit(2 << 24) // 33MB
+	}
 
 	// ping every 19 seconds
 	ticker := time.NewTicker(19 * time.Second)

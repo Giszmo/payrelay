@@ -2,7 +2,6 @@ package web
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -59,8 +58,7 @@ func listSite(t *testing.T, lookup ...*pubRelay) (*httptest.Server, *Server) {
 	for _, r := range lookup {
 		urls = append(urls, r.url)
 	}
-	s.Lists = &Lists{Keep: time.Nanosecond, Finder: &relaylist.Finder{Relay: thisRelay, Lookup: urls, Pool: nostr.NewPool(), Wait: 2 * time.Second,
-		Outside: func(context.Context, string) bool { return true }}}
+	s.Lists = &Lists{Keep: time.Nanosecond, Finder: &relaylist.Finder{Relay: thisRelay, Lookup: urls, Wait: time.Second, Private: true}}
 	// newSite registered before Lists was set
 	mux := http.NewServeMux()
 	s.Register(mux)
@@ -82,36 +80,41 @@ func postList(t *testing.T, srv *httptest.Server, e nostr.Event) (int, map[strin
 }
 
 func TestRelayListLookupSaysWhatThePageNeeds(t *testing.T) {
-	a, b := newPubRelay(t), newPubRelay(t)
+	a, b, own := newPubRelay(t), newPubRelay(t), newPubRelay(t)
 	srv, s := listSite(t, a, b)
-	plain, member, nobody := nostr.Generate(), nostr.Generate(), nostr.Generate()
-	l := relayListOf(plain, 1000, nostr.Tag{"r", "wss://x.example/"}, nostr.Tag{"r", "wss://y.example/", "read"})
+	plain, member, nobody, bare := nostr.Generate(), nostr.Generate(), nostr.Generate(), nostr.Generate()
+	l := relayListOf(plain, 1000, nostr.Tag{"r", own.url}, nostr.Tag{"r", "wss://y.example/", "read"})
 	a.store.SaveEvent(l)
-	b.store.SaveEvent(relayListOf(member, 1000, nostr.Tag{"r", "wss://x.example/"}, nostr.Tag{"r", "wss://mammut.example"}))
+	b.store.SaveEvent(relayListOf(member, 1000, nostr.Tag{"r", own.url}, nostr.Tag{"r", "wss://mammut.example"}))
+	a.store.SaveEvent(relayListOf(bare, 1000))
 
 	code, got := getList(t, srv, plain.Public())
-	if code != 200 || got["found"] != true || got["sure"] != true || got["listed"] != false || got["relay"] != thisRelay || got["created_at"] != float64(1000) {
+	if code != 200 || got["found"] != true || got["looked"] != true || got["sure"] != true || got["listed"] != false || got["relay"] != thisRelay || got["created_at"] != float64(1000) {
 		t.Fatalf("a list without the relay: %d %v", code, got)
 	}
 	if ev, _ := got["event"].(map[string]any); ev == nil || ev["id"] != l.ID.Hex() {
 		t.Fatalf("the list itself is missing: %v", got["event"])
 	}
-	if r, _ := got["relays"].([]any); len(r) != 2 || r[0] != "wss://x.example/" {
+	if r, _ := got["relays"].([]any); len(r) != 2 || r[0] != own.url {
 		t.Fatalf("relays = %v", got["relays"])
 	}
 	// a list that names the relay needs no change, so none is handed out
 	if code, got := getList(t, srv, member.Public()); code != 200 || got["listed"] != true || got["event"] != nil {
 		t.Fatalf("a list with the relay: %d %v", code, got)
 	}
-	if code, got := getList(t, srv, nobody.Public()); code != 200 || got["found"] != false || got["sure"] != true || got["event"] != nil {
+	if code, got := getList(t, srv, nobody.Public()); code != 200 || got["found"] != false || got["looked"] != true || got["event"] != nil {
 		t.Fatalf("no list: %d %v", code, got)
+	}
+	// a list that names no relay at all can be added to as well
+	if code, got := getList(t, srv, bare.Public()); code != 200 || got["found"] != true || got["sure"] != true || got["event"] == nil || got["relays"] != nil {
+		t.Fatalf("an empty list: %d %v", code, got)
 	}
 	req, _ := http.NewRequest("GET", srv.URL+"/api/relay-list/nonsense", nil)
 	if code, _ := do(t, req); code != 400 {
 		t.Fatalf("a bad key: %d", code)
 	}
 	f := &s.Funnel
-	if f.Looked.Load() != 3 || f.Listed.Load() != 1 || f.NoList.Load() != 1 || f.Unsure.Load() != 0 {
+	if f.Looked.Load() != 4 || f.Listed.Load() != 1 || f.NoList.Load() != 1 || f.Unsure.Load() != 0 {
 		t.Fatalf("counted looked %d named %d none %d unsure %d", f.Looked.Load(), f.Listed.Load(), f.NoList.Load(), f.Unsure.Load())
 	}
 }
@@ -124,7 +127,7 @@ func TestRelayListLookupThatIsNotSureHandsOutNoList(t *testing.T) {
 	sk := nostr.Generate()
 	a.store.SaveEvent(relayListOf(sk, 1000, nostr.Tag{"r", "wss://x.example/", "read"}))
 	code, got := getList(t, srv, sk.Public())
-	if code != 200 || got["found"] != true || got["sure"] != false || got["event"] != nil {
+	if code != 200 || got["found"] != true || got["looked"] != false || got["sure"] != false || got["event"] != nil {
 		t.Fatalf("%d %v", code, got)
 	}
 	if s.Funnel.Unsure.Load() != 1 {
@@ -132,7 +135,7 @@ func TestRelayListLookupThatIsNotSureHandsOutNoList(t *testing.T) {
 	}
 	signed := relaylist.Add(*a.newest(sk.Public()), thisRelay, nostr.Now())
 	signed.Sign(sk)
-	if code, got := postList(t, srv, signed); code != 409 || !strings.Contains(got["error"].(string), "Too few relays answered") {
+	if code, got := postList(t, srv, signed); code != 409 || !strings.Contains(got["error"].(string), "Too few relays answered just now to tell") {
 		t.Fatalf("publishing when not sure: %d %v", code, got)
 	}
 	if n := a.newest(sk.Public()); n.CreatedAt != 1000 {
@@ -184,7 +187,7 @@ func TestAddingTheRelayNeverPublishesAListThatDropsSomething(t *testing.T) {
 	srv, s := listSite(t, a, b)
 	sk := nostr.Generate()
 	pk := sk.Public()
-	old := relayListOf(sk, 1000, nostr.Tag{"r", "wss://x.example/"}, nostr.Tag{"r", "wss://y.example/", "read"})
+	old := relayListOf(sk, 1000, nostr.Tag{"r", a.url}, nostr.Tag{"r", "wss://y.example/", "read"})
 	a.store.SaveEvent(old)
 	b.store.SaveEvent(old)
 	untouched := func(what string) {
@@ -223,7 +226,7 @@ func TestAddingTheRelayNeverPublishesAListThatDropsSomething(t *testing.T) {
 	untouched("unsigned")
 	// the list changed after the page read it: what was signed builds on
 	// the old one and would drop the relay added since
-	changed := relayListOf(sk, 2000, nostr.Tag{"r", "wss://x.example/"}, nostr.Tag{"r", "wss://y.example/", "read"}, nostr.Tag{"r", "wss://z.example/"})
+	changed := relayListOf(sk, 2000, nostr.Tag{"r", a.url}, nostr.Tag{"r", "wss://y.example/", "read"}, nostr.Tag{"r", b.url})
 	a.store.SaveEvent(changed)
 	stale := relaylist.Add(old, thisRelay, nostr.Now())
 	stale.Sign(sk)
@@ -326,7 +329,7 @@ func TestFunnelCountsViewsAndWhatVisitorsDid(t *testing.T) {
 	if f.CopiedRelay.Load() != 2 || f.CopiedNote.Load() != 1 || f.NoteShown.Load() != 1 {
 		t.Fatalf("copied relay %d note %d shown %d", f.CopiedRelay.Load(), f.CopiedNote.Load(), f.NoteShown.Load())
 	}
-	want := "views home=2 pay=2 (from an invitation 1) terms=1 tiers=0 addresses=3; relay list looked up=0: named=0 not-named=0 none=0 unsure=0, busy=0; address copied=2, added here=0 (refused 0); sponsor note shown=1 copied=1"
+	want := "views home=2 pay=2 (with an npub in the link 1) terms=1 tiers=0 addresses=3; relay list looked up=0: named=0 not-named=0 none=0 unsure=0, busy=0; address copied=2, added here=0 (refused 0); sponsor note shown=1 copied=1"
 	if got := f.Line(); got != want {
 		t.Fatalf("line:\n%s\nwant:\n%s", got, want)
 	}
@@ -365,14 +368,14 @@ func TestAddingLooksTheListUpAgainWhateverIsKept(t *testing.T) {
 	s.Lists.Keep = time.Hour
 	sk := nostr.Generate()
 	pk := sk.Public()
-	old := relayListOf(sk, 1000, nostr.Tag{"r", "wss://x.example/"})
+	old := relayListOf(sk, 1000, nostr.Tag{"r", a.url})
 	a.store.SaveEvent(old)
 	b.store.SaveEvent(old)
 	if code, got := getList(t, srv, pk); code != 200 || got["created_at"] != float64(1000) {
 		t.Fatalf("%d %v", code, got)
 	}
 	// the owner's client adds a relay meanwhile
-	changed := relayListOf(sk, 2000, nostr.Tag{"r", "wss://x.example/"}, nostr.Tag{"r", "wss://z.example/"})
+	changed := relayListOf(sk, 2000, nostr.Tag{"r", a.url}, nostr.Tag{"r", "wss://z.example/", "read"})
 	a.store.SaveEvent(changed)
 	b.store.SaveEvent(changed)
 	if code, got := getList(t, srv, pk); code != 200 || got["created_at"] != float64(1000) {
@@ -400,5 +403,36 @@ func TestAddingLooksTheListUpAgainWhateverIsKept(t *testing.T) {
 	}
 	if n := a.newest(pk); len(n.Tags) != 3 || n.Tags[1][1] != "wss://z.example/" {
 		t.Fatalf("published tags = %v", n.Tags)
+	}
+}
+
+// The reviewer's case: the lookup relays hold an old list, and the relay
+// the key writes to, which holds a newer one, does not answer. Adding to
+// the old list would drop what the newer one has, so nothing is offered
+// and nothing is published.
+func TestAddingIsRefusedWhileARelayTheListWritesToIsSilent(t *testing.T) {
+	a, b := newPubRelay(t), newPubRelay(t)
+	srv, s := listSite(t, a, b)
+	sk := nostr.Generate()
+	pk := sk.Public()
+	old := relayListOf(sk, 1000, nostr.Tag{"r", a.url}, nostr.Tag{"r", "ws://127.0.0.1:1"})
+	a.store.SaveEvent(old)
+	b.store.SaveEvent(old)
+	code, got := getList(t, srv, pk)
+	if code != 200 || got["found"] != true || got["looked"] != true || got["sure"] != false || got["event"] != nil {
+		t.Fatalf("lookup: %d %v", code, got)
+	}
+	signed := relaylist.Add(old, thisRelay, nostr.Now())
+	signed.Sign(sk)
+	if code, got := postList(t, srv, signed); code != 409 || !strings.Contains(got["error"].(string), "Not every relay your list writes to answered") {
+		t.Fatalf("publishing: %d %v", code, got)
+	}
+	for _, r := range []*pubRelay{a, b} {
+		if n := r.newest(pk); n.ID != old.ID {
+			t.Fatalf("the list on %s was replaced", r.url)
+		}
+	}
+	if s.Funnel.Added.Load() != 0 || s.Funnel.AddRefused.Load() != 1 {
+		t.Fatalf("added %d refused %d", s.Funnel.Added.Load(), s.Funnel.AddRefused.Load())
 	}
 }

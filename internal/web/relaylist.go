@@ -22,7 +22,7 @@ import (
 // one address.
 type Lists struct {
 	Finder    *relaylist.Finder
-	PerMinute int           // fresh lookups a minute (0: 30)
+	PerMinute int           // fresh lookups a minute (0: 120)
 	PerIP     int           // of them, for one address (0: 6)
 	Keep      time.Duration // how long an answer is kept (0: 30 s)
 
@@ -63,7 +63,7 @@ func (l *Lists) find(ctx context.Context, pk nostr.PubKey, addr string, fresh bo
 	if now.Sub(l.window) >= time.Minute {
 		l.window, l.issued, l.perIP = now, 0, map[string]int{}
 	}
-	if l.issued >= l.or(l.PerMinute, 30) || l.perIP[addr] >= l.or(l.PerIP, 6) {
+	if l.issued >= l.or(l.PerMinute, 120) || l.perIP[addr] >= l.or(l.PerIP, 6) {
 		l.mu.Unlock()
 		return relaylist.Found{}, errListsBusy
 	}
@@ -73,7 +73,7 @@ func (l *Lists) find(ctx context.Context, pk nostr.PubKey, addr string, fresh bo
 
 	found := l.Finder.Find(ctx, pk)
 	l.mu.Lock()
-	if l.cache == nil || len(l.cache) >= 2000 { // a full table starts over rather than grow
+	if l.cache == nil || len(l.cache) >= 500 { // a full table starts over rather than grow: a list may be 64 kB
 		l.cache = map[nostr.PubKey]listFound{}
 	}
 	l.cache[pk] = listFound{found, time.Now()}
@@ -92,9 +92,11 @@ func (l *Lists) forget(pk nostr.PubKey) {
 type listInfo struct {
 	Relay string `json:"relay"` // this relay, as it goes into a list
 	Found bool   `json:"found"` // a relay list was found
-	// Listed: it names this relay. Sure: enough relays answered to take
-	// the list for the newest one, or its absence for there being none.
+	// Listed: it names this relay. Looked: enough lookup relays answered to
+	// say what the list says, or that there is none. Sure: the list is the
+	// key's newest as far as anybody can tell (relaylist.Found).
 	Listed    bool            `json:"listed"`
+	Looked    bool            `json:"looked"`
 	Sure      bool            `json:"sure"`
 	Relays    []string        `json:"relays,omitempty"`     // what the list names
 	CreatedAt nostr.Timestamp `json:"created_at,omitempty"` // when the list was made
@@ -104,7 +106,7 @@ type listInfo struct {
 }
 
 func (s *Server) listInfo(f relaylist.Found) listInfo {
-	out := listInfo{Relay: s.Lists.Finder.Relay, Found: f.List != nil, Listed: f.Listed, Sure: f.Sure}
+	out := listInfo{Relay: s.Lists.Finder.Relay, Found: f.List != nil, Listed: f.Listed, Looked: f.Looked, Sure: f.Sure}
 	if f.List != nil {
 		out.Relays, out.CreatedAt = relaylist.Relays(*f.List), f.List.CreatedAt
 		if f.Sure && !f.Listed {
@@ -133,7 +135,7 @@ func (s *Server) relayList(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case f.Listed:
 		s.Funnel.Listed.Add(1)
-	case !f.Sure:
+	case !f.Looked:
 		s.Funnel.Unsure.Add(1)
 	case f.List == nil:
 		s.Funnel.NoList.Add(1)
@@ -176,11 +178,14 @@ func (s *Server) addRelay(w http.ResponseWriter, r *http.Request) {
 	case f.Listed:
 		writeJSON(w, map[string]any{"listed": true})
 		return
-	case !f.Sure:
-		refuse("Too few relays answered just now to be sure which relay list is your newest.")
+	case !f.Looked:
+		refuse("Too few relays answered just now to tell what your relay list says.")
 		return
 	case f.List == nil:
 		refuse("No relay list of yours was found, and this page does not make a new one: it could replace a list we cannot see.")
+		return
+	case !f.Sure:
+		refuse("Not every relay your list writes to answered just now, so nobody can tell whether the list we found is your newest.")
 		return
 	}
 	if err := relaylist.Check(*f.List, req.Event, s.Lists.Finder.Relay, nostr.Now()); err != nil {
@@ -191,7 +196,7 @@ func (s *Server) addRelay(w http.ResponseWriter, r *http.Request) {
 	s.Lists.forget(req.Event.PubKey)
 	if len(took) == 0 {
 		s.Funnel.AddRefused.Add(1)
-		fail(w, http.StatusBadGateway, errors.New("No relay took the list, so nothing changed. Add the relay in your client instead."))
+		fail(w, http.StatusBadGateway, errors.New("No relay confirmed the list in time. Check your relay list again in a minute; if this relay is still missing, add it in your client."))
 		return
 	}
 	s.Funnel.Added.Add(1)

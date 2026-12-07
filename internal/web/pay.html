@@ -221,7 +221,7 @@ async function getInvoice() {
       clearInterval(pollTimer);
       watchPool(j.hash, s.pool);
       const pool = j.sats * SHARE; // the relay rounds to millisats, and evens out an overdrawn balance first
-      $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + ' One step is left: add the relay to your client, below.' + (window.nostr ? ' Then sign in to choose how we tell you when the balance runs low.' : '');
+      $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + ' Next, below: make sure the relay is in your client\'s relay list.' + (window.nostr ? ' Then sign in to choose how we tell you when the balance runs low.' : '');
       $('payState').className = 'ok';
       if ($('listBtn')) checkList(true);
     } else if (Date.now() > Date.parse(s.expires)) {
@@ -291,11 +291,11 @@ async function checkList(auto) {
     const l = await r.json();
     if (!r.ok) { sayList(l.error, 'err'); return; }
     if (l.listed) { sayList('Your relay list names this relay already. Nothing is left to do.', 'ok'); return; }
-    if (!l.sure) { sayList('Too few public relays answered to tell what your relay list says. Add the address in your client; if it is there already, nothing changes.'); return; }
+    if (!l.looked) { sayList('Too few public relays answered to tell what your relay list says. Add the address in your client; if it is there already, nothing changes.'); return; }
     if (!l.found) { sayList('No relay list was found for this npub on the public relays we ask. Add the address in your client, which then publishes one.'); return; }
-    const n = l.relays.length;
+    const n = (l.relays || []).length;
     const when = new Date(l.created_at * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
-    sayList(`Your relay list of ${when} names ${n === 1 ? 'one relay' : fmt(n, 0) + ' relays'}, and this one is not among them yet. Add the address in your client.`);
+    sayList(`Your relay list of ${when} names ${n === 1 ? 'one relay' : n ? fmt(n, 0) + ' relays' : 'no relay'}, and this one is not ${n ? 'among them' : 'in it'} yet. Add the address in your client.`);
     if (l.event && window.nostr) {
       found = l;
       $('hereList').hidden = true;

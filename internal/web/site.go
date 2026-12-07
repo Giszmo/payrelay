@@ -384,7 +384,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 	s.Funnel.saw(&s.Funnel.Pay, s.addr(r))
-	if r.URL.Query().Get("npub") != "" { // the link in a pay invitation carries the key
+	if r.URL.Query().Get("npub") != "" { // the links in pay invitations and balance warnings carry the key
 		s.Funnel.PayInvited.Add(1)
 	}
 	v := s.view(r)

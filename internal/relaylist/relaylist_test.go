@@ -2,16 +2,21 @@ package relaylist
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/slicestore"
 	"fiatjaf.com/nostr/khatru"
+	ws "github.com/coder/websocket"
 )
 
 const mammut = "wss://mammut.example/"
@@ -35,6 +40,37 @@ func newRelay(t *testing.T, setup func(*khatru.Relay)) *outsideRelay {
 	return &outsideRelay{store: st, url: "ws" + strings.TrimPrefix(srv.URL, "http")}
 }
 
+// oddRelay is a relay that answers a question with the given events and
+// then, unless eose is set, says nothing more: it never comes to the end.
+func oddRelay(t *testing.T, eose bool, events ...nostr.Event) string {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			_, msg, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var req []json.RawMessage
+			if json.Unmarshal(msg, &req) != nil || len(req) < 2 || string(req[0]) != `"REQ"` {
+				continue
+			}
+			for _, e := range events {
+				j, _ := json.Marshal(e)
+				c.Write(r.Context(), ws.MessageText, []byte(`["EVENT",`+string(req[1])+`,`+string(j)+`]`))
+			}
+			if eose {
+				c.Write(r.Context(), ws.MessageText, []byte(`["EOSE",`+string(req[1])+`]`))
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http")
+}
+
 func list(t *testing.T, sk nostr.SecretKey, at nostr.Timestamp, content string, tags ...nostr.Tag) nostr.Event {
 	e := nostr.Event{Kind: 10002, CreatedAt: at, Content: content, Tags: tags}
 	if err := e.Sign(sk); err != nil {
@@ -44,8 +80,7 @@ func list(t *testing.T, sk nostr.SecretKey, at nostr.Timestamp, content string, 
 }
 
 func finder(lookup ...string) *Finder {
-	return &Finder{Relay: mammut, Lookup: lookup, Pool: nostr.NewPool(), Wait: 2 * time.Second,
-		Outside: func(context.Context, string) bool { return true }}
+	return &Finder{Relay: mammut, Lookup: lookup, Wait: time.Second, Private: true}
 }
 
 func TestListsKnowsARelayHoweverItIsWritten(t *testing.T) {
@@ -161,18 +196,18 @@ func TestCheckRefusesWhateverTakesSomethingAway(t *testing.T) {
 func TestFindTakesTheNewestListAndAsksItsWriteRelays(t *testing.T) {
 	sk := nostr.Generate()
 	pk := sk.Public()
-	lookup1, lookup2, own, readOnly := newRelay(t, nil), newRelay(t, nil), newRelay(t, nil), newRelay(t, nil)
+	lookup1, lookup2, own, own2, readOnly := newRelay(t, nil), newRelay(t, nil), newRelay(t, nil), newRelay(t, nil), newRelay(t, nil)
 	// the lookup relays hold an old list, the key's own write relay the
 	// current one; a relay the old list only reads from holds a newer one
 	// still, which nobody asks for: lists are published to write relays
 	old := list(t, sk, 1000, "", nostr.Tag{"r", own.url}, nostr.Tag{"r", readOnly.url, "read"})
-	cur := list(t, sk, 2000, "", nostr.Tag{"r", own.url}, nostr.Tag{"r", "wss://new.example/"})
+	cur := list(t, sk, 2000, "", nostr.Tag{"r", own.url}, nostr.Tag{"r", own2.url, "write"})
 	stray := list(t, sk, 3000, "", nostr.Tag{"r", "wss://stray.example/"})
 	lookup1.store.SaveEvent(old)
 	lookup2.store.SaveEvent(old)
 	own.store.SaveEvent(cur)
 	readOnly.store.SaveEvent(stray)
-	// somebody else's list, and a forged one, never count
+	// somebody else's list never counts
 	lookup1.store.SaveEvent(list(t, nostr.Generate(), 9000, "", nostr.Tag{"r", mammut}))
 
 	f := finder(lookup1.url, lookup2.url, "ws://127.0.0.1:1")
@@ -180,8 +215,9 @@ func TestFindTakesTheNewestListAndAsksItsWriteRelays(t *testing.T) {
 	if got.List == nil || got.List.ID != cur.ID {
 		t.Fatalf("found %+v, want the list on the key's own write relay", got.List)
 	}
-	if got.Asked != 4 || got.Answered != 3 || !got.Sure || got.Listed {
-		t.Fatalf("asked %d answered %d sure %v listed %v, want 4 3 true false", got.Asked, got.Answered, got.Sure, got.Listed)
+	// asked: three lookup relays, then own, then own2 which the newer list names
+	if got.Asked != 5 || got.Answered != 4 || !got.Looked || !got.Sure || got.Listed {
+		t.Fatalf("asked %d answered %d looked %v sure %v listed %v, want 5 4 true true false", got.Asked, got.Answered, got.Looked, got.Sure, got.Listed)
 	}
 
 	// the own store counts too, and says the relay is listed
@@ -189,25 +225,138 @@ func TestFindTakesTheNewestListAndAsksItsWriteRelays(t *testing.T) {
 	f.Local = func(nostr.Filter) iter.Seq[nostr.Event] {
 		return func(yield func(nostr.Event) bool) { yield(local) }
 	}
-	if got := f.Find(context.Background(), pk); got.List == nil || got.List.ID != local.ID || !got.Listed {
+	if got := f.Find(context.Background(), pk); got.List == nil || got.List.ID != local.ID || !got.Listed || !got.Sure {
 		t.Fatalf("with the own store: %+v", got)
 	}
 }
 
-func TestFindIsNotSureWhenTooFewRelaysAnswer(t *testing.T) {
+// A list is followed from relay to relay: each newer one names where the
+// next may be.
+func TestFindFollowsNewerListsToTheirWriteRelays(t *testing.T) {
+	sk := nostr.Generate()
+	l1, l2, a, b := newRelay(t, nil), newRelay(t, nil), newRelay(t, nil), newRelay(t, nil)
+	first := list(t, sk, 1000, "", nostr.Tag{"r", a.url})
+	second := list(t, sk, 2000, "", nostr.Tag{"r", a.url}, nostr.Tag{"r", b.url})
+	third := list(t, sk, 3000, "", nostr.Tag{"r", b.url})
+	l1.store.SaveEvent(first)
+	l2.store.SaveEvent(first)
+	a.store.SaveEvent(second)
+	b.store.SaveEvent(third)
+	got := finder(l1.url, l2.url).Find(context.Background(), sk.Public())
+	if got.List == nil || got.List.ID != third.ID || !got.Sure || got.Asked != 4 {
+		t.Fatalf("list at %d sure %v asked %d, want the one of 3000, sure, 4 asked", got.List.CreatedAt, got.Sure, got.Asked)
+	}
+}
+
+// The case that would lose entries: the lookup relays hold an old list, and
+// the relay the key writes to, which may hold a newer one, does not answer
+// to the end. Then nobody knows which list is the newest.
+func TestFindIsNotSureWhileARelayTheListWritesToIsSilent(t *testing.T) {
+	sk := nostr.Generate()
+	pk := sk.Public()
+	old := func(own ...string) nostr.Event {
+		tags := nostr.Tags{}
+		for _, u := range own {
+			tags = append(tags, nostr.Tag{"r", u})
+		}
+		return list(t, sk, 1000, "", tags...)
+	}
+	find := func(f *Finder, l nostr.Event) Found {
+		t.Helper()
+		l1, l2 := newRelay(t, nil), newRelay(t, nil)
+		l1.store.SaveEvent(l)
+		l2.store.SaveEvent(l)
+		f.Lookup = []string{l1.url, l2.url}
+		return f.Find(context.Background(), pk)
+	}
+	healthy := newRelay(t, nil)
+
+	// all its relays answer: sure. Without this the cases below show nothing.
+	if got := find(finder(), old(healthy.url)); !got.Looked || !got.Sure {
+		t.Fatalf("every relay answered: %+v", got)
+	}
+	// one sends nothing at all
+	mute := oddRelay(t, false)
+	if got := find(finder(), old(healthy.url, mute)); !got.Looked || got.Sure || got.List == nil {
+		t.Fatalf("a mute write relay: looked %v sure %v", got.Looked, got.Sure)
+	}
+	// one sends a newer list and never the end: the newer list is the one
+	// found, and still nobody knows whether there is a newer one yet
+	newer := list(t, sk, 2000, "", nostr.Tag{"r", "wss://kept.example/"})
+	half := oddRelay(t, false, newer)
+	l := old(half)
+	if got := find(finder(), l); got.Sure || got.List == nil || got.List.ID != newer.ID {
+		t.Fatalf("a write relay that sent a newer list without the end: sure %v, list of %d", got.Sure, got.List.CreatedAt)
+	}
+	// one is gone
+	if got := find(finder(), old(healthy.url, "ws://127.0.0.1:1")); got.Sure {
+		t.Fatal("a write relay that is gone: sure")
+	}
+	// more write relays than are asked
+	f := finder()
+	f.MaxOwn = 1
+	if got := find(f, old(healthy.url, newRelay(t, nil).url)); got.Sure || got.Asked != 3 {
+		t.Fatalf("more write relays than are asked: sure %v asked %d", got.Sure, got.Asked)
+	}
+	// one that is not asked at all: not wss, or inside a private network
+	strict := finder()
+	strict.Private = false
+	for _, u := range []string{"ws://relay.example/", "wss://10.1.2.3/", "wss://localhost/", "not a url at all"} {
+		if got := find(strict, old(u)); got.Sure || got.Asked != 2 || !got.Looked {
+			t.Fatalf("a write relay at %q: sure %v asked %d looked %v, want unsure, 2, true", u, got.Sure, got.Asked, got.Looked)
+		}
+	}
+}
+
+// A list that cannot be read may be the newest one: too big to keep, or one
+// whose signature does not verify here. Then no older list is built on.
+func TestFindIsNotSureAfterAListItCouldNotRead(t *testing.T) {
+	sk := nostr.Generate()
+	pk := sk.Public()
+	big := nostr.Tags{}
+	for range maxTags + 1 {
+		big = append(big, nostr.Tag{"r", "wss://x.example/"})
+	}
+	forged := list(t, sk, 3000, "", nostr.Tag{"r", "wss://forged.example/"})
+	forged.Content = "changed after signing"
+	long := list(t, sk, 3000, strings.Repeat("x", maxBytes+1))
+	for name, odd := range map[string]nostr.Event{"too many tags": list(t, sk, 3000, "", big...), "too long": long, "not verifiable": forged} {
+		l1, l2 := newRelay(t, nil), newRelay(t, nil)
+		own := oddRelay(t, true, odd)
+		old := list(t, sk, 1000, "", nostr.Tag{"r", own})
+		l1.store.SaveEvent(old)
+		l2.store.SaveEvent(old)
+		got := finder(l1.url, l2.url).Find(context.Background(), pk)
+		if got.Sure || got.List == nil || got.List.ID != old.ID || got.Answered != 3 {
+			t.Errorf("%s: sure %v answered %d", name, got.Sure, got.Answered)
+		}
+	}
+	// what a relay sends of other keys or kinds does not matter
+	l1, l2 := newRelay(t, nil), newRelay(t, nil)
+	other := list(t, nostr.Generate(), 3000, "")
+	other.Content = "forged"
+	own := oddRelay(t, true, other)
+	old := list(t, sk, 1000, "", nostr.Tag{"r", own})
+	l1.store.SaveEvent(old)
+	l2.store.SaveEvent(old)
+	if got := finder(l1.url, l2.url).Find(context.Background(), pk); !got.Sure {
+		t.Error("somebody else's forged list made the key's own unsure")
+	}
+}
+
+func TestFindSaysNothingWhenTooFewLookupRelaysAnswer(t *testing.T) {
 	sk := nostr.Generate()
 	one := newRelay(t, nil)
-	// the list names no relay of its own to ask, so one answer is all there is
 	one.store.SaveEvent(list(t, sk, 1000, "", nostr.Tag{"r", "wss://a.example/", "read"}))
 	f := finder(one.url, "ws://127.0.0.1:1", "ws://127.0.0.1:2")
 	got := f.Find(context.Background(), sk.Public())
-	if got.List == nil || got.Answered != 1 || got.Sure {
-		t.Fatalf("one relay of three answered: list %v answered %d sure %v, want a list that is not sure", got.List != nil, got.Answered, got.Sure)
+	if got.List == nil || got.Answered != 1 || got.Looked || got.Sure {
+		t.Fatalf("one relay of three answered: list %v answered %d looked %v sure %v", got.List != nil, got.Answered, got.Looked, got.Sure)
 	}
 	// nothing found on relays that answered is sure, and is no list
 	two := newRelay(t, nil)
 	got = finder(one.url, two.url).Find(context.Background(), nostr.Generate().Public())
-	if got.List != nil || !got.Sure || got.Listed {
+	if got.List != nil || !got.Looked || !got.Sure || got.Listed {
 		t.Fatalf("an unknown key: %+v", got)
 	}
 }
@@ -219,35 +368,88 @@ func TestFindDoesNotCountARefusalAsAnAnswer(t *testing.T) {
 	})
 	open := newRelay(t, nil)
 	got := finder(refusing.url, open.url).Find(context.Background(), nostr.Generate().Public())
-	if got.Asked != 2 || got.Answered != 1 || got.Sure {
-		t.Fatalf("asked %d answered %d sure %v, want 2 1 false", got.Asked, got.Answered, got.Sure)
+	if got.Asked != 2 || got.Answered != 1 || got.Looked || got.Sure {
+		t.Fatalf("asked %d answered %d looked %v sure %v, want 2 1 false false", got.Asked, got.Answered, got.Looked, got.Sure)
 	}
 }
 
 func TestOutsideRefusesAddressesOfThisMachineAndPrivateNetworks(t *testing.T) {
 	f := &Finder{Relay: mammut}
 	for relay, want := range map[string]bool{
-		"wss://8.8.8.8/":             true,
-		"wss://8.8.8.8:4443/x":       true,
-		"ws://8.8.8.8/":              false,
-		"wss://127.0.0.1/":           false,
-		"wss://127.0.0.1:9740/":      false,
-		"wss://10.1.2.3/":            false,
-		"wss://192.168.1.1/":         false,
-		"wss://172.16.0.9/":          false,
-		"wss://169.254.169.254/":     false,
-		"wss://0.0.0.0/":             false,
-		"wss://[::1]/":               false,
-		"wss://[fd00::1]/":           false,
-		"wss://[fe80::1]/":           false,
-		"wss://localhost/":           false,
-		"wss://no-such-host.invalid": false,
-		"https://8.8.8.8/":           true, // the same relay, written as its web address
-		"":                           false,
+		"wss://8.8.8.8/":           true,
+		"wss://8.8.8.8:4443/x":     true,
+		"wss://relay.example/":     true, // what the name resolves to is checked when connecting
+		"ws://8.8.8.8/":            false,
+		"wss://127.0.0.1/":         false,
+		"wss://127.0.0.1:9740/":    false,
+		"wss://10.1.2.3/":          false,
+		"wss://192.168.1.1/":       false,
+		"wss://172.16.0.9/":        false,
+		"wss://169.254.169.254/":   false,
+		"wss://100.64.0.1/":        false,
+		"wss://0.0.0.0/":           false,
+		"wss://255.255.255.255/":   false,
+		"wss://[::1]/":             false,
+		"wss://[fd00::1]/":         false,
+		"wss://[fe80::1]/":         false,
+		"wss://[::ffff:10.0.0.1]/": false,
+		"wss://localhost/":         false,
+		"https://8.8.8.8/":         true, // the same relay, written as its web address
+		"":                         false,
 	} {
-		if got := f.outside(context.Background(), relay); got != want {
+		if got := f.outside(relay); got != want {
 			t.Errorf("outside(%q) = %v, want %v", relay, got, want)
 		}
+	}
+	// the check on the address a connection is really made to
+	for addr, want := range map[string]bool{
+		"8.8.8.8:443": true, "[2001:4860:4860::8888]:443": true,
+		"127.0.0.1:443": false, "10.0.0.5:443": false, "100.100.1.1:443": false, "[::1]:443": false, "169.254.169.254:80": false, "nonsense": false,
+	} {
+		if got := guard("tcp", addr, nil) == nil; got != want {
+			t.Errorf("guard(%q) lets it through: %v, want %v", addr, got, want)
+		}
+	}
+}
+
+// A name that resolves to this machine is refused when connecting, whatever
+// it looked like, and a relay that answers with a redirect is not followed.
+func TestConnectionsToListedRelaysAreGuarded(t *testing.T) {
+	var hits atomic.Int64
+	inside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	t.Cleanup(inside.Close)
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, inside.URL+"/admin/do?x=1", http.StatusFound)
+	}))
+	t.Cleanup(redirecting.Close)
+	sk := nostr.Generate()
+	l1, l2 := newRelay(t, nil), newRelay(t, nil)
+	old := list(t, sk, 1000, "", nostr.Tag{"r", "ws" + strings.TrimPrefix(redirecting.URL, "http")})
+	l1.store.SaveEvent(old)
+	l2.store.SaveEvent(old)
+	got := finder(l1.url, l2.url).Find(context.Background(), sk.Public())
+	if got.Asked != 3 || got.Answered != 2 || got.Sure {
+		t.Fatalf("asked %d answered %d sure %v, want 3 2 false", got.Asked, got.Answered, got.Sure)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("the redirect was followed: %d requests reached the other server", hits.Load())
+	}
+	// the guarded client connects to nothing on this machine, by any name
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(inside.URL, "http://"))
+	for _, host := range []string{"127.0.0.1", "localhost", "[::1]"} {
+		resp, err := guarded.Get("http://" + host + ":" + port + "/")
+		if err == nil {
+			resp.Body.Close()
+			t.Errorf("the guarded client reached %s", host)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("%d requests reached a server on this machine", hits.Load())
+	}
+	if resp, err := unguarded.Get(inside.URL); err != nil || hits.Load() != 1 {
+		t.Fatalf("the test server is not reachable at all, so the above shows nothing: %v", err)
+	} else {
+		resp.Body.Close()
 	}
 }
 
