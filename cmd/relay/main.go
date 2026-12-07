@@ -19,6 +19,7 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -156,6 +157,7 @@ func main() {
 	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
 	estRelays := flag.String("estimate-relays", "wss://relay.primal.net,wss://nos.lol,wss://relay.damus.io", "public relays the pages' cost estimate reads a key's activity from, the first that answers; an aggregator first (\"\": no estimate is offered)")
 	estPerMinute := flag.Int("estimates-per-minute", 10, "cost estimates looked up per minute; each is some thirty queries to -estimate-relays. Answers are kept for six hours")
+	signerRelays := flag.String("signer-relays", "wss://relay.primal.net,wss://nos.lol", "public relays that carry remote signer messages (NIP-46, kind 24133) for anybody: the pay page names them in the nostrconnect:// link it makes for a signer app (\"\": no such link, only a signer's bunker:// address)")
 	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the pay page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
 	listPrivate := flag.Bool("list-relays-private", false, "for tests on one machine only: relays that somebody's relay list names may be at ws:// and at addresses of this machine and of private networks")
 	tellEvery := flag.Duration("tell-sponsored-every", 0, "tell a key that members sponsor, when it signs in, who sponsors it and how to add the relay: once about each sponsor, and one message per key in this time at most, as a NIP-17 DM from the relay's key; not to keys that paid here or whose relay list names the relay; needs -relay-url and -list-relays (0: nobody is told)")
@@ -774,6 +776,16 @@ func main() {
 			}
 			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage, Contact: *contact,
 				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off", Views: cfg.Views}
+			for _, u := range strings.Split(*signerRelays, ",") {
+				if u = strings.TrimSpace(u); u == "" {
+					continue
+				}
+				// they end up in a link on the pay page
+				if p, err := url.Parse(u); err != nil || (p.Scheme != "wss" && p.Scheme != "ws") || p.Host == "" {
+					log.Fatalf("-signer-relays: %q is not a ws:// or wss:// address", u)
+				}
+				site.Site.SignerRelays = append(site.Site.SignerRelays, u)
+			}
 			if g.Public != nil {
 				site.Site.PublicReads, site.Site.PublicShare = true, pubCfg.IPShare
 			}

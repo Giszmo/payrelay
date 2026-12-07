@@ -317,6 +317,7 @@ func TestFunnelCountsViewsAndWhatVisitorsDid(t *testing.T) {
 		{"GET", "/terms", "a", 200},
 		{"POST", "/api/did/copied-relay", "a", 204}, {"POST", "/api/did/copied-relay", "b", 204},
 		{"POST", "/api/did/copied-note", "a", 204}, {"POST", "/api/did/note-shown", "a", 204},
+		{"POST", "/api/did/signer-connected", "b", 204},
 		{"POST", "/api/did/anything-else", "a", 404},
 	} {
 		if got := hit(c.method, c.path, c.addr); got != c.want {
@@ -327,10 +328,10 @@ func TestFunnelCountsViewsAndWhatVisitorsDid(t *testing.T) {
 	if f.Home.Load() != 2 || f.Pay.Load() != 2 || f.PayInvited.Load() != 1 || f.Terms.Load() != 1 || f.Addresses() != 3 {
 		t.Fatalf("views home %d pay %d invited %d terms %d addresses %d", f.Home.Load(), f.Pay.Load(), f.PayInvited.Load(), f.Terms.Load(), f.Addresses())
 	}
-	if f.CopiedRelay.Load() != 2 || f.CopiedNote.Load() != 1 || f.NoteShown.Load() != 1 {
-		t.Fatalf("copied relay %d note %d shown %d", f.CopiedRelay.Load(), f.CopiedNote.Load(), f.NoteShown.Load())
+	if f.CopiedRelay.Load() != 2 || f.CopiedNote.Load() != 1 || f.NoteShown.Load() != 1 || f.SignerConnected.Load() != 1 {
+		t.Fatalf("copied relay %d note %d shown %d signer %d", f.CopiedRelay.Load(), f.CopiedNote.Load(), f.NoteShown.Load(), f.SignerConnected.Load())
 	}
-	want := "views home=2 pay=2 (with an npub in the link 1) terms=1 tiers=0 addresses=3; relay list looked up=0: named=0 not-named=0 none=0 unsure=0, busy=0; address copied=2, added here=0 (refused 0); sponsor note shown=1 copied=1"
+	want := "views home=2 pay=2 (with an npub in the link 1) terms=1 tiers=0 addresses=3; relay list looked up=0: named=0 not-named=0 none=0 unsure=0, busy=0; address copied=2, added here=0 (refused 0); sponsor note shown=1 copied=1; remote signer connected=1"
 	if got := f.Line(); got != want {
 		t.Fatalf("line:\n%s\nwant:\n%s", got, want)
 	}

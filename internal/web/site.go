@@ -2,7 +2,9 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"html/template"
@@ -29,6 +31,20 @@ var pages embed.FS
 //
 //go:embed alfa-slab-one.woff2
 var displayFont []byte
+
+// The pay page's remote signer (NIP-46), loaded only when a visitor asks to
+// connect one: nostr-tools and a QR code generator, bundled by
+// contrib/signer/build.sh; their licences are in signer.LICENSES.txt.
+//
+//go:embed signer.js
+var signerJS []byte
+
+// signerPath names the bundle by its content, so that browsers may keep it
+// for good and still get a new one after it changed.
+var signerPath = func() string {
+	sum := sha256.Sum256(signerJS)
+	return "/assets/signer.js?v=" + hex.EncodeToString(sum[:6])
+}()
 
 var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num, "size": size, "pct": pct}).ParseFS(pages, "*.html"))
 
@@ -61,6 +77,12 @@ type Site struct {
 	// Contact is how to reach the operator, for the terms page: an email
 	// address, an https URL or any other text. Empty: no contact section.
 	Contact string
+	// SignerRelays are public relays that carry remote signer messages
+	// (NIP-46, kind 24133) for anybody: the pay page names them in the
+	// nostrconnect:// link it makes for a signer app. None: the page offers
+	// no such link, and a signer's bunker:// address still works, since it
+	// names its own relays.
+	SignerRelays []string
 }
 
 // TermsDate is when terms.html last changed.
@@ -232,6 +254,9 @@ type view struct {
 	NoIndex bool // search engines are asked to leave the page out
 	// ListCheck: the pay page can look a key's relay list up.
 	ListCheck bool
+	// SignerJS is where the pay page loads its remote signer from. Set on
+	// that page only: it also lets the page connect to relays elsewhere.
+	SignerJS string
 }
 
 func (s *Server) view(r *http.Request) view {
@@ -391,6 +416,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 	v.Canonical = v.PayURL
 	v.Title = "Top up your " + v.Name + " balance: prices in sats"
 	v.Desc = "Pay a Lightning invoice to join " + v.Name + " or to top up your balance. Current prices in sats for storage, downloads and queries on this Nostr relay."
+	v.SignerJS = signerPath
 	s.render(w, "pay.html", v)
 }
 
@@ -422,11 +448,27 @@ func (s *Server) renderFor(w http.ResponseWriter, name string, v view, cache str
 	}
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src "+img+"; base-uri 'none'; frame-ancestors 'none'")
+	// a remote signer is reached through relays its owner chose, wherever
+	// they are: the one page that talks to one may connect to any relay
+	connect := ""
+	if v.SignerJS != "" {
+		connect = "; connect-src 'self' wss:"
+		if slices.ContainsFunc(v.SignerRelays, func(u string) bool { return strings.HasPrefix(u, "ws://") }) {
+			connect += " ws:" // a test setup without TLS
+		}
+	}
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src "+img+connect+"; base-uri 'none'; frame-ancestors 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	h.Set("Cache-Control", cache)
 	w.Write(b.Bytes())
+}
+
+func (s *Server) signer(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Write(signerJS)
 }
 
 func (s *Server) font(w http.ResponseWriter, _ *http.Request) {

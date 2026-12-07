@@ -33,6 +33,12 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
 #listState, #hereState { margin: .8rem 0 0; }
 #hereList { margin: .8rem 0 0; padding-left: 1.2rem; font: .9rem/1.5 var(--mono); overflow-wrap: anywhere; color: var(--slate); }
 #hereList li.new { color: var(--ok); font-weight: 600; }
+#rsQR { width: 100%; max-width: 16rem; margin: 1rem auto 0; }
+#rsQR svg { display: block; width: 100%; height: auto; border-radius: .4rem; }
+#rsUri { margin-top: .8rem; }
+#rs h3 { font: 600 1rem/1.3 var(--body); color: var(--ink); margin: 1.25rem 0 0; }
+#rs > h3:first-child { margin-top: 0; }
+#signin, #rsOpen, #rsOff { margin-bottom: .5rem; }
 textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; background: var(--snow); border: 1px solid var(--line); border-radius: .5rem; resize: vertical; }
 @media (max-width: 30rem) { .addr { flex-direction: column; } .addr button { border-left: 0; border-top: 1px solid var(--line); padding: .8rem; } }
 </style>
@@ -94,7 +100,7 @@ textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; bac
   {{if .ListCheck}}<button class="plain" id="listBtn" type="button" style="margin-top:.8rem">Check my relay list</button>
   <p id="listState" role="status"></p>
   <div class="box" id="here" hidden>
-    <p>No client at hand? This page can publish your relay list with this one address added, signed by your browser extension. Every entry the list has now stays as it is, and you see the whole list before you sign.</p>
+    <p>No client at hand? This page can publish your relay list with this one address added, signed by your browser extension or your remote signer. Every entry the list has now stays as it is, and you see the whole list before you sign.</p>
     <ol id="hereList" hidden></ol>
     <button class="plain" id="hereBtn" type="button" style="margin-top:.8rem">Show what would be signed</button>
     <p id="hereState" role="status"></p>
@@ -107,8 +113,26 @@ textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; bac
   </div>
 
   <h2>Your account</h2>
-  <p id="acctHint">Sign in with a Nostr browser extension (NIP-07) to see your balance and choose how the relay tells you when it runs low.</p>
+  <p id="acctHint">Sign in with a Nostr browser extension (NIP-07) or a remote signer (NIP-46, such as Amber or a bunker) to see your balance and choose how the relay tells you when it runs low.</p>
   <button id="signin" type="button" class="plain">Sign in</button>
+  <button id="rsOpen" type="button" class="plain">Connect a remote signer</button>
+  <div class="box" id="rs" hidden>
+    <h3>Your signer gave you an address</h3>
+    <label for="rsUrl">Paste the bunker:// address here</label>
+    <div class="row">
+      <div><input id="rsUrl" type="text" placeholder="bunker://…" autocomplete="off" spellcheck="false"></div>
+      <button class="plain" id="rsGo" type="button">Connect</button>
+    </div>
+    <div id="rsOffer" hidden>
+      <h3>Or let your signer connect to this page</h3>
+      <p>On the phone that holds your signer app, <a id="rsLink" href="#">open this link</a>. From another device, scan the code with the signer app or <a href="#" id="rsCopy">copy the address</a> into it.</p>
+      <div id="rsQR"></div>
+      <p class="bolt" id="rsUri"></p>
+    </div>
+    <p id="rsState" role="status"></p>
+    <button class="plain" id="rsOff" type="button" hidden>Disconnect</button>
+    <p style="font-size:.95rem">The connection lasts until you close or reload this page. What your signer signs for this page is up to you and its settings; this page never sees your secret key.</p>
+  </div>
   <div class="box" id="acct" hidden>
     <table id="acctTable"></table>
     <p id="acctPool" style="margin-top:.8rem" hidden></p>
@@ -141,6 +165,7 @@ textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; bac
 const $ = (id) => document.getElementById(id);
 const SHARE = {{.Sheet.Share}}; // of a top-up, to the sponsor pool
 const RELAY = {{.RelayURL}}, NAME = {{.Name}}, HOME = {{.HomeURL}};
+const SIGNER_JS = {{.SignerJS}}, SIGNER_RELAYS = {{.SignerRelays}} || []; // the remote signer's code, and relays for the link a signer app answers
 let prices = null, pollTimer = null;
 
 function fmt(n, d = 2) { return Number(n).toLocaleString(undefined, { maximumFractionDigits: d }); }
@@ -221,7 +246,7 @@ async function getInvoice() {
       clearInterval(pollTimer);
       watchPool(j.hash, s.pool);
       const pool = j.sats * SHARE; // the relay rounds to millisats, and evens out an overdrawn balance first
-      $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + ' Next, below: make sure the relay is in your client\'s relay list.' + (window.nostr ? ' Then sign in to choose how we tell you when the balance runs low.' : '');
+      $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + ' Next, below: make sure the relay is in your client\'s relay list.' + ' Then sign in to choose how we tell you when the balance runs low.';
       $('payState').className = 'ok';
       if ($('listBtn')) checkList(true);
     } else if (Date.now() > Date.parse(s.expires)) {
@@ -296,7 +321,7 @@ async function checkList(auto) {
     const n = (l.relays || []).length;
     const when = new Date(l.created_at * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
     sayList(`Your relay list of ${when} names ${n === 1 ? 'one relay' : n ? fmt(n, 0) + ' relays' : 'no relay'}, and this one is not ${n ? 'among them' : 'in it'} yet. Add the address in your client.`);
-    if (l.event && window.nostr) {
+    if (l.event) {
       found = l;
       $('hereList').hidden = true;
       $('hereBtn').textContent = 'Show what would be signed';
@@ -331,13 +356,19 @@ async function addHere() {
     sayHere('This is your relay list as it would be published. If an entry of yours is missing, do not sign, and add the relay in your client.');
     return;
   }
+  if (!signer()) {
+    sayHere('To sign, this page needs your browser extension or your remote signer. Connect one below, then press the button again.');
+    openSigner($('here'));
+    return;
+  }
   $('hereBtn').disabled = true;
   try {
-    if (await window.nostr.getPublicKey() !== old.pubkey) { sayHere('Your extension holds another key than the npub at the top. Nothing was signed.', 'err'); return; }
-    const signed = await window.nostr.signEvent(draft);
-    // an extension that changes what it signs would publish something nobody looked at
+    if (remote) sayHere('Waiting for your signer. It may ask you to approve.');
+    if (await signer().getPublicKey() !== old.pubkey) { sayHere('Your signer holds another key than the npub at the top. Nothing was signed.', 'err'); return; }
+    const signed = await signer().signEvent(draft);
+    // a signer that changes what it signs would publish something nobody looked at
     if (signed.kind !== 10002 || signed.content !== draft.content || signed.created_at !== draft.created_at || JSON.stringify(signed.tags) !== JSON.stringify(draft.tags)) {
-      sayHere('Your extension signed something else than the list shown. Nothing was published. Add the relay in your client instead.', 'err');
+      sayHere('Your signer signed something else than the list shown. Nothing was published. Add the relay in your client instead.', 'err');
       return;
     }
     sayHere('Publishing…');
@@ -348,7 +379,7 @@ async function addHere() {
     found = draft = null;
     sayHere(j.took ? `Published to ${j.took.length === 1 ? 'one relay' : fmt(j.took.length, 0) + ' relays'}. A client that is running may take a while to notice; restart it if the relay does not show up.` : 'Your relay list names this relay already.', 'ok');
     sayList('Your relay list names this relay now.', 'ok');
-  } catch { sayHere('Nothing was published: the extension did not sign, or the relay could not be reached.', 'err'); }
+  } catch { sayHere('Nothing was published: your signer did not sign, or the relay could not be reached.', 'err'); }
   finally { $('hereBtn').disabled = false; }
 }
 
@@ -381,18 +412,139 @@ async function sha256hex(text) {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+// signer is what signs for the visitor: a remote signer (NIP-46) connected
+// on this page, else the browser extension (NIP-07), else nothing. Both have
+// getPublicKey() and signEvent().
+let remote = null;
+const signer = () => remote || window.nostr || null;
+
+// authed sends a request signed for this page (NIP-98). A signer that does
+// not sign, which with a remote one includes nobody approving in time, gives
+// an answer that is not ok, with the reason as its error.
 async function authed(method, path, body) {
   const tags = [['u', location.origin + path], ['method', method]];
   if (body) tags.push(['payload', await sha256hex(body)]);
-  const ev = await window.nostr.signEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), tags, content: '' });
+  let ev;
+  try { ev = await signer().signEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), tags, content: '' }); }
+  catch { return [{ ok: false }, { error: 'Your signer did not sign the request, so nothing was sent.' }]; }
   const r = await fetch(path, { method, body, headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(ev)), 'Content-Type': 'application/json' } });
   return [r, await r.json()];
 }
 
+function sayRS(text, cls) { $('rsState').textContent = text; $('rsState').className = cls || ''; }
+
+// openSigner shows the box that connects a remote signer, below el, and
+// loads what it needs: the code for it is only fetched for those who ask.
+let signerLib = null, offering = null;
+function openSigner(el) {
+  if (remote) return;
+  el.after($('rs'));
+  $('rs').hidden = false;
+  offer();
+}
+
+// loadSigner fetches the remote signer's code once; null if that failed.
+async function loadSigner() {
+  try { return await (signerLib ||= import(SIGNER_JS)); }
+  catch { signerLib = null; sayRS('The code for remote signers could not be loaded. Try again in a moment.', 'err'); return null; }
+}
+
+// approve shows where a signer wants its owner to approve a request, when
+// it says so: some signers run as a web page.
+function approve(url) {
+  try { if (new URL(url).protocol !== 'https:') return; } catch { return; }
+  const a = document.createElement('a');
+  a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = 'open its page';
+  $('rsState').className = '';
+  $('rsState').replaceChildren('Your signer wants you to approve this: ', a, ' and come back here.');
+  $('rs').scrollIntoView({ block: 'nearest' });
+}
+
+// offer shows a nostrconnect:// address, as a link and a QR code, and waits
+// for a signer app to answer it. Its key and secret are made in this page
+// and go nowhere else; the code is drawn here too.
+async function offer() {
+  if (remote || offering) return;
+  const stop = offering = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 10 * 60 * 1000);
+  try {
+    const lib = await loadSigner();
+    if (!lib || !SIGNER_RELAYS.length) return;
+    const o = lib.offer({ relays: SIGNER_RELAYS, name: NAME, url: location.origin, perms: ['get_public_key', 'sign_event:27235', 'sign_event:10002'], onauth: approve, signal: stop.signal });
+    $('rsLink').href = o.uri;
+    $('rsUri').textContent = o.uri;
+    $('rsQR').innerHTML = lib.qr(o.uri);
+    $('rsOffer').hidden = false;
+    await connected(await o.wait());
+  } catch {
+    if (!remote && !stop.signal.aborted) sayRS('The relays that carry the link could not be reached. Close this box and open it again, or paste a bunker:// address.', 'err');
+    else if (!remote && offering === stop) sayRS('The link was open for ten minutes and has run out. Press "Connect a remote signer" again for a new one.');
+    if (!remote) $('rsOffer').hidden = true;
+  } finally {
+    clearTimeout(timer);
+    if (offering === stop) offering = null;
+  }
+}
+
+// connectBunker connects to the signer whose bunker:// address was pasted.
+// Such an address may hold a secret, so the field is emptied afterwards.
+async function connectBunker() {
+  const url = $('rsUrl').value.trim();
+  if (!url.startsWith('bunker://')) { sayRS('That is not a bunker:// address. Your signer shows one under a name like "bunker" or "connect".', 'err'); return; }
+  $('rsGo').disabled = true;
+  sayRS('Connecting. Your signer may ask you to approve this page.');
+  try {
+    const lib = await loadSigner();
+    if (!lib) return;
+    await connected(await lib.bunker(url, approve, { name: NAME, url: location.origin }));
+  } catch { sayRS('The signer did not answer or said no. Check that it is running and that the address is whole, then try again.', 'err'); }
+  finally { $('rsGo').disabled = false; }
+}
+
+// connected makes s the signer of this page.
+async function connected(s) {
+  const pk = await s.getPublicKey();
+  if (remote || !/^[0-9a-f]{64}$/.test(pk)) { s.close(); if (!remote) throw new Error('no key'); return; }
+  remote = s;
+  if (offering) offering.abort();
+  $('rsUrl').value = '';
+  $('rsOffer').hidden = true;
+  $('rsOpen').hidden = true;
+  $('rsOff').hidden = false;
+  $('usekey').textContent = 'Use my signer';
+  $('usekey').hidden = false;
+  if (!$('key').value) $('key').value = npub(pk);
+  sayRS('Connected to the signer of ' + npub(pk) + '. This page now asks it where it would ask a browser extension.', 'ok');
+  did('signer-connected');
+}
+
+function disconnect() {
+  if (!remote) return;
+  remote.close();
+  remote = null;
+  $('rsOff').hidden = true;
+  $('rsOpen').hidden = false;
+  $('rs').hidden = true;
+  $('usekey').textContent = 'Use my extension';
+  $('usekey').hidden = !window.nostr;
+  sayRS('');
+  if (!window.nostr) { // nothing is left that could sign for the account shown
+    $('acct').hidden = true;
+    $('signin').hidden = false;
+    $('acctHint').textContent = 'Signed out: the signer is disconnected.';
+  }
+}
+
 async function signin() {
-  if (!window.nostr) { $('acctHint').textContent = 'No nostr extension found. Install one (Alby, nos2x, Keys.band…) and reload.'; return; }
+  if (!signer()) {
+    $('acctHint').textContent = 'No signer found. Install a browser extension (Alby, nos2x, Keys.band…) and reload, or connect a remote signer such as Amber below.';
+    openSigner($('rsOpen'));
+    return;
+  }
+  if (remote) $('acctHint').textContent = 'Waiting for your signer. It may ask you to approve.';
   const [r, a] = await authed('GET', '/api/account');
   if (!r.ok) { $('acctHint').textContent = a.error; return; }
+  $('acctHint').textContent = 'Signed in as ' + npub(a.pubkey) + '.';
   $('acct').hidden = false;
   $('signin').hidden = true;
   const days = a.days_left < 0 ? 'no use this week' : fmt(a.days_left, 1) + ' days at this week’s use';
@@ -473,7 +625,11 @@ function copier(btn, el, label, what) {
 copier($('copyRelay'), $('relayAddr'), 'Copy address', 'copied-relay');
 copier($('copyNote'), $('note'), 'Copy the note', 'copied-note');
 if ($('listBtn')) { $('listBtn').onclick = checkList; $('hereBtn').onclick = addHere; }
-$('usekey').onclick = async () => { $('key').value = npub(await window.nostr.getPublicKey()); };
+$('usekey').onclick = async () => { $('key').value = npub(await signer().getPublicKey()); };
+$('rsOpen').onclick = () => openSigner($('rsOpen'));
+$('rsGo').onclick = connectBunker;
+$('rsOff').onclick = disconnect;
+$('rsCopy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('rsUri').textContent); };
 setTimeout(() => { if (window.nostr) $('usekey').hidden = false; }, 300);
 const q = new URLSearchParams(location.search).get('npub');
 if (q) $('key').value = q;
