@@ -410,3 +410,46 @@ func (f *Finder) Count(ctx context.Context) (keys int, ok bool) {
 	}
 	return keys, answered > 0 || f.Local != nil
 }
+
+// Reads are the relays the list e reads on, where others leave what is
+// meant for its owner: every one that is not marked exactly "write".
+func Reads(e nostr.Event) []string {
+	var out []string
+	for _, t := range e.Tags {
+		if len(t) >= 2 && t[0] == "r" && (len(t) == 2 || t[2] != "write") {
+			out = append(out, t[1])
+		}
+	}
+	return out
+}
+
+// Send publishes e to relays that somebody's list names, the first most of
+// them, and returns those that said they took it. Like every relay a list
+// names, they are only connected to at public addresses, and this relay
+// itself is left out.
+func (f *Finder) Send(ctx context.Context, relays []string, e nostr.Event, most int) (took []string) {
+	seen := map[string]bool{nostr.NormalizeURL(f.Relay): true}
+	var urls []string
+	for _, u := range relays {
+		if n := nostr.NormalizeURL(u); n != "" && !seen[n] && len(urls) < most && f.outside(u) {
+			seen[n] = true
+			urls = append(urls, n)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*f.wait())
+	defer cancel()
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, u := range urls {
+		wg.Go(func() {
+			if f.send(ctx, true, u, e) {
+				mu.Lock()
+				took = append(took, u)
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	slices.Sort(took)
+	return took
+}

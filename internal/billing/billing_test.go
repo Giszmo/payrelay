@@ -3,6 +3,7 @@ package billing
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -657,5 +658,39 @@ func TestGuessFollowsTheMeasuredProfiles(t *testing.T) {
 	big := Guess(0, 2*p[2].Usage.Served/Refetch)
 	if big.Usage.Queries <= p[2].Usage.Queries || big.Usage.Conns <= p[2].Usage.Conns || big.Usage.Work <= p[2].Usage.Work {
 		t.Errorf("twice the heaviest: %+v", big.Usage)
+	}
+}
+
+// SponsorsOf names the members whose pools still have room for a key and
+// adds the room up; Paid tells a key that ever paid from one that only draws.
+func TestSponsorsOfAndPaid(t *testing.T) {
+	l, _ := newTestLedger()
+	l.Share, l.MaxDraw = DefaultShare, DefaultMaxDraw
+	alice, bob, empty, f, stranger := key(), key(), key(), key(), key()
+	l.Credit(alice, 1_000_000) // pool 500 sats, 50 for each follow
+	l.Credit(bob, 200_000)     // pool 100 sats, 10 for each follow
+	l.SetSponsors(Sponsors{f: {alice, bob, empty, f}})
+	sp, room := l.SponsorsOf(f)
+	slices.SortFunc(sp, comparePK)
+	want := []nostr.PubKey{alice, bob}
+	slices.SortFunc(want, comparePK)
+	if !slices.Equal(sp, want) || room != 60_000 {
+		t.Fatalf("SponsorsOf = %v, %d msat; want alice and bob, 60000", sp, room)
+	}
+	l.Use(f, Usage{Queries: 5500}) // 55 sats, drawn from both in proportion
+	l.Flush()
+	if sp, room := l.SponsorsOf(f); len(sp) != 2 || room != 5_000 {
+		t.Fatalf("after drawing 55 sats: %v, %d msat; want both with 5000 together", sp, room)
+	}
+	l.Use(f, Usage{Queries: 500})
+	l.Flush()
+	if sp, room := l.SponsorsOf(f); len(sp) != 0 || room != 0 {
+		t.Fatalf("after drawing all 60 sats: %v, %d msat; want nobody", sp, room)
+	}
+	if sp, room := l.SponsorsOf(stranger); len(sp) != 0 || room != 0 {
+		t.Fatalf("a key nobody follows: %v %d", sp, room)
+	}
+	if !l.Paid(alice) || l.Paid(f) || l.Paid(stranger) {
+		t.Fatalf("Paid: payer %v, sponsored key that drew %v, stranger %v", l.Paid(alice), l.Paid(f), l.Paid(stranger))
 	}
 }

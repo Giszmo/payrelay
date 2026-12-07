@@ -73,6 +73,11 @@ type Notifier struct {
 	// Lookup relays to find a key's DM relays (kind 10050) and relay list
 	// (kind 10002) on; Fallback when it has neither.
 	Lookup, Fallback []string
+	// Publish, when set, is how Tell sends a message to the relays a key
+	// names, and it returns how many took it. Those relays are whatever a
+	// stranger wrote into a list, so they want more care than the ones
+	// members name.
+	Publish func(ctx context.Context, relays []string, e nostr.Event) int
 
 	mu    sync.Mutex
 	prefs map[string]Pref
@@ -141,6 +146,58 @@ func (n *Notifier) Greet(pk nostr.PubKey, subject, text string) bool {
 		p = Pref{Method: "nip17"}
 	}
 	return n.send(pk, p, subject, text)
+}
+
+// Tell sends text to a key that is no member and never chose how to be
+// notified, as a NIP-17 DM, and waits for it: it reports how many relays
+// besides this one took the message. inbox are relays the key reads on,
+// used besides its DM relays. A key that did choose hears it that way, and
+// not at all if it chose "none" (0, nil).
+func (n *Notifier) Tell(ctx context.Context, pk nostr.PubKey, inbox []string, subject, text string) (int, error) {
+	n.mu.Lock()
+	p, chose := n.prefs[pk.Hex()]
+	n.mu.Unlock()
+	if !chose {
+		p = Pref{Method: "nip17", Relays: inbox}
+	}
+	switch p.Method {
+	case "nip17":
+		pool := nostr.NewPool()
+		defer pool.Close("done")
+		relays := nip17.GetDMRelays(ctx, pk, pool, n.Lookup)
+		if len(relays) == 0 {
+			relays = n.Fallback
+		}
+		_, wrap, err := nip17.PrepareMessage(ctx, text, nil, keyer.NewPlainKeySigner(n.SK), pk, nil)
+		if err != nil {
+			return 0, err
+		}
+		if n.Local != nil {
+			n.Local(wrap)
+		}
+		relays = append(relays, p.Relays...)
+		if n.Publish != nil {
+			return n.Publish(ctx, relays, wrap), nil
+		}
+		took := 0
+		for res := range pool.PublishMany(ctx, relays, wrap) {
+			if res.Error == nil {
+				took++
+			}
+		}
+		return took, nil
+	case "nip04":
+		if err := n.dm04(ctx, pk, p, text); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	case "email":
+		if err := n.email(p.Email, subject, text); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+	return 0, nil
 }
 
 func (n *Notifier) send(pk nostr.PubKey, p Pref, subject, text string) bool {

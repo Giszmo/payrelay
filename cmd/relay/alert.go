@@ -134,3 +134,33 @@ func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Ac
 	}
 	return s
 }
+
+// sponsoredText tells a key that members sponsor what that means and the
+// one step it takes to use it. sponsors are the members it is told of now,
+// as they are to be named (a profile name and a nostr: link); roomMsat is
+// what the key may still draw from all its sponsors.
+func sponsoredText(relay, address, home string, sponsors []string, roomMsat int64) (subject, text string) {
+	who, verb, it := sponsors[0], "follows you and is a member", "that member's pool lasts"
+	if n := len(sponsors); n > 1 {
+		verb, it = "follow you and are members", "those members' pools last"
+		switch {
+		case n == 2:
+			who = sponsors[0] + " and " + sponsors[1]
+		case n == 3:
+			who = sponsors[0] + ", " + sponsors[1] + " and " + sponsors[2]
+		default:
+			who = fmt.Sprintf("%s, %s and %d more", sponsors[0], sponsors[1], n-2)
+		}
+	}
+	upTo := ""
+	if sats := roomMsat / 1000; sats >= 1 {
+		upTo = fmt.Sprintf(" for up to %d sats of use,", sats)
+	}
+	text = fmt.Sprintf("%s %s of %s, a Nostr relay that its members pay for by use. Part of what a member pays sponsors the people it follows. So you can publish on %s without paying,%s while %s.", who, verb, relay, relay, upTo, it)
+	text += "\n\nTo use it, open the relay settings of your client and add " + strings.TrimSuffix(address, "/") + " as a relay you write to and read from."
+	if home != "" {
+		text += "\nHow it works: " + home
+	}
+	text += fmt.Sprintf("\n\n%s writes to you once about each sponsor, and at most once a month.", relay)
+	return relay + ": you are sponsored", text
+}

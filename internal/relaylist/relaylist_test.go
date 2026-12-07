@@ -3,6 +3,7 @@ package relaylist
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"iter"
 	"net"
 	"net/http"
@@ -727,4 +728,133 @@ func TestLookupsLeaveNothingBehind(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("%d goroutines before 20 lookups, %d five seconds after", before, runtime.NumGoroutine())
+}
+
+// A relay list may carry anything besides relays: tags no NIP names, tags of
+// one element or none, repeated tags, text in any script, a content. Its
+// owner put them there or some client did, and all of it has to be in the
+// list that replaces it, also after the trip through JSON to the page and
+// back. Leaving any of it out, or changing it, is refused.
+func TestAddKeepsWhatNobodyKnows(t *testing.T) {
+	sk := nostr.Generate()
+	odd := []nostr.Tag{
+		{"r", "wss://a.example/"},
+		{"®", "registered"},
+		{"r", "wss://b.example/", "read", "a fourth value", ""},
+		{"client", "some app", "31990:abc:def", "wss://hint.example"},
+		{"only one"},
+		{},
+		{"r", "wss://a.example/"}, // twice
+		{"alt", "Relay list with \"quotes\", a \\ backslash,\nline breaks,   and 🦣"},
+		{"", ""},
+		{"R", "wss://upper.example/"},
+		{"e", strings.Repeat("ab", 32), "", "root"},
+	}
+	old := list(t, sk, 1000, "{\"not\":\"empty\"} ® 🦣\n", odd...)
+	if !old.CheckID() || !old.VerifySignature() {
+		t.Fatal("the test's own list does not verify")
+	}
+	// to the page and back, as text
+	var sent nostr.Event
+	b, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &sent); err != nil {
+		t.Fatal(err)
+	}
+	added := Add(sent, mammut, 2000)
+	if err := added.Sign(sk); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = json.Marshal(added)
+	var back nostr.Event
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(old, back, mammut, 2000); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if back.Content != old.Content || len(back.Tags) != len(odd)+1 {
+		t.Fatalf("content %q, %d tags", back.Content, len(back.Tags))
+	}
+	for i, want := range odd {
+		if !slices.Equal(back.Tags[i], want) || len(back.Tags[i]) != len(want) {
+			t.Errorf("tag %d = %q, want %q", i+1, back.Tags[i], want)
+		}
+	}
+	// each of them left out, cut short or changed by one letter is refused
+	for i := range odd {
+		for name, change := range map[string]func(e *nostr.Event){
+			"left out":  func(e *nostr.Event) { e.Tags = slices.Delete(e.Tags, i, i+1) },
+			"cut short": func(e *nostr.Event) { e.Tags[i] = e.Tags[i][:max(len(e.Tags[i])-1, 0)] },
+			"changed":   func(e *nostr.Event) { e.Tags[i] = append(slices.Clone(e.Tags[i][:max(len(e.Tags[i])-1, 0)]), "x") },
+			"one more":  func(e *nostr.Event) { e.Tags[i] = append(slices.Clone(e.Tags[i]), "") },
+		} {
+			e := Add(old, mammut, 2000)
+			before := fmt.Sprint(e.Tags[i], len(e.Tags[i]))
+			change(&e)
+			if len(e.Tags) == len(odd)+1 && fmt.Sprint(e.Tags[i], len(e.Tags[i])) == before {
+				continue // nothing to cut from an empty tag
+			}
+			e.Sign(sk)
+			if Check(old, e, mammut, 2000) == nil {
+				t.Errorf("tag %d %q %s: accepted", i+1, odd[i], name)
+			}
+		}
+	}
+	e := Add(old, mammut, 2000)
+	e.Content += " "
+	e.Sign(sk)
+	if Check(old, e, mammut, 2000) == nil {
+		t.Error("a changed content: accepted")
+	}
+}
+
+func TestReadsAreTheRelaysNotMarkedWrite(t *testing.T) {
+	e := nostr.Event{Tags: nostr.Tags{{"r", "wss://a.example/"}, {"r", "wss://b.example/", "read"}, {"r", "wss://c.example/", "write"},
+		{"r", "wss://d.example/", "inbox"}, {"r"}, {"p", "wss://e.example/"}}}
+	if got := Reads(e); !slices.Equal(got, []string{"wss://a.example/", "wss://b.example/", "wss://d.example/"}) {
+		t.Fatalf("Reads = %v", got)
+	}
+}
+
+// Send reaches the relays it is given, each once, no more than asked for,
+// never this relay itself, and says which took the event.
+func TestSendReachesWhatAListNames(t *testing.T) {
+	sk := nostr.Generate()
+	a, b, c := newRelay(t, nil), newRelay(t, nil), newRelay(t, nil)
+	refuses := newRelay(t, func(rl *khatru.Relay) {
+		rl.OnEvent = func(context.Context, nostr.Event) (bool, string) { return true, "blocked: no" }
+	})
+	e := nostr.Event{Kind: 1059, CreatedAt: nostr.Now(), Content: "x"}
+	e.Sign(sk)
+	f := finder()
+	f.Relay = c.url
+	took := f.Send(context.Background(), []string{a.url, a.url + "/", refuses.url, "ws://127.0.0.1:1", c.url, "not a url", b.url}, e, 4)
+	want := []string{a.url, b.url}
+	slices.Sort(want)
+	if !slices.Equal(took, want) {
+		t.Fatalf("took %v, want %v", took, want)
+	}
+	has := func(r *outsideRelay) bool {
+		for range r.store.QueryEvents(nostr.Filter{IDs: []nostr.ID{e.ID}}, 1) {
+			return true
+		}
+		return false
+	}
+	if !has(a) || !has(b) || has(c) || has(refuses) {
+		t.Fatalf("stored: %v %v, own relay %v, refusing relay %v", has(a), has(b), has(c), has(refuses))
+	}
+	// no more than asked for: of three good relays two are sent to
+	e2 := nostr.Event{Kind: 1059, CreatedAt: nostr.Now(), Content: "y"}
+	e2.Sign(sk)
+	if took := finder().Send(context.Background(), []string{a.url, b.url, c.url}, e2, 2); len(took) != 2 {
+		t.Fatalf("with most 2 took %v", took)
+	}
+	// and outside of tests only at public wss addresses
+	strict := &Finder{Relay: mammut, Wait: time.Second}
+	if took := strict.Send(context.Background(), []string{a.url, "wss://127.0.0.1:1", "wss://localhost/", "wss://10.0.0.1/"}, e2, 8); len(took) != 0 {
+		t.Fatalf("a finder that is not private took %v", took)
+	}
 }

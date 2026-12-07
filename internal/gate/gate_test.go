@@ -1194,3 +1194,33 @@ func TestUnfundedMemberIsDisconnected(t *testing.T) {
 	again := e.dial()
 	again.refusedAuth(out)
 }
+
+// Sponsored hears of a sponsored key's admitted connection, once per
+// connection, and of nobody else's: not a paying member's, not a refused
+// key's.
+func TestSponsoredHearsOfT2SignInsOnly(t *testing.T) {
+	e := newEnv(t, testConfig(), 1)
+	var mu sync.Mutex
+	var heard []nostr.PubKey
+	e.gate.Sponsored = func(pk nostr.PubKey) {
+		mu.Lock()
+		heard = append(heard, pk)
+		mu.Unlock()
+	}
+	t1, t2, t3 := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	e.gate.members.(StaticMembers)[nostr.GetPublicKey(t1)] = T1
+	e.gate.members.(StaticMembers)[nostr.GetPublicKey(t2)] = T2
+	e.dial().auth(t1)
+	e.dial().refusedAuth(t3)
+	c := e.dial()
+	c.auth(t2)
+	c.auth(t2) // again on the same connection
+	if n, _ := c.req("a", map[string]any{"kinds": []int{1}}); n != 1 {
+		t.Fatalf("sponsored key read %d", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(heard) != 1 || heard[0] != nostr.GetPublicKey(t2) {
+		t.Fatalf("heard of %v, want the sponsored key once", heard)
+	}
+}

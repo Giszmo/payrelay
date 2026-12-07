@@ -33,6 +33,7 @@ import (
 	"fiatjaf.com/nostr/eventstore/lmdb"
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/nip11"
+	"fiatjaf.com/nostr/nip19"
 
 	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/capacity"
@@ -157,6 +158,9 @@ func main() {
 	estRelays := flag.String("estimate-relays", "wss://relay.primal.net,wss://nos.lol,wss://relay.damus.io", "public relays the pages' cost estimate reads a key's activity from, the first that answers; an aggregator first (\"\": no estimate is offered)")
 	estPerMinute := flag.Int("estimates-per-minute", 10, "cost estimates looked up per minute; each is some thirty queries to -estimate-relays. Answers are kept for six hours")
 	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the pay page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
+	tellEvery := flag.Duration("tell-sponsored-every", 0, "tell a key that members sponsor, when it signs in, who sponsors it and how to add the relay: once about each sponsor, and one message per key in this time at most, as a NIP-17 DM from the relay's key; not to keys that paid here or whose relay list names the relay; needs -relay-url and -list-relays (0: nobody is told)")
+	tellPerHour := flag.Int("tell-sponsored-per-hour", 60, "how many sponsored keys an hour are looked up for -tell-sponsored-every")
+	toldPath := flag.String("told", "told.json", "which sponsored key was told of which sponsor, and when")
 	funnelEvery := flag.Duration("funnel-every", time.Hour, "how often the \"funnel:\" line is logged, after a first one a minute after the start: page views, invoices, payments and relay lists since the start")
 	memberIPs := flag.String("member-ips", "", "file kept up to date with the addresses members are signed in from, or were until -member-ips-keep ago, one per line (IPv6 as its /64): for a firewall that lets those open more connections than strangers. Members pay for each connection (\"\": not written)")
 	memberIPsKeep := flag.Duration("member-ips-keep", 10*time.Minute, "how long an address stays in -member-ips after its last member connection")
@@ -422,6 +426,62 @@ func main() {
 					finder = &relaylist.Finder{Relay: listAddress(*relayURL), Lookup: strings.Split(*listRelays, ","),
 						Local: func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) }}
 				}
+				// teller writes to sponsored keys; nil when that is off
+				var teller *notify.Teller
+				if finder != nil && *tellEvery > 0 {
+					nt.Publish = func(ctx context.Context, relays []string, e nostr.Event) int {
+						return len(finder.Send(ctx, relays, e, 8))
+					}
+					home := "http" + strings.TrimPrefix(strings.TrimSuffix(nostr.NormalizeURL(*relayURL), "/"), "ws")
+					teller = &notify.Teller{Path: *toldPath, Every: *tellEvery, PerHour: *tellPerHour,
+						Sponsors: func(pk nostr.PubKey) []nostr.PubKey { sp, _ := ledger.SponsorsOf(pk); return sp }}
+					teller.Send = func(pk nostr.PubKey, sponsors []nostr.PubKey) bool {
+						if ledger.Paid(pk) {
+							return false // it knows the relay
+						}
+						ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+						f := finder.Find(ctx, pk)
+						cancel()
+						// a key that named the relay needs no message, and one
+						// whose list nobody could read just now is asked about later
+						if !f.Looked || f.Listed {
+							return false
+						}
+						_, room := ledger.SponsorsOf(pk)
+						if room <= 0 {
+							return false
+						}
+						ctx, cancel = context.WithTimeout(context.Background(), 40*time.Second)
+						defer cancel()
+						names := make([]string, 0, 3)
+						for _, sp := range sponsors[:min(len(sponsors), 3)] {
+							name := "nostr:" + nip19.EncodeNpub(sp)
+							if n := book.Name(ctx, sp); n != "" {
+								name = n + " (" + name + ")"
+							}
+							names = append(names, name)
+						}
+						for range sponsors[len(names):] {
+							names = append(names, "")
+						}
+						subject, text := sponsoredText(*relayName, finder.Relay, home, names, room)
+						var inbox []string
+						if f.List != nil {
+							inbox = relaylist.Reads(*f.List)
+						}
+						took, err := nt.Tell(ctx, pk, inbox, subject, text)
+						if err != nil || took == 0 {
+							log.Printf("tell %s: not sent (%d relays took it): %v", pk.Hex(), took, err)
+							return false
+						}
+						log.Printf("tell %s: sponsored by %d members, taken by %d relays", pk.Hex(), len(sponsors), took)
+						return true
+					}
+					if err := teller.Load(); err != nil {
+						log.Fatalf("-told: %v", err)
+					}
+					g.Sponsored = teller.SignedIn
+				}
 				var firstPayments, greeted atomic.Int64
 				book.Paid = func(pk nostr.PubKey, sats int64) {
 					g.Readmit() // the payer's client may be connected and refused: let it in now
@@ -500,6 +560,9 @@ func main() {
 					line := fmt.Sprintf("funnel: %s; invitations sent=%d; invoices handed out: page=%d invitation=%d; paid: page=%d (%d sats) invitation=%d (%d sats), first payments=%d, greetings sent=%d",
 						site.Funnel.Line(), g.Stats.Notified.Load(), st.Asked[0].Load(), st.Asked[1].Load(),
 						st.Paid[0].Load(), st.PaidSats[0].Load(), st.Paid[1].Load(), st.PaidSats[1].Load(), firstPayments.Load(), greeted.Load())
+					if teller != nil {
+						line += fmt.Sprintf(", sponsored keys told=%d", teller.Told())
+					}
 					if finder != nil && ctx != nil {
 						if n, ok := finder.Count(ctx); ok {
 							line += fmt.Sprintf("; keys whose relay list names %s: %d", finder.Relay, n)

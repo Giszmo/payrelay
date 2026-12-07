@@ -100,3 +100,26 @@ func (l *Ledger) wasSponsored(pk nostr.PubKey) bool {
 	a := l.accounts[pk]
 	return a != nil && len(a.From) > 0
 }
+
+// SponsorsOf are the members whose pools have room for pk right now, and
+// what pk may still draw from all of them together, in millisats.
+func (l *Ledger) SponsorsOf(pk nostr.PubKey) (sponsors []nostr.PubKey, room int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, sp := range l.sponsors[pk] {
+		if r := l.roomLocked(pk, sp); r > 0 {
+			sponsors = append(sponsors, sp)
+			room += r
+		}
+	}
+	return sponsors, room
+}
+
+// Paid reports whether pk ever paid here or used a balance of its own: such
+// a key knows the relay, whatever tier it is in now.
+func (l *Ledger) Paid(pk nostr.PubKey) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.accounts[pk]
+	return a != nil && (a.Spent > 0 || len(a.Payments) > 0 || a.Balance != 0 || a.PoolIn > 0 || len(a.Invoices) > 0)
+}

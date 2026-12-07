@@ -189,6 +189,10 @@ type Gate struct {
 	// Invite, when set, gives the NOTIFY text sent after a non-member's
 	// AUTH is refused ("" sends none).
 	Invite func(pk nostr.PubKey) string
+	// Sponsored, when set, hears of every connection admitted for a key
+	// that members sponsor (T2). It is called while the connection waits,
+	// so it has to return at once.
+	Sponsored func(pk nostr.PubKey)
 
 	Stats Stats
 
@@ -627,6 +631,9 @@ func (g *Gate) onAuth(ctx context.Context, pk nostr.PubKey) {
 			g.Stats.Admitted.Add(1)
 			if g.Meter != nil {
 				g.Meter.Connected(pk)
+			}
+			if t == T2 && g.Sponsored != nil {
+				g.Sponsored(pk)
 			}
 		}
 		c.timer.Stop()
