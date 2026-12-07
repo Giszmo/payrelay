@@ -9,6 +9,9 @@ import (
 	"fiatjaf.com/nostr/keyer"
 	"fiatjaf.com/nostr/nip04"
 	"fiatjaf.com/nostr/nip59"
+	"slices"
+	"sync"
+	"time"
 )
 
 func TestValidate(t *testing.T) {
@@ -48,4 +51,56 @@ func TestDMsAreStoredLocallyAndDecrypt(t *testing.T) {
 	if txt, err := nip04.Decrypt(got[1].Content, shared); err != nil || txt != "ran out" || got[1].Kind != 4 {
 		t.Fatalf("nip04: %v %q", err, txt)
 	}
+}
+
+// Greet reaches a member that never said how to be notified, by NIP-17, and
+// respects one that said "none". Send goes on saying nothing to both.
+func TestGreetReachesAMemberThatNeverChose(t *testing.T) {
+	var mu sync.Mutex
+	var got []nostr.Event
+	n := &Notifier{Path: filepath.Join(t.TempDir(), "n.json"), SK: nostr.Generate(), Local: func(e nostr.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, e)
+	}}
+	kinds := func() []nostr.Kind {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []nostr.Kind
+		for _, e := range got {
+			out = append(out, e.Kind)
+		}
+		return out
+	}
+	wait := func(want ...nostr.Kind) {
+		t.Helper()
+		for range 300 {
+			if slices.Equal(kinds(), want) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("sent kinds %v, want %v", kinds(), want)
+	}
+	silent, legacy, fresh := nostr.Generate().Public(), nostr.Generate().Public(), nostr.Generate().Public()
+	if err := n.Set(silent, Pref{Method: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Set(legacy, Pref{Method: "nip04"}); err != nil {
+		t.Fatal(err)
+	}
+	n.Send(fresh, "s", "t")
+	if n.Greet(silent, "s", "t") {
+		t.Fatal("a member that chose no notifications was greeted")
+	}
+	time.Sleep(100 * time.Millisecond)
+	wait()
+	if !n.Greet(fresh, "s", "t") {
+		t.Fatal("a member that never chose was not greeted")
+	}
+	wait(1059)
+	if !n.Greet(legacy, "s", "t") {
+		t.Fatal("a member that chose NIP-04 was not greeted")
+	}
+	wait(1059, 4)
 }

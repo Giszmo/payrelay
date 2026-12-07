@@ -99,6 +99,22 @@ func fullText(relay string, sats int64, why string, more int, every time.Duratio
 	return s + fmt.Sprintf(" You hear about this at most every %s while it lasts.", every)
 }
 
+// listAddress is the relay's address as clients write it into a relay
+// list: with the slash at the end.
+func listAddress(relayURL string) string {
+	return strings.TrimSuffix(nostr.NormalizeURL(relayURL), "/") + "/"
+}
+
+// addHint tells a member whose relay list does not name the relay the one
+// step that is left after paying.
+func addHint(relay, joinURL string) string {
+	s := "One step is left: your client only uses the relay once it is in your relay list. Open the relay settings of your client and add " + strings.TrimSuffix(relay, "/") + " as a relay you write to and read from."
+	if joinURL != "" {
+		s += "\nMore: " + joinURL + "#add"
+	}
+	return s
+}
+
 func warnSubject(relay, state string) string {
 	if state == "out" {
 		return relay + ": your balance ran out"

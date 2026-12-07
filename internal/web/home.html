@@ -195,6 +195,7 @@ const fmt = (n, d = 0) => Number(n).toLocaleString('en-US', { maximumFractionDig
 $('copy').onclick = async () => {
   try { await navigator.clipboard.writeText($('relay').textContent); $('copy').textContent = 'Copied'; }
   catch { getSelection().selectAllChildren($('relay')); $('copy').textContent = 'Press Ctrl+C'; }
+  fetch('/api/did/copied-relay', { method: 'POST', keepalive: true }).catch(() => {}); // a count of copies, nothing else is sent
   setTimeout(() => { $('copy').textContent = 'Copy address'; }, 2000);
 };
 

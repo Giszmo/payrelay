@@ -51,6 +51,12 @@ type Server struct {
 	Public *gate.Public
 	// Estimates, when set, answers what a key's public activity would cost.
 	Estimates *Estimator
+	// Lists, when set, tells whether a key's relay list names this relay.
+	Lists *Lists
+	// ClientIP names the address a request comes from; nil: the peer's.
+	ClientIP func(r *http.Request) string
+	// Funnel counts page views and what visitors did on the pages.
+	Funnel Funnel
 
 	mu     sync.Mutex
 	polled map[string]time.Time   // hash -> the last lookup a page caused
@@ -134,6 +140,11 @@ func (s *Server) Register(mux *http.ServeMux) {
 	if s.Estimates != nil {
 		mux.HandleFunc("GET /api/estimate/{key}", s.estimate)
 	}
+	if s.Lists != nil {
+		mux.HandleFunc("GET /api/relay-list/{key}", s.relayList)
+		mux.HandleFunc("POST /api/relay-list", s.addRelay)
+	}
+	mux.HandleFunc("POST /api/did/{what}", s.did)
 	if s.Fake != nil {
 		mux.HandleFunc("POST /api/fake/settle/{hash}", func(w http.ResponseWriter, r *http.Request) {
 			if !s.Fake.Settle(r.PathValue("hash")) {

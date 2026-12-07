@@ -124,9 +124,28 @@ func (n *Notifier) Set(pk nostr.PubKey, p Pref) error {
 // Send tells pk text the way it chose, in the background. It logs failures:
 // a notification is best effort, never a reason to stop billing.
 func (n *Notifier) Send(pk nostr.PubKey, subject, text string) {
-	p := n.Get(pk)
+	n.send(pk, n.Get(pk), subject, text)
+}
+
+// Greet tells a new member text, once, and reports whether anything was
+// sent. A member that said how it wants to be notified hears it that way,
+// or not at all if it said "none". One that never said gets a NIP-17 DM: it
+// has not been to the pay page's settings (it may have paid an invitation
+// inside its client), and the message is about the one step that makes its
+// payment useful, which nothing else would tell it.
+func (n *Notifier) Greet(pk nostr.PubKey, subject, text string) bool {
+	n.mu.Lock()
+	p, chose := n.prefs[pk.Hex()]
+	n.mu.Unlock()
+	if !chose {
+		p = Pref{Method: "nip17"}
+	}
+	return n.send(pk, p, subject, text)
+}
+
+func (n *Notifier) send(pk nostr.PubKey, p Pref, subject, text string) bool {
 	if p.Method == "none" {
-		return
+		return false
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -146,6 +165,7 @@ func (n *Notifier) Send(pk nostr.PubKey, subject, text string) {
 			log.Printf("notify %s via %s: %s", pk.Hex(), p.Method, subject)
 		}
 	}()
+	return true
 }
 
 func (n *Notifier) dm17(ctx context.Context, pk nostr.PubKey, p Pref, text string) error {

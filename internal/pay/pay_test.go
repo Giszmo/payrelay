@@ -286,3 +286,63 @@ func TestCreditRemembersWhoAndWhen(t *testing.T) {
 		t.Fatalf("after a restart: %v %v, want %v", at2, ok, at)
 	}
 }
+
+// The stats say where a paid invoice was asked for: on the pay page or in a
+// pay invitation. An invitation's invoice that its key then asks for on the
+// page counts for the page.
+func TestStatsSayWhereAPaidInvoiceWasAskedFor(t *testing.T) {
+	b, f, _ := newBook(t)
+	b.InvitePerMinute = 100
+	ctx := context.Background()
+	page, invited, both, open := nostr.Generate().Public(), nostr.Generate().Public(), nostr.Generate().Public(), nostr.Generate().Public()
+	pay := func(bk *Book, inv Invoice, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Settle(inv.Hash)
+		if ok, err := bk.Settle(ctx, inv.Hash); !ok || err != nil {
+			t.Fatalf("settle: %v %v", ok, err)
+		}
+	}
+	inv, err := b.Invoice(ctx, page, 1000)
+	pay(b, inv, err)
+	inv, err = b.InviteInvoice(ctx, invited, 2000)
+	pay(b, inv, err)
+	first, err := b.InviteInvoice(ctx, both, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err = b.Invoice(ctx, both, 300)
+	if inv.Hash != first.Hash {
+		t.Fatal("the page did not get the invitation's open invoice")
+	}
+	pay(b, inv, err)
+	// one more invitation nobody pays, yet
+	unpaid, err := b.InviteInvoice(ctx, open, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &b.Stats
+	if s.Asked[0].Load() != 2 || s.Asked[1].Load() != 3 {
+		t.Fatalf("handed out page %d invitation %d, want 2 and 3", s.Asked[0].Load(), s.Asked[1].Load())
+	}
+	if s.Paid[0].Load() != 2 || s.PaidSats[0].Load() != 1300 || s.Paid[1].Load() != 1 || s.PaidSats[1].Load() != 2000 {
+		t.Fatalf("paid page %d (%d sats) invitation %d (%d sats), want 2 (1300) and 1 (2000)",
+			s.Paid[0].Load(), s.PaidSats[0].Load(), s.Paid[1].Load(), s.PaidSats[1].Load())
+	}
+	// a repeated settle counts nothing more
+	b.Settle(ctx, inv.Hash)
+	if s.Paid[0].Load() != 2 {
+		t.Fatal("a payment was counted twice")
+	}
+	// where an invoice came from survives a restart
+	b2 := &Book{Backend: f, Ledger: b.Ledger, Path: b.Path}
+	if err := b2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	pay(b2, unpaid, nil)
+	if b2.Stats.Paid[1].Load() != 1 || b2.Stats.Paid[0].Load() != 0 {
+		t.Fatalf("after a restart: page %d invitation %d, want 0 and 1", b2.Stats.Paid[0].Load(), b2.Stats.Paid[1].Load())
+	}
+}

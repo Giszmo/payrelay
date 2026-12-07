@@ -27,6 +27,14 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
 .col .full p { margin: .25rem 0 0; }
 #estOut p { margin: .8rem 0 0; }
 .radio label { display: flex; gap: .6rem; align-items: center; font-weight: 400; margin: .4rem 0; }
+.addr { display: flex; border: 1px solid var(--line); border-radius: .5rem; background: var(--snow); margin-top: 1rem; }
+.addr code { flex: 1; min-width: 0; font: 1.0625rem/1.2 var(--mono); padding: .95rem 1rem; overflow-wrap: anywhere; }
+.addr button { font: 600 .95rem/1 var(--body); color: var(--ink); background: transparent; border: 0; border-left: 1px solid var(--line); padding: 0 1.1rem; cursor: pointer; min-width: 8rem; }
+#listState, #hereState { margin: .8rem 0 0; }
+#hereList { margin: .8rem 0 0; padding-left: 1.2rem; font: .9rem/1.5 var(--mono); overflow-wrap: anywhere; color: var(--slate); }
+#hereList li.new { color: var(--ok); font-weight: 600; }
+textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; background: var(--snow); border: 1px solid var(--line); border-radius: .5rem; resize: vertical; }
+@media (max-width: 30rem) { .addr { flex-direction: column; } .addr button { border-left: 0; border-top: 1px solid var(--line); padding: .8rem; } }
 </style>
 </head>
 <body>
@@ -80,6 +88,24 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
     <p id="poolState" role="status"></p>
   </div>
 
+  <h2 id="add">Add the relay to your client</h2>
+  <p>A top-up makes you a member, but your client only uses {{.Name}} once the relay is in your relay list. Open the relay settings of your client (often called Relays or Network) and add this address as a relay you write to and read from:</p>
+  <div class="addr"><code id="relayAddr">{{.RelayURL}}</code><button type="button" id="copyRelay">Copy address</button></div>
+  {{if .ListCheck}}<button class="plain" id="listBtn" type="button" style="margin-top:.8rem">Check my relay list</button>
+  <p id="listState" role="status"></p>
+  <div class="box" id="here" hidden>
+    <p>No client at hand? This page can publish your relay list with this one address added, signed by your browser extension. Every entry the list has now stays as it is, and you see the whole list before you sign.</p>
+    <ol id="hereList" hidden></ol>
+    <button class="plain" id="hereBtn" type="button" style="margin-top:.8rem">Show what would be signed</button>
+    <p id="hereState" role="status"></p>
+  </div>{{end}}
+  <div id="tell" hidden>
+    <h2>Tell the people you follow</h2>
+    <p>Your sponsor pool pays for what they publish here, and nothing tells them unless you do. A note you could post from your client:</p>
+    <textarea id="note" rows="5" readonly></textarea>
+    <button class="plain" id="copyNote" type="button" style="margin-top:.8rem">Copy the note</button>
+  </div>
+
   <h2>Your account</h2>
   <p id="acctHint">Sign in with a Nostr browser extension (NIP-07) to see your balance and choose how the relay tells you when it runs low.</p>
   <button id="signin" type="button" class="plain">Sign in</button>
@@ -114,6 +140,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
 <script>
 const $ = (id) => document.getElementById(id);
 const SHARE = {{.Sheet.Share}}; // of a top-up, to the sponsor pool
+const RELAY = {{.RelayURL}}, NAME = {{.Name}}, HOME = {{.HomeURL}};
 let prices = null, pollTimer = null;
 
 function fmt(n, d = 2) { return Number(n).toLocaleString(undefined, { maximumFractionDigits: d }); }
@@ -194,9 +221,9 @@ async function getInvoice() {
       clearInterval(pollTimer);
       watchPool(j.hash, s.pool);
       const pool = j.sats * SHARE; // the relay rounds to millisats, and evens out an overdrawn balance first
-      $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + (window.nostr ? ' Sign in below to choose how we tell you when it runs low.' : '');
+      $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + ' One step is left: add the relay to your client, below.' + (window.nostr ? ' Then sign in to choose how we tell you when the balance runs low.' : '');
       $('payState').className = 'ok';
-      if (window.nostr) $('signin').scrollIntoView({ behavior: 'smooth' });
+      if ($('listBtn')) checkList(true);
     } else if (Date.now() > Date.parse(s.expires)) {
       clearInterval(pollTimer);
       $('payState').textContent = 'This invoice expired. Get a new one.';
@@ -223,13 +250,106 @@ function poolText(p) {
 // it found one, for ten minutes at most: a new member may publish its list
 // only now.
 function watchPool(hash, p) {
-  const show = (p) => { $('poolState').textContent = poolText(p); return !p || (p.checked && p.list); };
+  const show = (p) => { $('poolState').textContent = poolText(p); showTell(p); return !p || (p.checked && p.list); };
   if (show(p)) return;
   const until = Date.now() + 10 * 60 * 1000;
   const t = pollTimer = setInterval(async () => {
     const s = await (await fetch('/api/invoice/' + hash)).json();
     if (show(s.pool) || Date.now() > until) clearInterval(t);
   }, 10000);
+}
+
+// did tells the relay what a visitor did here that no request shows, for its
+// count of how many get how far. It sends no key and nothing else.
+function did(what) { fetch('/api/did/' + what, { method: 'POST', keepalive: true }).catch(() => {}); }
+
+// showTell offers a note about the sponsor pool once the relay knows that
+// the pool is open to somebody.
+function showTell(p) {
+  if (!p || !p.checked || !p.sponsored || !$('tell').hidden) return;
+  $('note').value = `I pay for my Nostr relay by use, on ${NAME}. Part of every top-up is a sponsor pool for the people I follow: if I follow you, you can publish there for free while it lasts. Add ${RELAY} to your relays. ${HOME}`;
+  $('tell').hidden = false;
+  did('note-shown');
+}
+
+function sayList(text, cls) { $('listState').textContent = text; $('listState').className = cls || ''; }
+function sayHere(text, cls) { $('hereState').textContent = text; $('hereState').className = cls || ''; }
+
+// checkList asks whether the relay list of the npub in the field names this
+// relay. The list it read is kept for addHere. auto: asked for by the page
+// after a payment, which says nothing about an empty field.
+let found = null, draft = null;
+async function checkList(auto) {
+  const key = $('key').value.trim();
+  if (!key) { if (auto !== true) sayList('Enter your npub at the top first.', 'err'); return; }
+  found = draft = null;
+  $('here').hidden = true;
+  $('listBtn').disabled = true;
+  sayList('Looking for your relay list on public relays. This takes a few seconds.');
+  try {
+    const r = await fetch('/api/relay-list/' + encodeURIComponent(key));
+    const l = await r.json();
+    if (!r.ok) { sayList(l.error, 'err'); return; }
+    if (l.listed) { sayList('Your relay list names this relay already. Nothing is left to do.', 'ok'); return; }
+    if (!l.sure) { sayList('Too few public relays answered to tell what your relay list says. Add the address in your client; if it is there already, nothing changes.'); return; }
+    if (!l.found) { sayList('No relay list was found for this npub on the public relays we ask. Add the address in your client, which then publishes one.'); return; }
+    const n = l.relays.length;
+    const when = new Date(l.created_at * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
+    sayList(`Your relay list of ${when} names ${n === 1 ? 'one relay' : fmt(n, 0) + ' relays'}, and this one is not among them yet. Add the address in your client.`);
+    if (l.event && window.nostr) {
+      found = l;
+      $('hereList').hidden = true;
+      $('hereBtn').textContent = 'Show what would be signed';
+      $('hereBtn').hidden = false;
+      sayHere('');
+      $('here').hidden = false;
+    }
+  } catch { sayList('The relay list could not be read. Try again in a moment.', 'err'); }
+  finally { $('listBtn').disabled = false; }
+}
+
+// addHere publishes the relay list checkList read with this relay added, in
+// two steps: the first shows the list as it would be signed, the second
+// signs it. The new list is the old one tag for tag, with one tag appended:
+// a relay list replaces the one before it, so whatever is left out is gone.
+// The relay checks the same before it publishes anything.
+async function addHere() {
+  if (!found) return;
+  const old = found.event;
+  if (!draft) {
+    const tags = (old.tags || []).map(t => [...t]);
+    draft = { kind: 10002, created_at: Math.max(Math.floor(Date.now() / 1000), old.created_at + 1), tags: [...tags, ['r', found.relay]], content: old.content };
+    $('hereList').innerHTML = '';
+    draft.tags.forEach((t, i) => {
+      const li = document.createElement('li');
+      li.textContent = (t[0] === 'r' ? t[1] + (t[2] ? ' (' + t[2] + ')' : '') : t.join(' ')) + (i === tags.length ? '  (added)' : '');
+      if (i === tags.length) li.className = 'new';
+      $('hereList').append(li);
+    });
+    $('hereList').hidden = false;
+    $('hereBtn').textContent = 'Sign and publish this list';
+    sayHere('This is your relay list as it would be published. If an entry of yours is missing, do not sign, and add the relay in your client.');
+    return;
+  }
+  $('hereBtn').disabled = true;
+  try {
+    if (await window.nostr.getPublicKey() !== old.pubkey) { sayHere('Your extension holds another key than the npub at the top. Nothing was signed.', 'err'); return; }
+    const signed = await window.nostr.signEvent(draft);
+    // an extension that changes what it signs would publish something nobody looked at
+    if (signed.kind !== 10002 || signed.content !== draft.content || signed.created_at !== draft.created_at || JSON.stringify(signed.tags) !== JSON.stringify(draft.tags)) {
+      sayHere('Your extension signed something else than the list shown. Nothing was published. Add the relay in your client instead.', 'err');
+      return;
+    }
+    sayHere('Publishing…');
+    const r = await fetch('/api/relay-list', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event: signed }) });
+    const j = await r.json();
+    if (!r.ok) { sayHere(j.error, 'err'); return; }
+    $('hereBtn').hidden = true;
+    found = draft = null;
+    sayHere(j.took ? `Published to ${j.took.length === 1 ? 'one relay' : fmt(j.took.length, 0) + ' relays'}. A client that is running may take a while to notice; restart it if the relay does not show up.` : 'Your relay list names this relay already.', 'ok');
+    sayList('Your relay list names this relay now.', 'ok');
+  } catch { sayHere('Nothing was published: the extension did not sign, or the relay could not be reached.', 'err'); }
+  finally { $('hereBtn').disabled = false; }
 }
 
 // npub is a hex public key as its npub: what the field asks for and what people
@@ -283,6 +403,7 @@ async function signin() {
   ].filter(([k]) => k !== 'Sponsor pool' || a.pool_sats > 0 || SHARE > 0).map(([k, v]) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`).join('');
   $('acctPool').textContent = poolText(a.pool);
   $('acctPool').hidden = !a.pool;
+  showTell(a.pool);
   showPublic(a.public_reads);
   const m = a.notify.method || 'none';
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
@@ -340,6 +461,18 @@ $('signin').onclick = signin;
 $('saveNotify').onclick = saveNotify;
 $('savePublic').onclick = savePublic;
 $('copy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('bolt').textContent); };
+// copies what el holds and says so on the button for a moment
+function copier(btn, el, label, what) {
+  btn.onclick = async () => {
+    try { await navigator.clipboard.writeText(el.value ?? el.textContent); btn.textContent = 'Copied'; }
+    catch { el.select ? el.select() : getSelection().selectAllChildren(el); btn.textContent = 'Press Ctrl+C'; }
+    did(what);
+    setTimeout(() => { btn.textContent = label; }, 2000);
+  };
+}
+copier($('copyRelay'), $('relayAddr'), 'Copy address', 'copied-relay');
+copier($('copyNote'), $('note'), 'Copy the note', 'copied-note');
+if ($('listBtn')) { $('listBtn').onclick = checkList; $('hereBtn').onclick = addHere; }
 $('usekey').onclick = async () => { $('key').value = npub(await window.nostr.getPublicKey()); };
 setTimeout(() => { if (window.nostr) $('usekey').hidden = false; }, 300);
 const q = new URLSearchParams(location.search).get('npub');

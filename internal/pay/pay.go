@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -65,6 +66,15 @@ type entry struct {
 	// At is when the credit was saved. Invoices credited before this field
 	// existed have none.
 	At time.Time `json:"credited_at,omitzero"`
+	// Invite: made for a pay invitation, and never asked for on the pay page.
+	Invite bool `json:"invite,omitempty"`
+}
+
+// Stats count, since the process started, the invoices handed out and the
+// payments credited, by where the invoice was asked for: [0] the pay page,
+// [1] a pay invitation.
+type Stats struct {
+	Asked, Paid, PaidSats [2]atomic.Int64
 }
 
 // Book issues invoices and credits the ledger when they are paid. Every
@@ -101,6 +111,7 @@ type Book struct {
 	// loses nothing and the ledger's own record stops a second credit.
 	Commit func() error
 	Now    func() time.Time
+	Stats  Stats
 
 	mu      sync.Mutex
 	entries map[string]*entry // by payment hash
@@ -210,11 +221,10 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 	if b.entries == nil {
 		b.entries = map[string]*entry{}
 	}
-	var open *Invoice
+	var open *entry
 	for _, e := range b.entries {
 		if e.Key == pk.Hex() && e.Invoice.Sats == sats && !e.Credited && e.Invoice.Expires.Sub(now) > b.Expiry/2 {
-			inv := e.Invoice
-			open = &inv
+			open = e
 			break
 		}
 	}
@@ -237,7 +247,17 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 		}
 	}
 	if open != nil {
-		return *open, nil
+		b.mu.Lock()
+		// an invitation's invoice asked for again on the pay page is the
+		// page's from here on: that is where its payer went
+		if open.Invite && budget == 0 && !open.Credited {
+			open.Invite = false
+			b.appendLocked(open)
+		}
+		inv := open.Invoice
+		b.mu.Unlock()
+		b.Stats.Asked[budget].Add(1)
+		return inv, nil
 	}
 	desc := fmt.Sprintf("%s: %d sats prepaid for %s", b.Relay, sats, b.label(ctx, pk))
 	inv, err := b.Backend.Create(ctx, sats, desc, pk.Hex(), b.Expiry)
@@ -245,10 +265,11 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 		return Invoice{}, b.full(ctx, sats, fmt.Errorf("the lightning node made no invoice: %w", err))
 	}
 	b.mu.Lock()
-	e := &entry{Hash: inv.Hash, Key: pk.Hex(), Invoice: inv, Created: now}
+	e := &entry{Hash: inv.Hash, Key: pk.Hex(), Invoice: inv, Created: now, Invite: budget == 1}
 	b.entries[inv.Hash] = e
 	b.appendLocked(e)
 	b.mu.Unlock()
+	b.Stats.Asked[budget].Add(1)
 	return inv, nil
 }
 
@@ -327,8 +348,14 @@ func (b *Book) Settle(ctx context.Context, hash string) (bool, error) {
 	}
 	e.Credited, e.At = true, b.now()
 	b.appendLocked(e)
+	from := 0
+	if e.Invite {
+		from = 1
+	}
 	b.mu.Unlock()
 	if fresh {
+		b.Stats.Paid[from].Add(1)
+		b.Stats.PaidSats[from].Add(e.Invoice.Sats)
 		log.Printf("pay: credited %d sats to %s (%s)", e.Invoice.Sats, e.Key, hash)
 		if b.Paid != nil {
 			b.Paid(pk, e.Invoice.Sats)

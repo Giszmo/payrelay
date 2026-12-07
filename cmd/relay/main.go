@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/pay"
 	"github.com/Giszmo/payrelay/internal/payers"
+	"github.com/Giszmo/payrelay/internal/relaylist"
 	"github.com/Giszmo/payrelay/internal/trust"
 	"github.com/Giszmo/payrelay/internal/web"
 )
@@ -154,6 +156,7 @@ func main() {
 	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
 	estRelays := flag.String("estimate-relays", "wss://relay.primal.net,wss://nos.lol,wss://relay.damus.io", "public relays the pages' cost estimate reads a key's activity from, the first that answers; an aggregator first (\"\": no estimate is offered)")
 	estPerMinute := flag.Int("estimates-per-minute", 10, "cost estimates looked up per minute; each is some thirty queries to -estimate-relays. Answers are kept for six hours")
+	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the pay page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
 	memberIPs := flag.String("member-ips", "", "file kept up to date with the addresses members are signed in from, or were until -member-ips-keep ago, one per line (IPv6 as its /64): for a firewall that lets those open more connections than strangers. Members pay for each connection (\"\": not written)")
 	memberIPsKeep := flag.Duration("member-ips-keep", 10*time.Minute, "how long an address stays in -member-ips after its last member connection")
 	proxies := flag.String("trusted-proxies", "", "comma-separated peer IPs whose X-Forwarded-For is trusted (the edge proxy)")
@@ -189,6 +192,9 @@ func main() {
 
 	handler := http.Handler(relay)
 	var site *web.Server // the home and pay pages; nil without lightning
+	// funnelLine, when set, is the log line that counts how many get how
+	// far from a page or an invitation to using the relay.
+	var funnelLine func(ctx context.Context) string
 	if !*noGate {
 		file := &gate.FileMembers{Path: *allowFile}
 		var members gate.Members = file
@@ -408,9 +414,40 @@ func main() {
 					}
 					return ""
 				}
+				// finder looks relay lists up; nil when the relay does not
+				// know its own address or has no relays to ask
+				var finder *relaylist.Finder
+				if *relayURL != "" && *listRelays != "" {
+					finder = &relaylist.Finder{Relay: listAddress(*relayURL), Lookup: strings.Split(*listRelays, ","), Pool: nostr.NewPool(),
+						Local: func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) }}
+				}
+				var firstPayments, greeted atomic.Int64
 				book.Paid = func(pk nostr.PubKey, sats int64) {
 					g.Readmit() // the payer's client may be connected and refused: let it in now
-					nt.Send(pk, *relayName+": payment received", fmt.Sprintf("%s received your payment of %d sats. Thank you.", *relayName, sats))
+					a, _ := ledger.Account(pk)
+					first := len(a.Invoices) <= 1
+					if first {
+						firstPayments.Add(1)
+					}
+					go func() { // the lookup takes seconds, and whoever settled the invoice does not wait for it
+						subject, text := *relayName+": payment received", fmt.Sprintf("%s received your payment of %d sats. Thank you.", *relayName, sats)
+						hint := false
+						if finder != nil {
+							ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+							hint = !finder.Find(ctx, pk).Listed
+							cancel()
+						}
+						if hint {
+							text += "\n\n" + addHint(finder.Relay, cfg.JoinURL)
+						}
+						// a first payment that leaves that step open is worth
+						// a message also to a member that never chose one
+						if !first || !hint {
+							nt.Send(pk, subject, text)
+						} else if nt.Greet(pk, subject, text) {
+							greeted.Add(1)
+						}
+					}()
 				}
 				var fullMu sync.Mutex
 				var fullAt time.Time
@@ -449,7 +486,25 @@ func main() {
 					return inv.Bolt11, err
 				}
 				site = &web.Server{Book: book, Ledger: ledger, Notifier: nt, BTCUSD: rate.USD, Name: *relayName,
-					Default: *topup, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL}
+					Default: *topup, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL,
+					ClientIP: func(r *http.Request) string { return gate.AddrKey(g.ClientIP(r)) }}
+				if finder != nil {
+					site.Lists = &web.Lists{Finder: finder}
+				}
+				funnelLine = func(ctx context.Context) string {
+					st := &book.Stats
+					line := fmt.Sprintf("funnel: %s; invitations sent=%d; invoices handed out: page=%d invitation=%d; paid: page=%d (%d sats) invitation=%d (%d sats), first payments=%d, greeted=%d",
+						site.Funnel.Line(), g.Stats.Notified.Load(), st.Asked[0].Load(), st.Asked[1].Load(),
+						st.Paid[0].Load(), st.PaidSats[0].Load(), st.Paid[1].Load(), st.PaidSats[1].Load(), firstPayments.Load(), greeted.Load())
+					if finder != nil && ctx != nil {
+						if n, ok := finder.Count(ctx); ok {
+							line += fmt.Sprintf("; keys whose relay list names %s: %d", finder.Relay, n)
+						} else {
+							line += "; keys whose relay list names " + finder.Relay + ": no relay answered"
+						}
+					}
+					return line
+				}
 				if *poolsPath != "" {
 					site.Pools = (&trust.PoolsFile{Path: *poolsPath}).Get
 				}
@@ -536,6 +591,9 @@ func main() {
 				<-term
 				flush()
 				log.Printf("billing: ledger saved, exiting")
+				if funnelLine != nil {
+					log.Print(funnelLine(nil)) // the counts start over with the next process
+				}
 				os.Exit(0)
 			}()
 		}
@@ -632,6 +690,17 @@ func main() {
 				log.Printf("lane: accepted=%d refused kind=%d long=%d links=%d tags=%d no-member=%d mentions=%d dup=%d key-cap=%d member-cap=%d ip-cap=%d total-cap=%d strained=%d; swept deleted=%d kept=%d; claimed by members=%d",
 					l.Accepted.Load(), l.Kind.Load(), l.Long.Load(), l.Links.Load(), l.Tags.Load(), l.NoMember.Load(), l.Mentions.Load(), l.Dup.Load(),
 					l.KeyCap.Load(), l.MemberCap.Load(), l.IPCap.Load(), l.TotalCap.Load(), l.Strained.Load(), l.Deleted.Load(), l.Kept.Load(), l.Claimed.Load())
+			}
+		}()
+
+		go func() {
+			for range time.Tick(time.Hour) {
+				if funnelLine == nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				log.Print(funnelLine(ctx))
+				cancel()
 			}
 		}()
 

@@ -353,6 +353,7 @@ func (s *Server) tiers(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.Funnel.saw(&s.Funnel.Tiers, s.addr(r))
 	v := s.view(r)
 	v.Canonical = v.HomeURL + "/tiers"
 	v.Title = "Who writes on " + v.Name + ": the newest notes by tier"

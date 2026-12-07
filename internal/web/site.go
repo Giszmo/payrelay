@@ -230,6 +230,8 @@ type view struct {
 	// the tiers page
 	Board   *board
 	NoIndex bool // search engines are asked to leave the page out
+	// ListCheck: the pay page can look a key's relay list up.
+	ListCheck bool
 }
 
 func (s *Server) view(r *http.Request) view {
@@ -254,6 +256,8 @@ func (s *Server) view(r *http.Request) view {
 		Source:   Source,
 		Sheet:    s.sheet(),
 		LaneFor:  span(s.Site.LaneKeep.Hours() / 24),
+
+		ListCheck: s.Lists != nil,
 	}
 	if s.PublicURL != "" {
 		v.PayURL = strings.TrimSuffix(s.PublicURL, "/") + "/pay"
@@ -351,6 +355,7 @@ func (v view) faq() []qa {
 }
 
 func (s *Server) home(w http.ResponseWriter, r *http.Request) {
+	s.Funnel.saw(&s.Funnel.Home, s.addr(r))
 	v := s.view(r)
 	v.Canonical = v.HomeURL + "/"
 	v.Title = v.Name + ": a paid Nostr relay, billed by use in sats"
@@ -378,6 +383,10 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) page(w http.ResponseWriter, r *http.Request) {
+	s.Funnel.saw(&s.Funnel.Pay, s.addr(r))
+	if r.URL.Query().Get("npub") != "" { // the link in a pay invitation carries the key
+		s.Funnel.PayInvited.Add(1)
+	}
 	v := s.view(r)
 	v.Canonical = v.PayURL
 	v.Title = "Top up your " + v.Name + " balance: prices in sats"
@@ -386,6 +395,7 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
+	s.Funnel.saw(&s.Funnel.Terms, s.addr(r))
 	v := s.view(r)
 	v.Canonical = v.TermsURL
 	v.Title = v.Name + " terms of service"
