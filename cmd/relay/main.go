@@ -456,11 +456,9 @@ func main() {
 						defer cancel()
 						names := make([]string, 0, 3)
 						for _, sp := range sponsors[:min(len(sponsors), 3)] {
-							name := "nostr:" + nip19.EncodeNpub(sp)
-							if n := book.Name(ctx, sp); n != "" {
-								name = n + " (" + name + ")"
-							}
-							names = append(names, name)
+							// no profile name: it is whatever the sponsor calls
+							// itself, and this message carries the relay's word
+							names = append(names, "nostr:"+nip19.EncodeNpub(sp))
 						}
 						for range sponsors[len(names):] {
 							names = append(names, "")

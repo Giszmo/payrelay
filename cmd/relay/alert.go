@@ -137,7 +137,7 @@ func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Ac
 
 // sponsoredText tells a key that members sponsor what that means and the
 // one step it takes to use it. sponsors are the members it is told of now,
-// as they are to be named (a profile name and a nostr: link); roomMsat is
+// as they are to be named (nostr: links, which clients show as names); roomMsat is
 // what the key may still draw from all its sponsors.
 func sponsoredText(relay, address, home string, sponsors []string, roomMsat int64) (subject, text string) {
 	who, verb, it := sponsors[0], "follows you and is a member", "that member's pool lasts"
