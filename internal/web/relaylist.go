@@ -72,6 +72,9 @@ func (l *Lists) find(ctx context.Context, pk nostr.PubKey, addr string, fresh bo
 	l.mu.Unlock()
 
 	found := l.Finder.Find(ctx, pk)
+	if ctx.Err() != nil { // called off: the visitor left, and what was found by then is no answer to keep
+		return found, nil
+	}
 	l.mu.Lock()
 	if l.cache == nil || len(l.cache) >= 500 { // a full table starts over rather than grow: a list may be 64 kB
 		l.cache = map[nostr.PubKey]listFound{}

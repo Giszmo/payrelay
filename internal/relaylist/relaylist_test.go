@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -40,9 +41,10 @@ func newRelay(t *testing.T, setup func(*khatru.Relay)) *outsideRelay {
 	return &outsideRelay{store: st, url: "ws" + strings.TrimPrefix(srv.URL, "http")}
 }
 
-// oddRelay is a relay that answers a question with the given events and
-// then, unless eose is set, says nothing more: it never comes to the end.
-func oddRelay(t *testing.T, eose bool, events ...nostr.Event) string {
+// rawRelay is a relay that answers every question with whatever script
+// sends, given the subscription id as it came (quoted). Then it hangs up if
+// script says so, and else says nothing more.
+func rawRelay(t *testing.T, script func(send func(string), sub string) (hangUp bool)) string {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := ws.Accept(w, r, nil)
 		if err != nil {
@@ -58,17 +60,33 @@ func oddRelay(t *testing.T, eose bool, events ...nostr.Event) string {
 			if json.Unmarshal(msg, &req) != nil || len(req) < 2 || string(req[0]) != `"REQ"` {
 				continue
 			}
-			for _, e := range events {
-				j, _ := json.Marshal(e)
-				c.Write(r.Context(), ws.MessageText, []byte(`["EVENT",`+string(req[1])+`,`+string(j)+`]`))
-			}
-			if eose {
-				c.Write(r.Context(), ws.MessageText, []byte(`["EOSE",`+string(req[1])+`]`))
+			if script(func(m string) { c.Write(r.Context(), ws.MessageText, []byte(m)) }, string(req[1])) {
+				c.Close(ws.StatusNormalClosure, "")
+				return
 			}
 		}
 	}))
 	t.Cleanup(srv.Close)
 	return "ws" + strings.TrimPrefix(srv.URL, "http")
+}
+
+func eventMsg(sub string, e nostr.Event) string {
+	j, _ := json.Marshal(e)
+	return `["EVENT",` + sub + `,` + string(j) + `]`
+}
+
+// oddRelay is a relay that answers a question with the given events and
+// then, unless eose is set, says nothing more: it never comes to the end.
+func oddRelay(t *testing.T, eose bool, events ...nostr.Event) string {
+	return rawRelay(t, func(send func(string), sub string) bool {
+		for _, e := range events {
+			send(eventMsg(sub, e))
+		}
+		if eose {
+			send(`["EOSE",` + sub + `]`)
+		}
+		return false
+	})
 }
 
 func list(t *testing.T, sk nostr.SecretKey, at nostr.Timestamp, content string, tags ...nostr.Tag) nostr.Event {
@@ -393,6 +411,13 @@ func TestOutsideRefusesAddressesOfThisMachineAndPrivateNetworks(t *testing.T) {
 		"wss://[fd00::1]/":         false,
 		"wss://[fe80::1]/":         false,
 		"wss://[::ffff:10.0.0.1]/": false,
+		"wss://[64:ff9b::7f00:1]/": false, // NAT64 to 127.0.0.1
+		"wss://[2002:7f00:1::1]/":  false, // 6to4
+		"wss://[fec0::1]/":         false,
+		"wss://[::127.0.0.1]/":     false,
+		"wss://0.1.2.3/":           false,
+		"wss://198.18.0.1/":        false,
+		"wss://[2606:4700::1111]/": true,
 		"wss://localhost/":         false,
 		"https://8.8.8.8/":         true, // the same relay, written as its web address
 		"":                         false,
@@ -493,4 +518,203 @@ func TestCountCountsKeysWhoseNewestListNamesTheRelay(t *testing.T) {
 	if _, ok := finder("ws://127.0.0.1:1").Count(context.Background()); ok {
 		t.Fatal("Count with no relay answering is ok")
 	}
+}
+
+// What a relay sends is read as it is or not at all. Each of these once
+// passed for "that relay has nothing newer": a message the parser choked
+// on, numbers no relay should write, an answer cut short by hanging up.
+func TestFindIsNotFooledByWhatARelaySends(t *testing.T) {
+	sk := nostr.Generate()
+	pk := sk.Public()
+	newer := list(t, sk, 2000, "", nostr.Tag{"r", "wss://precious.example/", "read"})
+	raw, _ := json.Marshal(newer)
+	with := func(old, new string) string {
+		if !strings.Contains(string(raw), old) {
+			t.Fatalf("the event has no %s to change", old)
+		}
+		return strings.Replace(string(raw), old, new, 1)
+	}
+	end := func(sub string) string { return `["EOSE",` + sub + `]` }
+	find := func(own string) Found {
+		t.Helper()
+		l1, l2 := newRelay(t, nil), newRelay(t, nil)
+		old := list(t, sk, 1000, "", nostr.Tag{"r", own})
+		l1.store.SaveEvent(old)
+		l2.store.SaveEvent(old)
+		return finder(l1.url, l2.url).Find(context.Background(), pk)
+	}
+	// the newer list as it should come: found, and sure
+	if got := find(oddRelay(t, true, newer)); !got.Sure || got.List.ID != newer.ID {
+		t.Fatalf("a newer list sent properly: sure %v, list of %d", got.Sure, got.List.CreatedAt)
+	}
+	// sent, the end said, and hung up at once: every time the newer list
+	for i := range 300 {
+		got := find(rawRelay(t, func(send func(string), sub string) bool {
+			send(eventMsg(sub, newer))
+			send(end(sub))
+			return true
+		}))
+		if got.List.ID != newer.ID {
+			t.Fatalf("lookup %d: the list sent before the relay hung up was lost (sure %v)", i, got.Sure)
+		}
+	}
+	for name, script := range map[string]func(send func(string), sub string){
+		"a message that is no JSON": func(send func(string), sub string) { send(`"EVENT""`); send(end(sub)) },
+		"an OK that is cut short":   func(send func(string), sub string) { send(`["OK",`); send(end(sub)) },
+		"an EVENT without an event": func(send func(string), sub string) { send(`["EVENT",` + sub + `]`); send(end(sub)) },
+		"created_at written as 2000.0": func(send func(string), sub string) {
+			send(`["EVENT",` + sub + `,` + with(`"created_at":2000`, `"created_at":2000.0`) + `]`)
+			send(end(sub))
+		},
+		"created_at written as 2e3": func(send func(string), sub string) {
+			send(`["EVENT",` + sub + `,` + with(`"created_at":2000`, `"created_at":2e3`) + `]`)
+			send(end(sub))
+		},
+		"kind written as a string": func(send func(string), sub string) {
+			send(`["EVENT",` + sub + `,` + with(`"kind":10002`, `"kind":"10002"`) + `]`)
+			send(end(sub))
+		},
+		"created_at written in quotes": func(send func(string), sub string) {
+			send(`["EVENT",` + sub + `,` + with(`"created_at":2000`, `"created_at":"2000"`) + `]`)
+			send(end(sub))
+		},
+		"created_at written as +2000": func(send func(string), sub string) {
+			send(`["EVENT",` + sub + `,` + with(`"created_at":2000`, `"created_at":+2000`) + `]`)
+			send(end(sub))
+		},
+		"a tag that is no list": func(send func(string), sub string) {
+			send(`["EVENT",` + sub + `,` + with(`"tags":[`, `"tags":["r",`) + `]`)
+			send(end(sub))
+		},
+		"a binary message": func(send func(string), sub string) { send(string([]byte{0xff, 0xfe, 0x00})); send(end(sub)) },
+		"more events than anybody needs": func(send func(string), sub string) {
+			for range 30 {
+				send(eventMsg(sub, newer))
+			}
+			send(end(sub))
+		},
+		"a message larger than is read": func(send func(string), sub string) {
+			send(`["NOTICE","` + strings.Repeat("x", maxMessage) + `"]`)
+			send(end(sub))
+		},
+		"the question refused":            func(send func(string), sub string) { send(`["CLOSED",` + sub + `,"auth-required: sign in"]`) },
+		"the end of another subscription": func(send func(string), sub string) { send(`["EOSE","other"]`) },
+	} {
+		got := find(rawRelay(t, func(send func(string), sub string) bool { script(send, sub); return false }))
+		if got.Sure {
+			t.Errorf("%s: sure, with the list of %d", name, got.List.CreatedAt)
+		}
+		if !got.Looked || got.List == nil {
+			t.Errorf("%s: looked %v, list %v: the lookup relays did answer", name, got.Looked, got.List != nil)
+		}
+	}
+	// what a relay may say besides does no harm
+	chatty := rawRelay(t, func(send func(string), sub string) bool {
+		send(`["NOTICE","welcome"]`)
+		send(`["AUTH","challenge"]`)
+		send(`["EVENT","other",{"what":"ever"}]`)
+		send(eventMsg(sub, newer))
+		send(end(sub))
+		return false
+	})
+	if got := find(chatty); !got.Sure || got.List.ID != newer.ID {
+		t.Errorf("a chatty relay: sure %v", got.Sure)
+	}
+}
+
+// Any marker that is not "read" may be a client's way to say it writes
+// there, so such a relay is asked like one without a marker.
+func TestFindAsksRelaysWithAnyMarkerButRead(t *testing.T) {
+	sk := nostr.Generate()
+	for _, marker := range []string{"write", "WRITE", "both", "rw", ""} {
+		l1, l2 := newRelay(t, nil), newRelay(t, nil)
+		newer := list(t, sk, 2000, "")
+		own := oddRelay(t, true, newer)
+		old := list(t, sk, 1000, "", nostr.Tag{"r", own, marker})
+		l1.store.SaveEvent(old)
+		l2.store.SaveEvent(old)
+		got := finder(l1.url, l2.url).Find(context.Background(), sk.Public())
+		if got.Asked != 3 || got.List.ID != newer.ID {
+			t.Errorf("marker %q: asked %d, list of %d", marker, got.Asked, got.List.CreatedAt)
+		}
+	}
+}
+
+// A relay that only an older list writes to still may hold the newest one.
+func TestFindIsNotSureWhileARelayOfAnOlderListIsSilent(t *testing.T) {
+	sk := nostr.Generate()
+	l1, l2, a := newRelay(t, nil), newRelay(t, nil), newRelay(t, nil)
+	silent := oddRelay(t, false)
+	first := list(t, sk, 1000, "", nostr.Tag{"r", a.url}, nostr.Tag{"r", silent})
+	second := list(t, sk, 2000, "", nostr.Tag{"r", a.url})
+	l1.store.SaveEvent(first)
+	l2.store.SaveEvent(first)
+	a.store.SaveEvent(second)
+	got := finder(l1.url, l2.url).Find(context.Background(), sk.Public())
+	if got.List.ID != second.ID || got.Sure {
+		t.Fatalf("list of %d, sure %v: want the second list, unsure", got.List.CreatedAt, got.Sure)
+	}
+	// a lookup relay that the list writes to and that did not answer
+	gone := "ws://127.0.0.1:1"
+	only := list(t, nostr.Generate(), 1000, "", nostr.Tag{"r", gone})
+	l1.store.SaveEvent(only)
+	l2.store.SaveEvent(only)
+	if got := finder(l1.url, l2.url, gone).Find(context.Background(), only.PubKey); !got.Looked || got.Sure {
+		t.Fatalf("a list that writes to a lookup relay that is gone: looked %v sure %v", got.Looked, got.Sure)
+	}
+}
+
+// A lookup that is called off says nothing: what it found by then is not
+// the whole answer.
+func TestFindThatIsCalledOffIsNotSure(t *testing.T) {
+	sk := nostr.Generate()
+	l1, l2 := newRelay(t, nil), newRelay(t, nil)
+	slow := rawRelay(t, func(send func(string), sub string) bool {
+		time.Sleep(300 * time.Millisecond)
+		send(`["EOSE",` + sub + `]`)
+		return false
+	})
+	old := list(t, sk, 1000, "", nostr.Tag{"r", slow})
+	l1.store.SaveEvent(old)
+	l2.store.SaveEvent(old)
+	if got := finder(l1.url, l2.url).Find(context.Background(), sk.Public()); !got.Sure {
+		t.Fatalf("left alone the lookup is sure, or this test shows nothing: %+v", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if got := finder(l1.url, l2.url).Find(ctx, sk.Public()); got.Sure || got.Looked {
+		t.Fatalf("called off: looked %v sure %v", got.Looked, got.Sure)
+	}
+	gone, stop := context.WithCancel(context.Background())
+	stop()
+	if got := finder(l1.url, l2.url).Find(gone, sk.Public()); got.Sure || got.Looked {
+		t.Fatalf("called off before it began: looked %v sure %v", got.Looked, got.Sure)
+	}
+}
+
+// A lookup leaves nothing running and nothing open.
+func TestLookupsLeaveNothingBehind(t *testing.T) {
+	sk := nostr.Generate()
+	l1, l2, own := newRelay(t, nil), newRelay(t, nil), newRelay(t, nil)
+	old := list(t, sk, 1000, "", nostr.Tag{"r", own.url}, nostr.Tag{"r", oddRelay(t, false)}, nostr.Tag{"r", "ws://127.0.0.1:1"})
+	l1.store.SaveEvent(old)
+	l2.store.SaveEvent(old)
+	f := finder(l1.url, l2.url)
+	f.Wait = 200 * time.Millisecond
+	f.Find(context.Background(), sk.Public()) // whatever starts once, has started
+	time.Sleep(300 * time.Millisecond)
+	before := runtime.NumGoroutine()
+	for range 20 {
+		f.Find(context.Background(), sk.Public())
+		signed := Add(old, mammut, 2000)
+		signed.Sign(sk)
+		f.Publish(context.Background(), old, signed)
+	}
+	for range 50 {
+		if runtime.NumGoroutine() <= before+2 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("%d goroutines before 20 lookups, %d five seconds after", before, runtime.NumGoroutine())
 }

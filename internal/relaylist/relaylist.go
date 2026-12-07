@@ -11,12 +11,10 @@ import (
 	"fmt"
 	"iter"
 	"net"
-	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -42,20 +40,6 @@ type Finder struct {
 	// Private lets relays named in a list be at ws:// and at addresses of
 	// this machine and of private networks: for tests only.
 	Private bool
-
-	// pool holds the connections to the lookup relays, which stay open.
-	// Relays named in somebody's list get connections of their own that are
-	// closed after use: anybody can make a list of relays nobody else uses.
-	pool     *nostr.Pool
-	poolOnce sync.Once
-}
-
-// options are for every connection made here. Events are handed over
-// unchecked, because Find has to know of a list it cannot verify: the
-// library would drop it silently, and an older list would pass for the
-// newest. Find and Count verify what they keep.
-func options() nostr.RelayOptions {
-	return nostr.RelayOptions{AssumeValid: true, ReadLimit: 4 * maxBytes, NoticeHandler: func(*nostr.Relay, string) {}}
 }
 
 // Found is what a lookup came to.
@@ -71,10 +55,12 @@ type Found struct {
 	// says, or that it has none.
 	Looked bool
 	// Sure: List is the key's newest list as far as anybody can tell, so
-	// that a list made from it drops nothing. That takes Looked, an answer
-	// from every relay List writes to (a newer list is published there
-	// first, and a relay that did not answer may hold one), and no list
-	// seen that could not be read: too big, or not verifiable.
+	// that a list made from it drops nothing. That takes Looked; an answer
+	// to the end from every relay that a list found on the way writes to
+	// (a newer list is published there first, and a relay that did not
+	// answer may hold one); every such relay being one that could be asked;
+	// and nothing seen that could not be read, which might have been a
+	// newer list: too big, not verifiable, not parseable.
 	Sure bool
 }
 
@@ -127,11 +113,13 @@ func Relays(e nostr.Event) []string {
 	return out
 }
 
-// writes are the relays the list e writes to: no marker, or "write".
+// writes are the relays the list e writes to: every one that is not marked
+// exactly "read". A marker nobody knows is taken for one that writes: a
+// relay asked for nothing costs a moment, one not asked may hide a list.
 func writes(e nostr.Event) []string {
 	var out []string
 	for _, t := range e.Tags {
-		if len(t) >= 2 && t[0] == "r" && (len(t) == 2 || t[2] == "" || t[2] == "write") {
+		if len(t) >= 2 && t[0] == "r" && (len(t) == 2 || t[2] != "read") {
 			out = append(out, t[1])
 		}
 	}
@@ -185,18 +173,29 @@ func (f *Finder) Find(ctx context.Context, pk nostr.PubKey) Found {
 		}
 	}
 	asked := map[string]bool{nostr.NormalizeURL(f.Relay): true}
-	answered := map[string]bool{}
-	round := func(own bool, relays []string) {
-		events, heard := f.ask(ctx, own, relays, filter, f.wait(), 20)
-		out.Asked += len(relays)
-		out.Answered += len(heard)
-		for _, u := range heard {
-			answered[u] = true
+	heard := map[string]bool{} // those that answered to the end
+	// complete: every relay that had to be asked was asked and answered
+	// to the end
+	complete := true
+	round := func(own bool, relays []string) (answered int) {
+		for _, r := range f.ask(ctx, own, relays, filter, f.wait(), 20) {
+			out.Asked++
+			if r.ok {
+				out.Answered++
+				answered++
+				heard[r.url] = true
+			} else if own {
+				complete = false // also a relay only an older list wrote to
+			}
+			if r.odd {
+				unread = true
+			}
+			// also what a relay sent that then did not come to the end
+			for _, e := range r.events {
+				take(e)
+			}
 		}
-		// also what a relay sent that then did not come to the end
-		for _, e := range events {
-			take(e)
-		}
+		return answered
 	}
 	var lookup []string
 	for _, u := range f.Lookup {
@@ -205,11 +204,14 @@ func (f *Finder) Find(ctx context.Context, pk nostr.PubKey) Found {
 			lookup = append(lookup, n)
 		}
 	}
-	round(false, lookup)
-	out.Looked = out.Answered >= f.or(f.MinAnswers, 2)
+	out.Looked = round(false, lookup) >= f.or(f.MinAnswers, 2)
 	// a newer list found on a list's own relays may write to other relays
 	// again; three rounds follow that as far as it is worth
-	for own, left := 0, f.or(f.MaxOwn, 16); own < 3 && out.List != nil; own++ {
+	left := f.or(f.MaxOwn, 16)
+	for range 3 {
+		if out.List == nil {
+			break
+		}
 		var next []string
 		for _, u := range writes(*out.List) {
 			if n := nostr.NormalizeURL(u); n != "" && !asked[n] && left > 0 && f.outside(u) {
@@ -223,15 +225,17 @@ func (f *Finder) Find(ctx context.Context, pk nostr.PubKey) Found {
 		}
 		round(true, next)
 	}
-	out.Listed = out.List != nil && Lists(*out.List, f.Relay)
-	out.Sure = out.Looked && !unread
 	if out.List != nil {
 		for _, u := range writes(*out.List) {
-			if !same(u, f.Relay) && !answered[nostr.NormalizeURL(u)] {
-				out.Sure = false // never asked, or no answer: it may hold a newer list
+			if !same(u, f.Relay) && !heard[nostr.NormalizeURL(u)] {
+				complete = false // could not be asked, was one too many, or is a lookup relay that did not answer
 			}
 		}
 	}
+	out.Listed = out.List != nil && Lists(*out.List, f.Relay)
+	// a lookup that was called off found what it found by then, no more
+	out.Sure = out.Looked && complete && !unread && ctx.Err() == nil
+	out.Looked = out.Looked && ctx.Err() == nil
 	return out
 }
 
@@ -252,140 +256,23 @@ func (f *Finder) outside(relay string) bool {
 	return true
 }
 
-// public reports whether ip is an address out on the internet.
-func public(ip net.IP) bool {
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
-		return false
-	}
-	if v4 := ip.To4(); v4 != nil {
-		// shared address space (100.64.0.0/10), protocol assignments, broadcast
-		return !(v4[0] == 100 && v4[1]&0xc0 == 64) && !(v4[0] == 192 && v4[1] == 0 && v4[2] == 0) && v4[0] < 240
-	}
-	return true
-}
-
-// guard refuses a connection to an address that is not public. It runs on
-// the address actually connected to, after the name was resolved, so a name
-// that resolves to something else the second time gets nowhere.
-func guard(_, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
-	}
-	if ip := net.ParseIP(host); ip == nil || !public(ip) {
-		return fmt.Errorf("%s is not a public address", host)
-	}
-	return nil
-}
-
-// noRedirect makes a relay that answers with a redirect one that did not
-// answer: followed, it could lead to an address inside our own network.
-func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-
-// clients connect to relays named in somebody's list.
-var (
-	guarded = &http.Client{CheckRedirect: noRedirect, Transport: &http.Transport{
-		DialContext:         (&net.Dialer{Timeout: 5 * time.Second, Control: guard}).DialContext,
-		TLSHandshakeTimeout: 5 * time.Second,
-	}}
-	unguarded = &http.Client{CheckRedirect: noRedirect}
-)
-
-// connect opens a connection of its own to a relay named in somebody's
-// list. It ends with ctx.
-func (f *Finder) connect(ctx context.Context, u string) (*nostr.Relay, error) {
-	client := guarded
-	if f.Private {
-		client = unguarded
-	}
-	r := nostr.NewRelay(ctx, u, options())
-	if err := r.ConnectWithClient(ctx, client); err != nil {
-		return nil, err
-	}
-	return r, nil
-}
-
-// relay returns a connection to u: one of the pool's for a lookup relay,
-// one of its own, ending with ctx, for a relay named in somebody's list.
-func (f *Finder) relay(ctx context.Context, own bool, u string) (*nostr.Relay, error) {
-	if own {
-		return f.connect(ctx, u)
-	}
-	f.poolOnce.Do(func() {
-		f.pool = nostr.NewPool()
-		f.pool.RelayOptions = options()
-		// shared by all lookups: a list too big for it ends the connection
-		// for the others too, so these take more than any relay stores
-		f.pool.RelayOptions.ReadLimit = 1 << 20
-	})
-	return f.pool.EnsureRelay(u)
-}
-
-// ask sends filter to every relay at once and returns what they sent and
-// which of them answered to the end (EOSE) within wait. Of one relay at
-// most keep events are read.
-func (f *Finder) ask(ctx context.Context, own bool, relays []string, filter nostr.Filter, wait time.Duration, keep int) (events []nostr.Event, answered []string) {
+// ask sends filter to every relay at once and returns what each sent.
+// Every one is done when wait is over.
+func (f *Finder) ask(ctx context.Context, own bool, relays []string, filter nostr.Filter, wait time.Duration, keep int) []reply {
 	if len(relays) == 0 {
-		return nil, nil
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel() // ends the connections made for this
-	type answer struct {
-		url    string
-		events []nostr.Event
-		ok     bool
-	}
-	got := make(chan answer, len(relays))
+	defer cancel()
+	got := make(chan reply, len(relays))
 	for _, u := range relays {
-		go func() {
-			a := answer{url: u}
-			defer func() { got <- a }()
-			r, err := f.relay(ctx, own, u)
-			if err != nil {
-				return
-			}
-			// our own deadline decides: the library's would end a slow
-			// answer early and pass it off as complete
-			sub, err := r.Subscribe(ctx, filter, nostr.SubscriptionOptions{MaxWaitForEOSE: 2 * wait})
-			if err != nil {
-				return
-			}
-			defer sub.Unsub()
-			for {
-				select {
-				case e, ok := <-sub.Events:
-					if !ok {
-						return
-					}
-					if len(a.events) < keep { // a relay that sends more than was asked for is not kept forever
-						a.events = append(a.events, e)
-					}
-				case <-sub.EndOfStoredEvents:
-					a.ok = true
-					return
-				case <-sub.ClosedReason:
-					return
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
+		go func() { got <- f.query(ctx, own, u, filter, keep) }()
 	}
-	// one that is still connecting when the time is up is not waited for;
-	// one that was reading hands over what it got so far
-	late := time.After(wait + 500*time.Millisecond)
+	out := make([]reply, 0, len(relays))
 	for range relays {
-		select {
-		case a := <-got:
-			events = append(events, a.events...)
-			if a.ok {
-				answered = append(answered, a.url)
-			}
-		case <-late:
-			return events, answered
-		}
+		out = append(out, <-got)
 	}
-	return events, answered
+	return out
 }
 
 // Add is the relay list old with relay added: every tag of old as it was
@@ -457,24 +344,18 @@ func (f *Finder) Publish(ctx context.Context, cur, signed nostr.Event) (took, fa
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*f.wait())
-	defer cancel() // ends the connections made for this
+	defer cancel()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, t := range relays {
 		wg.Go(func() {
-			err := func() error {
-				r, err := f.relay(ctx, t.own, t.url)
-				if err != nil {
-					return err
-				}
-				return r.Publish(ctx, signed)
-			}()
+			ok := f.send(ctx, t.own, t.url, signed)
 			mu.Lock()
 			defer mu.Unlock()
-			if err != nil {
-				failed = append(failed, t.url)
-			} else {
+			if ok {
 				took = append(took, t.url)
+			} else {
+				failed = append(failed, t.url)
 			}
 		})
 	}
@@ -513,14 +394,19 @@ func (f *Finder) Count(ctx context.Context) (keys int, ok bool) {
 			take(e)
 		}
 	}
-	events, answered := f.ask(ctx, false, urls, filter, 3*f.wait(), 2*filter.Limit)
-	for _, e := range events {
-		take(e)
+	answered := 0
+	for _, r := range f.ask(ctx, false, urls, filter, 3*f.wait(), 2*filter.Limit) {
+		if r.ok {
+			answered++
+		}
+		for _, e := range r.events {
+			take(e)
+		}
 	}
 	for _, e := range lists {
 		if Lists(e, f.Relay) {
 			keys++
 		}
 	}
-	return keys, len(answered) > 0 || f.Local != nil
+	return keys, answered > 0 || f.Local != nil
 }

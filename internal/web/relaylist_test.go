@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -434,5 +435,26 @@ func TestAddingIsRefusedWhileARelayTheListWritesToIsSilent(t *testing.T) {
 	}
 	if s.Funnel.Added.Load() != 0 || s.Funnel.AddRefused.Load() != 1 {
 		t.Fatalf("added %d refused %d", s.Funnel.Added.Load(), s.Funnel.AddRefused.Load())
+	}
+}
+
+// A lookup the visitor walked away from is not kept: it would tell the
+// next one, for half a minute, that the list could not be looked up.
+func TestRelayListLookupThatWasCalledOffIsNotKept(t *testing.T) {
+	a, b := newPubRelay(t), newPubRelay(t)
+	_, s := listSite(t, a, b)
+	s.Lists.Keep = time.Minute
+	sk := nostr.Generate()
+	list := relayListOf(sk, 1000, nostr.Tag{"r", "wss://one.example/"})
+	a.store.SaveEvent(list)
+	b.store.SaveEvent(list)
+	gone, stop := context.WithCancel(context.Background())
+	stop()
+	if f, err := s.Lists.find(gone, sk.Public(), "1.2.3.4", false); err != nil || f.Looked {
+		t.Fatalf("called off: looked %v, %v", f.Looked, err)
+	}
+	f, err := s.Lists.find(context.Background(), sk.Public(), "1.2.3.4", false)
+	if err != nil || !f.Looked || f.List == nil {
+		t.Fatalf("the next lookup: looked %v, list %v, %v: it was answered from what the one called off left", f.Looked, f.List != nil, err)
 	}
 }
