@@ -326,7 +326,7 @@ func TestFunnelCountsViewsAndWhatVisitorsDid(t *testing.T) {
 	if f.CopiedRelay.Load() != 2 || f.CopiedNote.Load() != 1 || f.NoteShown.Load() != 1 {
 		t.Fatalf("copied relay %d note %d shown %d", f.CopiedRelay.Load(), f.CopiedNote.Load(), f.NoteShown.Load())
 	}
-	want := "views home=2 pay=2 (from an invitation 1) terms=1 tiers=0 from 3 addresses; relay list looked up=0: named=0 not-named=0 none=0 unsure=0, busy=0; address copied=2, added here=0 (refused 0); sponsor note shown=1 copied=1"
+	want := "views home=2 pay=2 (from an invitation 1) terms=1 tiers=0 addresses=3; relay list looked up=0: named=0 not-named=0 none=0 unsure=0, busy=0; address copied=2, added here=0 (refused 0); sponsor note shown=1 copied=1"
 	if got := f.Line(); got != want {
 		t.Fatalf("line:\n%s\nwant:\n%s", got, want)
 	}
