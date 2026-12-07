@@ -128,6 +128,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /robots.txt", s.robots)
 	mux.HandleFunc("GET /sitemap.xml", s.sitemap)
 	mux.HandleFunc("GET /assets/alfa-slab-one.woff2", s.font)
+	mux.HandleFunc("GET /assets/signer.js", s.signer)
 	mux.HandleFunc("GET /api/prices", s.prices)
 	mux.HandleFunc("POST /api/invoice", s.invoice)
 	mux.HandleFunc("GET /api/invoice/{hash}", s.status)

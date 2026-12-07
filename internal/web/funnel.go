@@ -19,6 +19,8 @@ type Funnel struct {
 	CopiedRelay, Added, AddRefused       atomic.Int64
 	// The note that tells a member's follows about its sponsor pool.
 	NoteShown, CopiedNote atomic.Int64
+	// A remote signer (NIP-46) was connected on the pay page.
+	SignerConnected atomic.Int64
 
 	mu    sync.Mutex
 	addrs map[string]struct{}
@@ -46,10 +48,10 @@ func (f *Funnel) Addresses() int {
 
 // Line is the page side of the funnel for the log.
 func (f *Funnel) Line() string {
-	return fmt.Sprintf("views home=%d pay=%d (with an npub in the link %d) terms=%d tiers=%d addresses=%d; relay list looked up=%d: named=%d not-named=%d none=%d unsure=%d, busy=%d; address copied=%d, added here=%d (refused %d); sponsor note shown=%d copied=%d",
+	return fmt.Sprintf("views home=%d pay=%d (with an npub in the link %d) terms=%d tiers=%d addresses=%d; relay list looked up=%d: named=%d not-named=%d none=%d unsure=%d, busy=%d; address copied=%d, added here=%d (refused %d); sponsor note shown=%d copied=%d; remote signer connected=%d",
 		f.Home.Load(), f.Pay.Load(), f.PayInvited.Load(), f.Terms.Load(), f.Tiers.Load(), f.Addresses(),
 		f.Looked.Load(), f.Listed.Load(), f.Looked.Load()-f.Listed.Load()-f.NoList.Load()-f.Unsure.Load(), f.NoList.Load(), f.Unsure.Load(), f.Busy.Load(),
-		f.CopiedRelay.Load(), f.Added.Load(), f.AddRefused.Load(), f.NoteShown.Load(), f.CopiedNote.Load())
+		f.CopiedRelay.Load(), f.Added.Load(), f.AddRefused.Load(), f.NoteShown.Load(), f.CopiedNote.Load(), f.SignerConnected.Load())
 }
 
 // addr names where a request comes from.
@@ -71,6 +73,8 @@ func (s *Server) did(w http.ResponseWriter, r *http.Request) {
 		s.Funnel.CopiedNote.Add(1)
 	case "note-shown":
 		s.Funnel.NoteShown.Add(1)
+	case "signer-connected":
+		s.Funnel.SignerConnected.Add(1)
 	default:
 		http.NotFound(w, r)
 		return

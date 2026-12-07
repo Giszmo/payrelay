@@ -1,0 +1,11 @@
+{
+  "name": "payrelay-signer",
+  "private": true,
+  "description": "builds internal/web/signer.js, the pay page's remote signer (NIP-46)",
+  "type": "module",
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "nostr-tools": "2.26.1",
+    "qrcode-generator": "2.0.4"
+  }
+}

@@ -19,6 +19,7 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -156,6 +157,7 @@ func main() {
 	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
 	estRelays := flag.String("estimate-relays", "wss://relay.primal.net,wss://nos.lol,wss://relay.damus.io", "public relays the pages' cost estimate reads a key's activity from, the first that answers; an aggregator first (\"\": no estimate is offered)")
 	estPerMinute := flag.Int("estimates-per-minute", 10, "cost estimates looked up per minute; each is some thirty queries to -estimate-relays. Answers are kept for six hours")
+	signerRelays := flag.String("signer-relays", "wss://relay.primal.net,wss://nos.lol", "public relays that carry remote signer messages (NIP-46, kind 24133) for anybody: the pay page names them in the nostrconnect:// link it makes for a signer app (\"\": no such link, only a signer's bunker:// address)")
 	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the pay page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
 	funnelEvery := flag.Duration("funnel-every", time.Hour, "how often the \"funnel:\" line is logged, after a first one a minute after the start: page views, invoices, payments and relay lists since the start")
 	memberIPs := flag.String("member-ips", "", "file kept up to date with the addresses members are signed in from, or were until -member-ips-keep ago, one per line (IPv6 as its /64): for a firewall that lets those open more connections than strangers. Members pay for each connection (\"\": not written)")
@@ -745,6 +747,16 @@ func main() {
 			}
 			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage, Contact: *contact,
 				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off", Views: cfg.Views}
+			for _, u := range strings.Split(*signerRelays, ",") {
+				if u = strings.TrimSpace(u); u == "" {
+					continue
+				}
+				// they end up in a link on the pay page
+				if p, err := url.Parse(u); err != nil || (p.Scheme != "wss" && p.Scheme != "ws") || p.Host == "" {
+					log.Fatalf("-signer-relays: %q is not a ws:// or wss:// address", u)
+				}
+				site.Site.SignerRelays = append(site.Site.SignerRelays, u)
+			}
 			if g.Public != nil {
 				site.Site.PublicReads, site.Site.PublicShare = true, pubCfg.IPShare
 			}
