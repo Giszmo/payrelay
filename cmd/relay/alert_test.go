@@ -2,13 +2,22 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
+	"log"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/khatru"
+	"fiatjaf.com/nostr/nip19"
+
+	"github.com/Giszmo/payrelay/internal/notify"
+	"github.com/Giszmo/payrelay/internal/relaylist"
 )
 
 // The admin's inbox relay may take messages only after AUTH, as many do:
@@ -52,28 +61,87 @@ func TestAdminDMToARelayThatWantsAuth(t *testing.T) {
 }
 
 func TestSponsoredTextNamesSponsorsRoomAndTheStep(t *testing.T) {
-	_, one := sponsoredText("Mammut", "wss://mammut.example/", "https://mammut.example", []string{"Ann (nostr:npub1a)"}, 50_400)
+	month := 30 * 24 * time.Hour
+	subject, one := sponsoredText("Mammut", "wss://mammut.example/", "https://mammut.example", []string{"nostr:npub1a"}, 50_400, month)
+	if subject != "Mammut: you are sponsored" {
+		t.Errorf("subject %q", subject)
+	}
 	for _, want := range []string{
-		"Ann (nostr:npub1a) follows you and is a member of Mammut",
+		"nostr:npub1a follows you and sponsors you on Mammut, a Nostr relay that its members pay for by use",
 		"publish on Mammut without paying, for up to 50 sats of use, while that member's pool lasts.",
 		"add wss://mammut.example as a relay you write to and read from",
 		"How it works: https://mammut.example",
-		"once about each sponsor, and at most once a month",
+		"once about each sponsor, and at most once a month.",
 	} {
 		if !strings.Contains(one, want) {
 			t.Errorf("text lacks %q:\n%s", want, one)
 		}
 	}
 	for n, want := range map[int]string{
-		2: "A and B follow you and are members of Mammut",
-		3: "A, B and C follow you and are members of Mammut",
-		4: "A, B and 2 more follow you and are members of Mammut",
-		9: "A, B and 7 more follow you and are members of Mammut",
+		2: "A and B follow you and sponsor you on Mammut",
+		3: "A, B and C follow you and sponsor you on Mammut",
 	} {
-		names := append([]string{"A", "B", "C"}, make([]string, 6)...)[:n]
-		_, text := sponsoredText("Mammut", "wss://mammut.example/", "", names, 999)
-		if !strings.HasPrefix(text, want) || !strings.Contains(text, "without paying, while those members' pools last.") || strings.Contains(text, "How it works") {
-			t.Errorf("%d sponsors, less than a sat of room, no home:\n%s", n, text)
+		_, text := sponsoredText("Mammut", "wss://mammut.example/", "", []string{"A", "B", "C"}[:n], 999, time.Hour)
+		if !strings.HasPrefix(text, want) || !strings.Contains(text, "without paying, while those members' pools last.") || strings.Contains(text, "How it works") ||
+			!strings.Contains(text, "at most once in 1h0m0s.") {
+			t.Errorf("%d sponsors, less than a sat of room, no home, hourly:\n%s", n, text)
 		}
+	}
+}
+
+// The note goes to a sponsored key whose relay list could be read and does
+// not name the relay, and to nobody else; a message no relay took was not
+// sent.
+func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
+	logged := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(logged)
+	sk := nostr.Generate()
+	k, a, b := nostr.GetPublicKey(sk), nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	list := nostr.Event{Kind: 10002, Tags: nostr.Tags{{"r", "wss://in.example/", "read"}, {"r", "wss://out.example/", "write"}, {"r", "wss://both.example/"}}}
+	for name, c := range map[string]struct {
+		found relaylist.Found
+		room  int64
+		took  int
+		err   error
+		want  notify.Outcome
+		told  bool // Tell was called
+	}{
+		"a list without the relay":         {relaylist.Found{List: &list, Looked: true}, 50_000, 2, nil, notify.Sent, true},
+		"no list at all":                   {relaylist.Found{Looked: true}, 50_000, 1, nil, notify.Sent, true},
+		"the list names the relay":         {relaylist.Found{List: &list, Looked: true, Listed: true}, 50_000, 2, nil, notify.NoNeed, false},
+		"the lookup relays did not answer": {relaylist.Found{}, 50_000, 2, nil, notify.NotSent, false},
+		"an old list, lookup failed":       {relaylist.Found{List: &list, Listed: true}, 50_000, 2, nil, notify.NotSent, false},
+		"less than a sat of room":          {relaylist.Found{List: &list, Looked: true}, 999, 2, nil, notify.NotSent, false},
+		"no relay took it":                 {relaylist.Found{List: &list, Looked: true}, 50_000, 0, nil, notify.NotSent, true},
+		"sending failed":                   {relaylist.Found{List: &list, Looked: true}, 50_000, 0, errors.New("x"), notify.NotSent, true},
+	} {
+		var inbox []string
+		var text string
+		told := false
+		n := &sponsorNote{Relay: "Mammut", Address: "wss://mammut.example/", Every: 30 * 24 * time.Hour,
+			Find: func(context.Context, nostr.PubKey) relaylist.Found { return c.found },
+			Room: func(nostr.PubKey) int64 { return c.room },
+			Tell: func(_ context.Context, pk nostr.PubKey, in []string, tx string) (int, error) {
+				if pk != k {
+					t.Errorf("%s: told %s", name, pk.Hex())
+				}
+				told, inbox, text = true, in, tx
+				return c.took, c.err
+			}}
+		if got := n.send(k, []nostr.PubKey{a, b}); got != c.want || told != c.told {
+			t.Errorf("%s: outcome %d (Tell called: %v), want %d (%v)", name, got, told, c.want, c.told)
+		}
+		if c.want == notify.Sent {
+			if !strings.HasPrefix(text, "nostr:"+nip19.EncodeNpub(a)+" and nostr:"+nip19.EncodeNpub(b)+" follow you") {
+				t.Errorf("%s: text %q", name, text)
+			}
+			if c.found.List != nil && !slices.Equal(inbox, []string{"wss://in.example/", "wss://both.example/"}) {
+				t.Errorf("%s: inbox %v, want the relays the key reads on", name, inbox)
+			}
+		}
+	}
+	if (&sponsorNote{}).send(k, nil) != notify.NotSent {
+		t.Error("a note about no sponsor")
 	}
 }

@@ -13,6 +13,8 @@ import (
 	"fiatjaf.com/nostr/nip19"
 
 	"github.com/Giszmo/payrelay/internal/billing"
+	"github.com/Giszmo/payrelay/internal/notify"
+	"github.com/Giszmo/payrelay/internal/relaylist"
 )
 
 func parseNpub(s string) (nostr.PubKey, error) {
@@ -137,30 +139,82 @@ func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Ac
 
 // sponsoredText tells a key that members sponsor what that means and the
 // one step it takes to use it. sponsors are the members it is told of now,
-// as they are to be named (nostr: links, which clients show as names); roomMsat is
-// what the key may still draw from all its sponsors.
-func sponsoredText(relay, address, home string, sponsors []string, roomMsat int64) (subject, text string) {
-	who, verb, it := sponsors[0], "follows you and is a member", "that member's pool lasts"
+// one to three, as they are to be named (nostr: links, which clients show
+// as names); roomMsat is what the key may still draw from all its sponsors;
+// every is the least time between two such messages to one key.
+func sponsoredText(relay, address, home string, sponsors []string, roomMsat int64, every time.Duration) (subject, text string) {
+	who, verb, it := sponsors[0], "follows you and sponsors you", "that member's pool lasts"
 	if n := len(sponsors); n > 1 {
-		verb, it = "follow you and are members", "those members' pools last"
-		switch {
-		case n == 2:
-			who = sponsors[0] + " and " + sponsors[1]
-		case n == 3:
-			who = sponsors[0] + ", " + sponsors[1] + " and " + sponsors[2]
-		default:
-			who = fmt.Sprintf("%s, %s and %d more", sponsors[0], sponsors[1], n-2)
-		}
+		verb, it = "follow you and sponsor you", "those members' pools last"
+		who = strings.Join(sponsors[:n-1], ", ") + " and " + sponsors[n-1]
 	}
 	upTo := ""
 	if sats := roomMsat / 1000; sats >= 1 {
 		upTo = fmt.Sprintf(" for up to %d sats of use,", sats)
 	}
-	text = fmt.Sprintf("%s %s of %s, a Nostr relay that its members pay for by use. Part of what a member pays sponsors the people it follows. So you can publish on %s without paying,%s while %s.", who, verb, relay, relay, upTo, it)
+	text = fmt.Sprintf("%s %s on %s, a Nostr relay that its members pay for by use: part of what a member pays is for the people it follows. So you can publish on %s without paying,%s while %s.", who, verb, relay, relay, upTo, it)
 	text += "\n\nTo use it, open the relay settings of your client and add " + strings.TrimSuffix(address, "/") + " as a relay you write to and read from."
 	if home != "" {
 		text += "\nHow it works: " + home
 	}
-	text += fmt.Sprintf("\n\n%s writes to you once about each sponsor, and at most once a month.", relay)
+	often := "once a month"
+	if every < 28*24*time.Hour {
+		often = "once in " + every.String()
+	}
+	text += fmt.Sprintf("\n\n%s writes to you once about each sponsor, and at most %s.", relay, often)
 	return relay + ": you are sponsored", text
+}
+
+// minRoom is the least a sponsored key must still be able to draw, in
+// millisats, to be told that it is sponsored: less is not worth a message.
+const minRoom = 1000
+
+// sponsorNote writes to a sponsored key that signed in, if it is one to
+// write to: not when its relay list names the relay already, and not when
+// nobody can tell what its list says.
+type sponsorNote struct {
+	Relay, Address, Home string
+	Every                time.Duration
+	Find                 func(ctx context.Context, pk nostr.PubKey) relaylist.Found
+	Room                 func(pk nostr.PubKey) int64 // millisats pk may still draw from its sponsors
+	Tell                 func(ctx context.Context, pk nostr.PubKey, inbox []string, text string) (int, error)
+}
+
+func (s *sponsorNote) send(pk nostr.PubKey, sponsors []nostr.PubKey) notify.Outcome {
+	if len(sponsors) == 0 {
+		return notify.NotSent
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	f := s.Find(ctx, pk)
+	cancel()
+	switch {
+	case !f.Looked:
+		return notify.NotSent // the lookup relays are down: asked again another day
+	case f.Listed:
+		return notify.NoNeed
+	}
+	room := s.Room(pk)
+	if room < minRoom {
+		return notify.NotSent
+	}
+	names := make([]string, len(sponsors))
+	for i, sp := range sponsors {
+		// no profile name: it is whatever the sponsor calls itself, and
+		// this message carries the relay's word
+		names[i] = "nostr:" + nip19.EncodeNpub(sp)
+	}
+	_, text := sponsoredText(s.Relay, s.Address, s.Home, names, room, s.Every)
+	var inbox []string
+	if f.List != nil {
+		inbox = relaylist.Reads(*f.List)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	took, err := s.Tell(ctx, pk, inbox, text)
+	if err != nil || took == 0 {
+		log.Printf("tell %s: not sent (%d relays took it): %v", pk.Hex(), took, err)
+		return notify.NotSent
+	}
+	log.Printf("tell %s: told of %d sponsors, taken by %d relays", pk.Hex(), len(sponsors), took)
+	return notify.Sent
 }

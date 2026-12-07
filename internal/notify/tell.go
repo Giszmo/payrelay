@@ -2,6 +2,7 @@ package notify
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"slices"
@@ -29,13 +30,16 @@ type Teller struct {
 	Now     func() time.Time
 	// Sponsors are the members whose pools are open to pk right now.
 	Sponsors func(pk nostr.PubKey) []nostr.PubKey
-	// Send writes to pk about the sponsors it was not told of yet, and
-	// reports whether the message went out. False, for a key that needs no
-	// message or could not be reached, leaves the key for another day.
-	Send func(pk nostr.PubKey, sponsors []nostr.PubKey) bool
+	// Skip, when set, names keys that are never written to and need no
+	// look: it is asked on every sign-in, so it has to be quick.
+	Skip func(pk nostr.PubKey) bool
+	// Send writes to pk about sponsors it was not told of yet, three at
+	// most, and says what came of it.
+	Send func(pk nostr.PubKey, sponsors []nostr.PubKey) Outcome
 
-	Sent int64 // messages since the start; read it with Told
+	sent int64 // messages since the start
 
+	saveMu sync.Mutex // one writer of Path at a time, in the order of their turns
 	mu     sync.Mutex
 	told   map[string]*told
 	busy   map[nostr.PubKey]bool
@@ -43,6 +47,24 @@ type Teller struct {
 	window time.Time
 	looked int
 }
+
+// Outcome is what Send came to.
+type Outcome int
+
+const (
+	// NotSent: the key could not be reached or looked up just now. It is
+	// tried again a day later at the earliest.
+	NotSent Outcome = iota
+	// Sent: the message went out. The key counts as told of these sponsors.
+	Sent
+	// NoNeed: the key needs no message as things are (its relay list names
+	// the relay). It is not looked at again for as long as Every.
+	NoNeed
+)
+
+// most is how many sponsors one message names. A key with more hears of the
+// others in later messages: it is told of every sponsor, by name, once.
+const most = 3
 
 // told is what one key was told: when last, and of which sponsors ever.
 type told struct {
@@ -64,32 +86,48 @@ func (t *Teller) every() time.Duration {
 	return billing.Period
 }
 
+// Load reads what was told before and makes sure it can be written again:
+// a file that cannot be read or written is an error, since without it every
+// key would be told once more after each restart.
 func (t *Teller) Load() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.told = map[string]*told{}
 	b, err := os.ReadFile(t.Path)
-	if os.IsNotExist(err) {
-		return nil
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
+	if err == nil {
+		if err := json.Unmarshal(b, &t.told); err != nil {
+			return fmt.Errorf("%s: %w", t.Path, err)
+		}
+	}
+	b, err = json.Marshal(t.told)
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(b, &t.told)
+	return billing.WriteAtomic(t.Path, b)
 }
 
 // Told is how many messages went out since the start.
 func (t *Teller) Told() int64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.Sent
+	return t.sent
 }
 
 // SignedIn is called when a sponsored key's connection was admitted. It
 // returns at once; what takes time runs in the background.
 func (t *Teller) SignedIn(pk nostr.PubKey) {
-	if done := t.signedIn(pk); done != nil {
-		go done()
+	if work := t.signedIn(pk); work != nil {
+		go func() {
+			defer func() {
+				if r := recover(); r != nil { // a message is never worth the relay
+					log.Printf("tell %s: %v", pk.Hex(), r)
+				}
+			}()
+			work()
+		}()
 	}
 }
 
@@ -106,18 +144,8 @@ func (t *Teller) signedIn(pk nostr.PubKey) func() {
 	if rec != nil && now.Sub(time.Unix(rec.At, 0)) < t.every() {
 		return nil
 	}
-	if t.busy[pk] || now.Before(t.later[pk]) {
+	if t.busy[pk] || now.Before(t.later[pk]) || (t.Skip != nil && t.Skip(pk)) {
 		return nil
-	}
-	if now.Sub(t.window) >= time.Hour {
-		t.window, t.looked = now, 0
-	}
-	perHour := t.PerHour
-	if perHour <= 0 {
-		perHour = 60
-	}
-	if t.looked >= perHour {
-		return nil // its turn comes at a later sign-in
 	}
 	var known []string
 	if rec != nil {
@@ -132,24 +160,49 @@ func (t *Teller) signedIn(pk nostr.PubKey) func() {
 	if len(fresh) == 0 {
 		return nil // told of each of them already
 	}
+	fresh = fresh[:min(len(fresh), most)]
+	// only now the hour's count: a key with nothing new costs no look
+	if now.Sub(t.window) >= time.Hour {
+		t.window, t.looked = now, 0
+	}
+	perHour := t.PerHour
+	if perHour <= 0 {
+		perHour = 60
+	}
+	if t.looked >= perHour {
+		return nil // its turn comes at a later sign-in
+	}
 	t.looked++
 	if t.busy == nil {
 		t.busy = map[nostr.PubKey]bool{}
 	}
 	t.busy[pk] = true
 	return func() {
-		sent := t.Send(pk, fresh)
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		delete(t.busy, pk)
-		if !sent {
-			if t.later == nil || len(t.later) > 100_000 {
-				t.later = map[nostr.PubKey]time.Time{}
+		out := NotSent
+		defer func() { // also when Send panics: the key is not left busy for good
+			if out != Sent {
+				t.mu.Lock()
+				delete(t.busy, pk)
+				if t.later == nil || len(t.later) > 100_000 {
+					t.later = map[nostr.PubKey]time.Time{}
+				}
+				wait := 24 * time.Hour
+				if out == NoNeed {
+					wait = t.every()
+				}
+				t.later[pk] = t.now().Add(wait)
+				t.mu.Unlock()
 			}
-			t.later[pk] = t.now().Add(24 * time.Hour)
+		}()
+		out = t.Send(pk, fresh)
+		if out != Sent {
 			return
 		}
-		t.Sent++
+		t.saveMu.Lock() // taken before the record changes, so files are written in that order
+		defer t.saveMu.Unlock()
+		t.mu.Lock()
+		delete(t.busy, pk)
+		t.sent++
 		rec := t.told[pk.Hex()]
 		if rec == nil {
 			rec = &told{}
@@ -159,11 +212,14 @@ func (t *Teller) signedIn(pk nostr.PubKey) func() {
 		for _, sp := range fresh {
 			rec.Of = append(rec.Of, sp.Hex())
 		}
-		if t.Path == "" {
-			return
+		var b []byte
+		var err error
+		if t.Path != "" {
+			b, err = json.Marshal(t.told)
 		}
-		b, err := json.Marshal(t.told)
-		if err == nil {
+		t.mu.Unlock()
+		// written without the lock sign-ins wait for: syncing a file takes its time
+		if t.Path != "" && err == nil {
 			err = billing.WriteAtomic(t.Path, b)
 		}
 		if err != nil {

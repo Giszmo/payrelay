@@ -858,3 +858,47 @@ func TestSendReachesWhatAListNames(t *testing.T) {
 		t.Fatalf("a finder that is not private took %v", took)
 	}
 }
+
+// Send connects through the guard: a name in somebody's list that passes
+// for an outside address and resolves to this machine reaches nothing here.
+func TestSendConnectsToNothingOnThisMachine(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var conns atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			c.Close()
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	name := "localhost.:" + port // not the word outside() knows, and still this machine
+	strict := &Finder{Relay: mammut, Wait: time.Second}
+	if !strict.outside("wss://" + name + "/") {
+		t.Fatal("the test's name does not pass for an outside address, so it shows nothing")
+	}
+	e := nostr.Event{Kind: 1059, CreatedAt: nostr.Now()}
+	e.Sign(nostr.Generate())
+	if took := strict.Send(context.Background(), []string{"wss://" + name + "/"}, e, 8); len(took) != 0 {
+		t.Fatalf("took %v", took)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := conns.Load(); n != 0 {
+		t.Fatalf("%d connections reached a listener on this machine", n)
+	}
+	// the same name without the guard does get there
+	if resp, err := unguarded.Get("https://" + name + "/"); err == nil {
+		resp.Body.Close()
+	}
+	time.Sleep(50 * time.Millisecond)
+	if conns.Load() == 0 {
+		t.Fatal("the name does not lead to the listener at all, so the above shows nothing")
+	}
+}

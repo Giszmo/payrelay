@@ -33,7 +33,6 @@ import (
 	"fiatjaf.com/nostr/eventstore/lmdb"
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/nip11"
-	"fiatjaf.com/nostr/nip19"
 
 	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/capacity"
@@ -426,6 +425,9 @@ func main() {
 				if *relayURL != "" && *listRelays != "" {
 					finder = &relaylist.Finder{Relay: listAddress(*relayURL), Lookup: strings.Split(*listRelays, ","),
 						Local: func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) }, Private: *listPrivate}
+					if *listPrivate {
+						log.Printf("WARNING: -list-relays-private is set: relays named in anybody's relay list are connected to at any address, also on this machine. For tests only.")
+					}
 				}
 				// teller writes to sponsored keys; nil when that is off
 				var teller *notify.Teller
@@ -433,49 +435,14 @@ func main() {
 					nt.Publish = func(ctx context.Context, relays []string, e nostr.Event) int {
 						return len(finder.Send(ctx, relays, e, 8))
 					}
-					home := "http" + strings.TrimPrefix(strings.TrimSuffix(nostr.NormalizeURL(*relayURL), "/"), "ws")
+					note := &sponsorNote{Relay: *relayName, Address: finder.Relay, Every: *tellEvery,
+						Home: "http" + strings.TrimPrefix(strings.TrimSuffix(nostr.NormalizeURL(*relayURL), "/"), "ws"),
+						Find: finder.Find, Tell: nt.Tell,
+						Room: func(pk nostr.PubKey) int64 { _, room := ledger.SponsorsOf(pk); return room }}
 					teller = &notify.Teller{Path: *toldPath, Every: *tellEvery, PerHour: *tellPerHour,
-						Sponsors: func(pk nostr.PubKey) []nostr.PubKey { sp, _ := ledger.SponsorsOf(pk); return sp }}
-					teller.Send = func(pk nostr.PubKey, sponsors []nostr.PubKey) bool {
-						if ledger.Paid(pk) {
-							return false // it knows the relay
-						}
-						ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-						f := finder.Find(ctx, pk)
-						cancel()
-						// a key that named the relay needs no message, and one
-						// whose list nobody could read just now is asked about later
-						if !f.Looked || f.Listed {
-							return false
-						}
-						_, room := ledger.SponsorsOf(pk)
-						if room <= 0 {
-							return false
-						}
-						ctx, cancel = context.WithTimeout(context.Background(), 40*time.Second)
-						defer cancel()
-						names := make([]string, 0, 3)
-						for _, sp := range sponsors[:min(len(sponsors), 3)] {
-							// no profile name: it is whatever the sponsor calls
-							// itself, and this message carries the relay's word
-							names = append(names, "nostr:"+nip19.EncodeNpub(sp))
-						}
-						for range sponsors[len(names):] {
-							names = append(names, "")
-						}
-						subject, text := sponsoredText(*relayName, finder.Relay, home, names, room)
-						var inbox []string
-						if f.List != nil {
-							inbox = relaylist.Reads(*f.List)
-						}
-						took, err := nt.Tell(ctx, pk, inbox, subject, text)
-						if err != nil || took == 0 {
-							log.Printf("tell %s: not sent (%d relays took it): %v", pk.Hex(), took, err)
-							return false
-						}
-						log.Printf("tell %s: sponsored by %d members, taken by %d relays", pk.Hex(), len(sponsors), took)
-						return true
-					}
+						Skip:     ledger.Paid, // it knows the relay
+						Sponsors: func(pk nostr.PubKey) []nostr.PubKey { sp, _ := ledger.SponsorsOf(pk); return sp },
+						Send:     note.send}
 					if err := teller.Load(); err != nil {
 						log.Fatalf("-told: %v", err)
 					}

@@ -13,6 +13,7 @@ import (
 	"net/mail"
 	"net/smtp"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -148,56 +149,50 @@ func (n *Notifier) Greet(pk nostr.PubKey, subject, text string) bool {
 	return n.send(pk, p, subject, text)
 }
 
-// Tell sends text to a key that is no member and never chose how to be
-// notified, as a NIP-17 DM, and waits for it: it reports how many relays
-// besides this one took the message. inbox are relays the key reads on,
-// used besides its DM relays. A key that did choose hears it that way, and
-// not at all if it chose "none" (0, nil).
-func (n *Notifier) Tell(ctx context.Context, pk nostr.PubKey, inbox []string, subject, text string) (int, error) {
+// Tell sends text as a NIP-17 DM to a key that is no member, and waits for
+// it: it reports how many relays besides this one took the message. inbox
+// are relays the key reads on, used besides its DM relays. A key that chose
+// not to be notified ("none") hears nothing (0, nil); any other choice of
+// its own counts only for the relays it named, and the message stays a
+// NIP-17 DM, sent through Publish when that is set. A copy is kept here
+// only once another relay took it: a message nobody outside took is tried
+// again another day, and the copies must not pile up meanwhile.
+func (n *Notifier) Tell(ctx context.Context, pk nostr.PubKey, inbox []string, text string) (int, error) {
 	n.mu.Lock()
-	p, chose := n.prefs[pk.Hex()]
+	p := n.prefs[pk.Hex()]
 	n.mu.Unlock()
-	if !chose {
-		p = Pref{Method: "nip17", Relays: inbox}
+	if p.Method == "none" {
+		return 0, nil
 	}
-	switch p.Method {
-	case "nip17":
-		pool := nostr.NewPool()
-		defer pool.Close("done")
-		relays := nip17.GetDMRelays(ctx, pk, pool, n.Lookup)
-		if len(relays) == 0 {
-			relays = n.Fallback
-		}
-		_, wrap, err := nip17.PrepareMessage(ctx, text, nil, keyer.NewPlainKeySigner(n.SK), pk, nil)
-		if err != nil {
-			return 0, err
-		}
-		if n.Local != nil {
-			n.Local(wrap)
-		}
-		relays = append(relays, p.Relays...)
-		if n.Publish != nil {
-			return n.Publish(ctx, relays, wrap), nil
-		}
-		took := 0
+	pool := nostr.NewPool()
+	defer pool.Close("done")
+	// the lookup gets a part of the time, so that a relay that never
+	// finishes its answer leaves some for sending
+	lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	relays := nip17.GetDMRelays(lctx, pk, pool, n.Lookup)
+	cancel()
+	if len(relays) == 0 {
+		relays = n.Fallback
+	}
+	relays = append(append(slices.Clone(relays), inbox...), p.Relays...)
+	_, wrap, err := nip17.PrepareMessage(ctx, text, nil, keyer.NewPlainKeySigner(n.SK), pk, nil)
+	if err != nil {
+		return 0, err
+	}
+	took := 0
+	if n.Publish != nil {
+		took = n.Publish(ctx, relays, wrap)
+	} else {
 		for res := range pool.PublishMany(ctx, relays, wrap) {
 			if res.Error == nil {
 				took++
 			}
 		}
-		return took, nil
-	case "nip04":
-		if err := n.dm04(ctx, pk, p, text); err != nil {
-			return 0, err
-		}
-		return 1, nil
-	case "email":
-		if err := n.email(p.Email, subject, text); err != nil {
-			return 0, err
-		}
-		return 1, nil
 	}
-	return 0, nil
+	if took > 0 && n.Local != nil {
+		n.Local(wrap)
+	}
+	return took, nil
 }
 
 func (n *Notifier) send(pk nostr.PubKey, p Pref, subject, text string) bool {
