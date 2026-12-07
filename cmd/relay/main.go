@@ -158,6 +158,7 @@ func main() {
 	estRelays := flag.String("estimate-relays", "wss://relay.primal.net,wss://nos.lol,wss://relay.damus.io", "public relays the pages' cost estimate reads a key's activity from, the first that answers; an aggregator first (\"\": no estimate is offered)")
 	estPerMinute := flag.Int("estimates-per-minute", 10, "cost estimates looked up per minute; each is some thirty queries to -estimate-relays. Answers are kept for six hours")
 	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the pay page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
+	listPrivate := flag.Bool("list-relays-private", false, "for tests on one machine only: relays that somebody's relay list names may be at ws:// and at addresses of this machine and of private networks")
 	tellEvery := flag.Duration("tell-sponsored-every", 0, "tell a key that members sponsor, when it signs in, who sponsors it and how to add the relay: once about each sponsor, and one message per key in this time at most, as a NIP-17 DM from the relay's key; not to keys that paid here or whose relay list names the relay; needs -relay-url and -list-relays (0: nobody is told)")
 	tellPerHour := flag.Int("tell-sponsored-per-hour", 60, "how many sponsored keys an hour are looked up for -tell-sponsored-every")
 	toldPath := flag.String("told", "told.json", "which sponsored key was told of which sponsor, and when")
@@ -424,7 +425,7 @@ func main() {
 				var finder *relaylist.Finder
 				if *relayURL != "" && *listRelays != "" {
 					finder = &relaylist.Finder{Relay: listAddress(*relayURL), Lookup: strings.Split(*listRelays, ","),
-						Local: func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) }}
+						Local: func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) }, Private: *listPrivate}
 				}
 				// teller writes to sponsored keys; nil when that is off
 				var teller *notify.Teller
