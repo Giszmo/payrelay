@@ -157,7 +157,7 @@ func main() {
 	estRelays := flag.String("estimate-relays", "wss://relay.primal.net,wss://nos.lol,wss://relay.damus.io", "public relays the pages' cost estimate reads a key's activity from, the first that answers; an aggregator first (\"\": no estimate is offered)")
 	estPerMinute := flag.Int("estimates-per-minute", 10, "cost estimates looked up per minute; each is some thirty queries to -estimate-relays. Answers are kept for six hours")
 	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the pay page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
-	funnelEvery := flag.Duration("funnel-every", time.Hour, "how often the \"funnel:\" line is logged: page views, invoices, payments and relay lists since the start")
+	funnelEvery := flag.Duration("funnel-every", time.Hour, "how often the \"funnel:\" line is logged, after a first one a minute after the start: page views, invoices, payments and relay lists since the start")
 	memberIPs := flag.String("member-ips", "", "file kept up to date with the addresses members are signed in from, or were until -member-ips-keep ago, one per line (IPv6 as its /64): for a firewall that lets those open more connections than strangers. Members pay for each connection (\"\": not written)")
 	memberIPsKeep := flag.Duration("member-ips-keep", 10*time.Minute, "how long an address stays in -member-ips after its last member connection")
 	proxies := flag.String("trusted-proxies", "", "comma-separated peer IPs whose X-Forwarded-For is trusted (the edge proxy)")
@@ -695,10 +695,13 @@ func main() {
 		}()
 
 		go func() {
-			for range time.Tick(max(*funnelEvery, time.Second)) {
-				if funnelLine == nil {
-					return
-				}
+			if funnelLine == nil {
+				return
+			}
+			// the first one a minute after the start: it shows that the
+			// lookups work, and how many keys' relay lists name the relay
+			every := max(*funnelEvery, time.Second)
+			for time.Sleep(min(every, time.Minute)); ; time.Sleep(every) {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				log.Print(funnelLine(ctx))
 				cancel()
