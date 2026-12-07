@@ -60,7 +60,14 @@ func rawRelay(t *testing.T, script func(send func(string), sub string) (hangUp b
 			if json.Unmarshal(msg, &req) != nil || len(req) < 2 || string(req[0]) != `"REQ"` {
 				continue
 			}
-			if script(func(m string) { c.Write(r.Context(), ws.MessageText, []byte(m)) }, string(req[1])) {
+			send := func(m string) {
+				if bin, ok := strings.CutPrefix(m, binary); ok {
+					c.Write(r.Context(), ws.MessageBinary, []byte(bin))
+					return
+				}
+				c.Write(r.Context(), ws.MessageText, []byte(m))
+			}
+			if script(send, string(req[1])) {
 				c.Close(ws.StatusNormalClosure, "")
 				return
 			}
@@ -69,6 +76,9 @@ func rawRelay(t *testing.T, script func(send func(string), sub string) (hangUp b
 	t.Cleanup(srv.Close)
 	return "ws" + strings.TrimPrefix(srv.URL, "http")
 }
+
+// binary before a message has rawRelay send it as a binary one.
+const binary = "\x00binary:"
 
 func eventMsg(sub string, e nostr.Event) string {
 	j, _ := json.Marshal(e)
@@ -586,7 +596,7 @@ func TestFindIsNotFooledByWhatARelaySends(t *testing.T) {
 			send(`["EVENT",` + sub + `,` + with(`"tags":[`, `"tags":["r",`) + `]`)
 			send(end(sub))
 		},
-		"a binary message": func(send func(string), sub string) { send(string([]byte{0xff, 0xfe, 0x00})); send(end(sub)) },
+		"the list in a binary message": func(send func(string), sub string) { send(binary + eventMsg(sub, newer)); send(end(sub)) },
 		"more events than anybody needs": func(send func(string), sub string) {
 			for range 30 {
 				send(eventMsg(sub, newer))

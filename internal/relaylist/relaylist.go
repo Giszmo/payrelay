@@ -234,8 +234,8 @@ func (f *Finder) Find(ctx context.Context, pk nostr.PubKey) Found {
 	}
 	out.Listed = out.List != nil && Lists(*out.List, f.Relay)
 	// a lookup that was called off found what it found by then, no more
-	out.Sure = out.Looked && complete && !unread && ctx.Err() == nil
 	out.Looked = out.Looked && ctx.Err() == nil
+	out.Sure = out.Looked && complete && !unread
 	return out
 }
 
