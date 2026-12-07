@@ -355,3 +355,50 @@ func TestPayPageOffersTheListCheckOnlyWhenItCanLookUp(t *testing.T) {
 		t.Error("without a lookup the page must show the address and no list check")
 	}
 }
+
+// The page's lookup is kept for a moment; publishing never goes by a kept
+// answer. A list that changed in that moment must not be replaced by one
+// built on what the page read before.
+func TestAddingLooksTheListUpAgainWhateverIsKept(t *testing.T) {
+	a, b := newPubRelay(t), newPubRelay(t)
+	srv, s := listSite(t, a, b)
+	s.Lists.Keep = time.Hour
+	sk := nostr.Generate()
+	pk := sk.Public()
+	old := relayListOf(sk, 1000, nostr.Tag{"r", "wss://x.example/"})
+	a.store.SaveEvent(old)
+	b.store.SaveEvent(old)
+	if code, got := getList(t, srv, pk); code != 200 || got["created_at"] != float64(1000) {
+		t.Fatalf("%d %v", code, got)
+	}
+	// the owner's client adds a relay meanwhile
+	changed := relayListOf(sk, 2000, nostr.Tag{"r", "wss://x.example/"}, nostr.Tag{"r", "wss://z.example/"})
+	a.store.SaveEvent(changed)
+	b.store.SaveEvent(changed)
+	if code, got := getList(t, srv, pk); code != 200 || got["created_at"] != float64(1000) {
+		t.Fatalf("the kept answer was not used, so this test shows nothing: %d %v", code, got)
+	}
+	stale := relaylist.Add(old, thisRelay, nostr.Now())
+	stale.Sign(sk)
+	if code, got := postList(t, srv, stale); code != 409 {
+		t.Fatalf("a list built on the kept, outdated one: %d %v", code, got)
+	}
+	for _, r := range []*pubRelay{a, b} {
+		if n := r.newest(pk); n.ID != changed.ID {
+			t.Fatalf("the changed list on %s was replaced", r.url)
+		}
+	}
+	// and what the page reads next is the changed list, with which adding works
+	code, got := getList(t, srv, pk)
+	if code != 200 || got["created_at"] != float64(2000) {
+		t.Fatalf("after the refusal the page still gets the outdated list: %d %v", code, got)
+	}
+	good := relaylist.Add(changed, thisRelay, nostr.Now())
+	good.Sign(sk)
+	if code, got := postList(t, srv, good); code != 200 {
+		t.Fatalf("adding to the current list: %d %v", code, got)
+	}
+	if n := a.newest(pk); len(n.Tags) != 3 || n.Tags[1][1] != "wss://z.example/" {
+		t.Fatalf("published tags = %v", n.Tags)
+	}
+}
