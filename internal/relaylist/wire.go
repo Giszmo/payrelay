@@ -248,28 +248,40 @@ func (f *Finder) query(ctx context.Context, own bool, u string, filter nostr.Fil
 
 // send publishes e to one relay and reports whether the relay said it
 // took it.
-func (f *Finder) send(ctx context.Context, own bool, u string, e nostr.Event) (took bool) {
+func (f *Finder) send(ctx context.Context, own bool, u string, e nostr.Event) bool {
+	took, _ := f.sendTo(ctx, own, u, e)
+	return took
+}
+
+// sendTo is send, and it tells apart the two ways of not hearing that a
+// relay took e: unsure is true when e went out and no answer came, so the
+// relay may hold it; false when it cannot (never connected, could not be
+// written to, or the relay said no).
+func (f *Finder) sendTo(ctx context.Context, own bool, u string, e nostr.Event) (took, unsure bool) {
+	wrote := false
 	defer func() {
 		if recover() != nil {
-			took = false
+			took, unsure = false, wrote
 		}
 	}()
 	conn, err := f.dial(ctx, own, u)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer conn.CloseNow()
 	msg, err := json.Marshal([]any{"EVENT", e})
 	if err != nil {
-		return false
+		return false, false
 	}
 	if err := conn.Write(ctx, ws.MessageText, msg); err != nil {
-		return false
+		// a write that failed half-way may have reached the relay whole
+		return false, true
 	}
+	wrote = true
 	for {
 		_, msg, err := conn.Read(ctx)
 		if err != nil {
-			return false
+			return false, true
 		}
 		var parts []json.RawMessage
 		var label, id string
@@ -280,6 +292,9 @@ func (f *Finder) send(ctx context.Context, own bool, u string, e nostr.Event) (t
 		if json.Unmarshal(parts[1], &id) != nil || id != e.ID.Hex() {
 			continue
 		}
-		return json.Unmarshal(parts[2], &ok) == nil && ok
+		if json.Unmarshal(parts[2], &ok) != nil {
+			return false, true // an answer nobody can read: it may have taken it
+		}
+		return ok, false
 	}
 }

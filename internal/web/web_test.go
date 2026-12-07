@@ -123,7 +123,8 @@ func TestNIP98Rejections(t *testing.T) {
 	sk := nostr.Generate()
 	u := srv.URL + "/api/account"
 	for name, edit := range map[string]func(*nostr.Event){
-		"old":          func(e *nostr.Event) { e.CreatedAt -= 120 },
+		"old":          func(e *nostr.Event) { e.CreatedAt -= 160 },
+		"from later":   func(e *nostr.Event) { e.CreatedAt += 70 },
 		"wrong kind":   func(e *nostr.Event) { e.Kind = 1 },
 		"wrong path":   func(e *nostr.Event) { e.Tags[0][1] = srv.URL + "/api/notify" },
 		"wrong method": func(e *nostr.Event) { e.Tags[1][1] = "PUT" },
@@ -131,6 +132,10 @@ func TestNIP98Rejections(t *testing.T) {
 		if code, _ := do(t, signed(t, sk, "GET", u, nil, edit)); code != 401 {
 			t.Errorf("%s: %d", name, code)
 		}
+	}
+	// signed two minutes ago: a remote signer's owner took that long to approve
+	if code, _ := do(t, signed(t, sk, "GET", u, nil, func(e *nostr.Event) { e.CreatedAt -= 120 })); code == 401 {
+		t.Errorf("signed two minutes ago: %d", code)
 	}
 	req, _ := http.NewRequest("GET", u, nil)
 	if code, _ := do(t, req); code != 401 {

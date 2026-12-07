@@ -2,11 +2,13 @@ package notify
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +24,11 @@ type tellEnv struct {
 	reach    bool
 	out      Outcome // what Send answers when it reaches the key
 	looks    int     // calls of Send
+	// after commit: what Send then does instead of sending
+	lost      bool   // every relay said no: NotSent
+	boom      bool   // it panics
+	commitErr error  // what commit said, last time
+	midway    func() // called between commit and the answer
 }
 
 func newTellEnv(t *testing.T) *tellEnv {
@@ -33,13 +40,25 @@ func newTellEnv(t *testing.T) *tellEnv {
 func (e *tellEnv) teller(path string) *Teller {
 	return &Teller{Path: path, Now: func() time.Time { return e.now },
 		Sponsors: func(pk nostr.PubKey) []nostr.PubKey { return e.sponsors[pk] },
-		Send: func(pk nostr.PubKey, sp []nostr.PubKey) Outcome {
+		Send: func(pk nostr.PubKey, sp []nostr.PubKey, commit func() error) Outcome {
 			e.looks++
 			if !e.reach {
 				return NotSent
 			}
 			if e.out != Sent {
 				return e.out
+			}
+			if e.commitErr = commit(); e.commitErr != nil {
+				return NotSent
+			}
+			if e.midway != nil {
+				e.midway()
+			}
+			if e.boom {
+				panic("boom")
+			}
+			if e.lost {
+				return NotSent
 			}
 			e.to = append(e.to, pk)
 			e.sent = append(e.sent, slices.Clone(sp))
@@ -215,13 +234,20 @@ func TestTellSendsAWrapUnlessTheKeySaidNone(t *testing.T) {
 	var wraps, local []nostr.Event
 	n := &Notifier{Path: filepath.Join(t.TempDir(), "prefs.json"), SK: sk, Fallback: []string{"wss://fallback.example"},
 		Local: func(e nostr.Event) { local = append(local, e) },
-		Publish: func(_ context.Context, r []string, e nostr.Event) int {
+		Publish: func(_ context.Context, r []string, e nostr.Event) (int, int) {
 			relays, wraps = r, append(wraps, e)
-			return 2
+			return 2, 1
 		}}
-	took, err := n.Tell(t.Context(), k, []string{"wss://inbox.example"}, "hello")
-	if err != nil || took != 2 {
-		t.Fatalf("Tell = %d, %v", took, err)
+	ready := 0
+	took, unsure, err := n.Tell(t.Context(), k, []string{"wss://inbox.example"}, "hello", func() error {
+		if len(wraps) != 0 {
+			t.Error("ready was called after the message left")
+		}
+		ready++
+		return nil
+	})
+	if err != nil || took != 2 || unsure != 1 || ready != 1 {
+		t.Fatalf("Tell = %d, %d, %v; ready called %d times", took, unsure, err, ready)
 	}
 	if !slices.Equal(relays, []string{"wss://fallback.example", "wss://inbox.example"}) {
 		t.Fatalf("relays = %v", relays)
@@ -235,8 +261,27 @@ func TestTellSendsAWrapUnlessTheKeySaidNone(t *testing.T) {
 	if err := n.Set(k, Pref{Method: "none"}); err != nil {
 		t.Fatal(err)
 	}
-	if took, err := n.Tell(t.Context(), k, nil, "hello"); took != 0 || err != nil || len(wraps) != 1 {
-		t.Fatalf("to a key that said none: %d, %v, %d wraps", took, err, len(wraps))
+	if took, unsure, err := n.Tell(t.Context(), k, nil, "hello", func() error { ready++; return nil }); took != 0 || unsure != 0 || err != nil || len(wraps) != 1 || ready != 1 {
+		t.Fatalf("to a key that said none: %d, %d, %v, %d wraps, ready called %d times", took, unsure, err, len(wraps), ready)
+	}
+	if !n.Refuses(k) || n.Refuses(key()) {
+		t.Fatalf("Refuses: the key that said none %v, a key that said nothing %v", n.Refuses(k), n.Refuses(key()))
+	}
+}
+
+// When ready says no, nothing leaves.
+func TestTellSendsNothingWhenReadyFails(t *testing.T) {
+	published := 0
+	var local []nostr.Event
+	n := &Notifier{SK: nostr.Generate(), Fallback: []string{"wss://fallback.example"},
+		Local:   func(e nostr.Event) { local = append(local, e) },
+		Publish: func(context.Context, []string, nostr.Event) (int, int) { published++; return 1, 0 }}
+	stop := errors.New("not written down")
+	if took, unsure, err := n.Tell(t.Context(), key(), nil, "hello", func() error { return stop }); took != 0 || unsure != 0 || !errors.Is(err, stop) {
+		t.Fatalf("Tell = %d, %d, %v", took, unsure, err)
+	}
+	if published != 0 || len(local) != 0 {
+		t.Fatalf("published %d times, kept %d copies", published, len(local))
 	}
 }
 
@@ -246,10 +291,10 @@ func TestTellKeepsNoCopyOfWhatNobodyTook(t *testing.T) {
 	var local []nostr.Event
 	n := &Notifier{SK: nostr.Generate(), Fallback: []string{"wss://fallback.example"},
 		Local:   func(e nostr.Event) { local = append(local, e) },
-		Publish: func(context.Context, []string, nostr.Event) int { return 0 }}
+		Publish: func(context.Context, []string, nostr.Event) (int, int) { return 0, 2 }}
 	for range 7 {
-		if took, err := n.Tell(t.Context(), key(), nil, "hello"); took != 0 || err != nil {
-			t.Fatalf("Tell = %d, %v", took, err)
+		if took, unsure, err := n.Tell(t.Context(), key(), nil, "hello", nil); took != 0 || unsure != 2 || err != nil {
+			t.Fatalf("Tell = %d, %d, %v", took, unsure, err)
 		}
 	}
 	if len(local) != 0 {
@@ -266,14 +311,14 @@ func TestTellGoesThroughPublishWhateverTheKeyChose(t *testing.T) {
 		var relays []string
 		var kinds []nostr.Kind
 		n := &Notifier{Path: filepath.Join(t.TempDir(), "prefs.json"), SK: nostr.Generate(), Fallback: []string{"wss://fallback.example"},
-			Publish: func(_ context.Context, r []string, e nostr.Event) int {
+			Publish: func(_ context.Context, r []string, e nostr.Event) (int, int) {
 				relays, kinds = r, append(kinds, e.Kind)
-				return 1
+				return 1, 0
 			}}
 		if err := n.Set(k, Pref{Method: method, Relays: []string{"wss://chosen.example"}}); err != nil {
 			t.Fatal(err)
 		}
-		took, err := n.Tell(t.Context(), k, []string{"wss://inbox.example"}, "hello")
+		took, _, err := n.Tell(t.Context(), k, []string{"wss://inbox.example"}, "hello", nil)
 		if err != nil || took != 1 || len(kinds) != 1 || kinds[0] != 1059 {
 			t.Fatalf("%s: Tell = %d, %v, kinds %v", method, took, err, kinds)
 		}
@@ -354,7 +399,7 @@ func TestTellerOutlivesAPanicInSend(t *testing.T) {
 	k, a := key(), key()
 	e.sponsors[k] = []nostr.PubKey{a}
 	send := e.t.Send
-	e.t.Send = func(nostr.PubKey, []nostr.PubKey) Outcome { panic("boom") }
+	e.t.Send = func(nostr.PubKey, []nostr.PubKey, func() error) Outcome { panic("boom") }
 	done := make(chan struct{})
 	logged := log.Writer()
 	log.SetOutput(io.Discard)
@@ -383,5 +428,119 @@ func TestTellerOutlivesAPanicInSend(t *testing.T) {
 	e.signIn(k)
 	if len(e.sent) != 1 {
 		t.Fatalf("sent %v, want one message a day after the panic", e.sent)
+	}
+}
+
+// The key is written down as told before the message leaves. So a relay
+// that stops while the message is on its way, having reached one relay or
+// none, does not send it again after the restart.
+func TestTellerDoesNotTellAgainAfterStoppingMidway(t *testing.T) {
+	e := newTellEnv(t)
+	k, a := key(), key()
+	e.sponsors[k] = []nostr.PubKey{a}
+	var onFile []byte
+	e.midway = func() { onFile, _ = os.ReadFile(e.t.Path) }
+	e.boom = true // the process ends here, as far as this Teller goes
+	func() {
+		defer func() { recover() }()
+		e.signIn(k)
+	}()
+	if !strings.Contains(string(onFile), k.Hex()) || !strings.Contains(string(onFile), a.Hex()) {
+		t.Fatalf("on file while the message was on its way: %s", onFile)
+	}
+	e.boom, e.midway = false, nil
+	e.t = e.teller(e.t.Path) // the restart
+	if err := e.t.Load(); err != nil {
+		t.Fatal(err)
+	}
+	e.signIn(k)
+	e.now = e.now.Add(400 * day)
+	e.signIn(k)
+	if len(e.sent) != 0 {
+		t.Fatalf("told again after the restart: %v", e.sent)
+	}
+}
+
+// A message that reached nobody for sure (every relay said no) is taken off
+// the record again, in memory and on file, and tried a day later.
+func TestTellerTakesBackWhatReachedNobody(t *testing.T) {
+	e := newTellEnv(t)
+	k, a := key(), key()
+	e.sponsors[k] = []nostr.PubKey{a}
+	e.lost = true
+	e.signIn(k)
+	if b, _ := os.ReadFile(e.t.Path); string(b) != "{}" {
+		t.Fatalf("on file after a message that reached nobody: %s", b)
+	}
+	e.lost = false
+	e.signIn(k)
+	if len(e.sent) != 0 {
+		t.Fatalf("tried again at once: %v", e.sent)
+	}
+	e.now = e.now.Add(25 * time.Hour)
+	e.signIn(k)
+	e.signIn(k)
+	if len(e.sent) != 1 || e.t.Told() != 1 {
+		t.Fatalf("sent %v, Told %d; want one message a day later", e.sent, e.t.Told())
+	}
+	// and what the key was told before stays: a second sponsor's message
+	// that reaches nobody takes only itself back
+	b := key()
+	e.sponsors[k] = []nostr.PubKey{a, b}
+	e.now = e.now.Add(31 * day)
+	e.lost = true
+	e.signIn(k)
+	e.lost = false
+	e.t = e.teller(e.t.Path)
+	if err := e.t.Load(); err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(2 * day)
+	e.signIn(k)
+	if len(e.sent) != 2 || !slices.Equal(e.sent[1], []nostr.PubKey{b}) {
+		t.Fatalf("sent %v, want a second message about the second sponsor only", e.sent)
+	}
+}
+
+// When the record cannot be written, nothing is sent: unsaved, the message
+// would go out again after a restart.
+func TestTellerSendsNothingItCannotWriteDown(t *testing.T) {
+	logged := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(logged)
+	e := newTellEnv(t)
+	k, a := key(), key()
+	e.sponsors[k] = []nostr.PubKey{a}
+	good := e.t.Path
+	e.t.Path = filepath.Join(filepath.Dir(good), "gone", "told.json")
+	e.signIn(k)
+	if len(e.sent) != 0 || e.commitErr == nil || e.t.Told() != 0 {
+		t.Fatalf("sent %v with the record unwritable (commit said %v)", e.sent, e.commitErr)
+	}
+	// and the key is not taken for told in memory either
+	e.t.Path = good
+	e.now = e.now.Add(25 * time.Hour)
+	e.signIn(k)
+	if len(e.sent) != 1 {
+		t.Fatalf("sent %v, want the message once the record can be written", e.sent)
+	}
+}
+
+// After a panic on the way nobody knows whether the message left: the key
+// stays told.
+func TestTellerKeepsToldAfterAPanicOnTheWay(t *testing.T) {
+	e := newTellEnv(t)
+	k, a := key(), key()
+	e.sponsors[k] = []nostr.PubKey{a}
+	e.boom = true
+	func() {
+		defer func() { recover() }()
+		e.signIn(k)
+	}()
+	e.boom = false
+	e.now = e.now.Add(400 * day)
+	e.signIn(k)
+	if len(e.sent) != 0 {
+		t.Fatalf("told again after a panic on the way: %v", e.sent)
 	}
 }

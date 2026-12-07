@@ -434,15 +434,17 @@ func main() {
 				// teller writes to sponsored keys; nil when that is off
 				var teller *notify.Teller
 				if finder != nil && *tellEvery > 0 {
-					nt.Publish = func(ctx context.Context, relays []string, e nostr.Event) int {
-						return len(finder.Send(ctx, relays, e, 8))
+					nt.Publish = func(ctx context.Context, relays []string, e nostr.Event) (int, int) {
+						took, unsure := finder.Send(ctx, relays, e, 8)
+						return len(took), unsure
 					}
 					note := &sponsorNote{Relay: *relayName, Address: finder.Relay, Every: *tellEvery,
 						Home: "http" + strings.TrimPrefix(strings.TrimSuffix(nostr.NormalizeURL(*relayURL), "/"), "ws"),
 						Find: finder.Find, Tell: nt.Tell,
 						Room: func(pk nostr.PubKey) int64 { _, room := ledger.SponsorsOf(pk); return room }}
 					teller = &notify.Teller{Path: *toldPath, Every: *tellEvery, PerHour: *tellPerHour,
-						Skip:     ledger.Paid, // it knows the relay
+						// a key that paid knows the relay, and one that wants no messages gets none
+						Skip:     func(pk nostr.PubKey) bool { return ledger.Paid(pk) || nt.Refuses(pk) },
 						Sponsors: func(pk nostr.PubKey) []nostr.PubKey { sp, _ := ledger.SponsorsOf(pk); return sp },
 						Send:     note.send}
 					if err := teller.Load(); err != nil {

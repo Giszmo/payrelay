@@ -99,38 +99,51 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 	sk := nostr.Generate()
 	k, a, b := nostr.GetPublicKey(sk), nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
 	list := nostr.Event{Kind: 10002, Tags: nostr.Tags{{"r", "wss://in.example/", "read"}, {"r", "wss://out.example/", "write"}, {"r", "wss://both.example/"}}}
+	stop := errors.New("x")
 	for name, c := range map[string]struct {
-		found relaylist.Found
-		room  int64
-		took  int
-		err   error
-		want  notify.Outcome
-		told  bool // Tell was called
+		found  relaylist.Found
+		room   int64
+		took   int
+		unsure int
+		err    error
+		want   notify.Outcome
+		told   bool // Tell was called
 	}{
-		"a list without the relay":         {relaylist.Found{List: &list, Looked: true}, 50_000, 2, nil, notify.Sent, true},
-		"no list at all":                   {relaylist.Found{Looked: true}, 50_000, 1, nil, notify.Sent, true},
-		"the list names the relay":         {relaylist.Found{List: &list, Looked: true, Listed: true}, 50_000, 2, nil, notify.NoNeed, false},
-		"the lookup relays did not answer": {relaylist.Found{}, 50_000, 2, nil, notify.NotSent, false},
-		"an old list, lookup failed":       {relaylist.Found{List: &list, Listed: true}, 50_000, 2, nil, notify.NotSent, false},
-		"less than a sat of room":          {relaylist.Found{List: &list, Looked: true}, 999, 2, nil, notify.NotSent, false},
-		"no relay took it":                 {relaylist.Found{List: &list, Looked: true}, 50_000, 0, nil, notify.NotSent, true},
-		"sending failed":                   {relaylist.Found{List: &list, Looked: true}, 50_000, 0, errors.New("x"), notify.NotSent, true},
+		"a list without the relay":         {relaylist.Found{List: &list, Looked: true}, 50_000, 2, 0, nil, notify.Sent, true},
+		"no list at all":                   {relaylist.Found{Looked: true}, 50_000, 1, 0, nil, notify.Sent, true},
+		"the list names the relay":         {relaylist.Found{List: &list, Looked: true, Listed: true}, 50_000, 2, 0, nil, notify.NoNeed, false},
+		"the lookup relays did not answer": {relaylist.Found{}, 50_000, 2, 0, nil, notify.NotSent, false},
+		"an old list, lookup failed":       {relaylist.Found{List: &list, Listed: true}, 50_000, 2, 0, nil, notify.NotSent, false},
+		"less than a sat of room":          {relaylist.Found{List: &list, Looked: true}, 999, 2, 0, nil, notify.NotSent, false},
+		"every relay said no":              {relaylist.Found{List: &list, Looked: true}, 50_000, 0, 0, nil, notify.NotSent, true},
+		"sent, and no relay answered":      {relaylist.Found{List: &list, Looked: true}, 50_000, 0, 1, nil, notify.Sent, true},
+		"sending failed":                   {relaylist.Found{List: &list, Looked: true}, 50_000, 0, 0, stop, notify.NotSent, true},
 	} {
 		var inbox []string
 		var text string
-		told := false
+		told, commits := false, 0
 		n := &sponsorNote{Relay: "Mammut", Address: "wss://mammut.example/", Every: 30 * 24 * time.Hour,
 			Find: func(context.Context, nostr.PubKey) relaylist.Found { return c.found },
 			Room: func(nostr.PubKey) int64 { return c.room },
-			Tell: func(_ context.Context, pk nostr.PubKey, in []string, tx string) (int, error) {
+			Tell: func(_ context.Context, pk nostr.PubKey, in []string, tx string, ready func() error) (int, int, error) {
 				if pk != k {
 					t.Errorf("%s: told %s", name, pk.Hex())
 				}
 				told, inbox, text = true, in, tx
-				return c.took, c.err
+				if c.err != nil {
+					return 0, 0, c.err
+				}
+				if err := ready(); err != nil {
+					return 0, 0, err
+				}
+				return c.took, c.unsure, nil
 			}}
-		if got := n.send(k, []nostr.PubKey{a, b}); got != c.want || told != c.told {
+		if got := n.send(k, []nostr.PubKey{a, b}, func() error { commits++; return nil }); got != c.want || told != c.told {
 			t.Errorf("%s: outcome %d (Tell called: %v), want %d (%v)", name, got, told, c.want, c.told)
+		}
+		// whatever left was written down first, once; nothing is written down for a key that gets nothing
+		if wantCommits := map[bool]int{true: 1}[c.told && c.err == nil]; commits != wantCommits {
+			t.Errorf("%s: commit called %d times, want %d", name, commits, wantCommits)
 		}
 		if c.want == notify.Sent {
 			if !strings.HasPrefix(text, "nostr:"+nip19.EncodeNpub(a)+" and nostr:"+nip19.EncodeNpub(b)+" follow you") {
@@ -141,7 +154,21 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 			}
 		}
 	}
-	if (&sponsorNote{}).send(k, nil) != notify.NotSent {
+	// a record that cannot be written: nothing is sent
+	n := &sponsorNote{Relay: "Mammut", Address: "wss://mammut.example/", Every: time.Hour,
+		Find: func(context.Context, nostr.PubKey) relaylist.Found { return relaylist.Found{Looked: true} },
+		Room: func(nostr.PubKey) int64 { return 50_000 },
+		Tell: func(_ context.Context, _ nostr.PubKey, _ []string, _ string, ready func() error) (int, int, error) {
+			if err := ready(); err != nil {
+				return 0, 0, err
+			}
+			t.Error("sent although the record could not be written")
+			return 1, 0, nil
+		}}
+	if n.send(k, []nostr.PubKey{a}, func() error { return stop }) != notify.NotSent {
+		t.Error("Sent although the record could not be written")
+	}
+	if (&sponsorNote{}).send(k, nil, nil) != notify.NotSent {
 		t.Error("a note about no sponsor")
 	}
 }

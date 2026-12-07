@@ -78,7 +78,9 @@ type Notifier struct {
 	// names, and it returns how many took it. Those relays are whatever a
 	// stranger wrote into a list, so they want more care than the ones
 	// members name.
-	Publish func(ctx context.Context, relays []string, e nostr.Event) int
+	// Besides those that took it, it returns how many may hold it without
+	// having said so.
+	Publish func(ctx context.Context, relays []string, e nostr.Event) (took, unsure int)
 
 	mu    sync.Mutex
 	prefs map[string]Pref
@@ -149,21 +151,30 @@ func (n *Notifier) Greet(pk nostr.PubKey, subject, text string) bool {
 	return n.send(pk, p, subject, text)
 }
 
+// Refuses reports whether pk chose not to be notified at all.
+func (n *Notifier) Refuses(pk nostr.PubKey) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	p, chose := n.prefs[pk.Hex()]
+	return chose && p.Method == "none"
+}
+
 // Tell sends text as a NIP-17 DM to a key that is no member, and waits for
-// it: it reports how many relays besides this one took the message. inbox
-// are relays the key reads on, used besides its DM relays. A key that chose
-// not to be notified ("none") hears nothing (0, nil); any other choice of
-// its own counts only for the relays it named, and the message stays a
-// NIP-17 DM, sent through Publish when that is set. A copy is kept here
-// only once another relay took it: a message nobody outside took is tried
-// again another day, and the copies must not pile up meanwhile.
-func (n *Notifier) Tell(ctx context.Context, pk nostr.PubKey, inbox []string, text string) (int, error) {
+// it. It reports how many relays besides this one took the message, and how
+// many more may hold it without having said so. inbox are relays the key
+// reads on, used besides its DM relays. A key that chose not to be notified
+// ("none") hears nothing (0, 0, nil); any other choice of its own counts
+// only for the relays it named, and the message stays a NIP-17 DM, sent
+// through Publish when that is set. A copy is kept here only once another
+// relay took it. ready, when set, is called once everything is prepared and
+// right before the message leaves: an error from it calls the sending off.
+func (n *Notifier) Tell(ctx context.Context, pk nostr.PubKey, inbox []string, text string, ready func() error) (took, unsure int, err error) {
+	if n.Refuses(pk) {
+		return 0, 0, nil
+	}
 	n.mu.Lock()
 	p := n.prefs[pk.Hex()]
 	n.mu.Unlock()
-	if p.Method == "none" {
-		return 0, nil
-	}
 	pool := nostr.NewPool()
 	defer pool.Close("done")
 	// the lookup gets a part of the time, so that a relay that never
@@ -177,22 +188,28 @@ func (n *Notifier) Tell(ctx context.Context, pk nostr.PubKey, inbox []string, te
 	relays = append(append(slices.Clone(relays), inbox...), p.Relays...)
 	_, wrap, err := nip17.PrepareMessage(ctx, text, nil, keyer.NewPlainKeySigner(n.SK), pk, nil)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	took := 0
+	if ready != nil {
+		if err := ready(); err != nil {
+			return 0, 0, err
+		}
+	}
 	if n.Publish != nil {
-		took = n.Publish(ctx, relays, wrap)
+		took, unsure = n.Publish(ctx, relays, wrap)
 	} else {
 		for res := range pool.PublishMany(ctx, relays, wrap) {
 			if res.Error == nil {
 				took++
+			} else {
+				unsure++ // this client does not say why: the relay may hold it
 			}
 		}
 	}
 	if took > 0 && n.Local != nil {
 		n.Local(wrap)
 	}
-	return took, nil
+	return took, unsure, nil
 }
 
 func (n *Notifier) send(pk nostr.PubKey, p Pref, subject, text string) bool {

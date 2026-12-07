@@ -831,11 +831,12 @@ func TestSendReachesWhatAListNames(t *testing.T) {
 	e.Sign(sk)
 	f := finder()
 	f.Relay = c.url
-	took := f.Send(context.Background(), []string{a.url, a.url + "/", refuses.url, "ws://127.0.0.1:1", c.url, "not a url", b.url}, e, 4)
+	took, unsure := f.Send(context.Background(), []string{a.url, a.url + "/", refuses.url, "ws://127.0.0.1:1", c.url, "not a url", b.url}, e, 4)
 	want := []string{a.url, b.url}
 	slices.Sort(want)
-	if !slices.Equal(took, want) {
-		t.Fatalf("took %v, want %v", took, want)
+	// a relay that said no and one that is not there cannot hold the event
+	if !slices.Equal(took, want) || unsure != 0 {
+		t.Fatalf("took %v and %d unsure, want %v and none", took, unsure, want)
 	}
 	has := func(r *outsideRelay) bool {
 		for range r.store.QueryEvents(nostr.Filter{IDs: []nostr.ID{e.ID}}, 1) {
@@ -849,13 +850,64 @@ func TestSendReachesWhatAListNames(t *testing.T) {
 	// no more than asked for: of three good relays two are sent to
 	e2 := nostr.Event{Kind: 1059, CreatedAt: nostr.Now(), Content: "y"}
 	e2.Sign(sk)
-	if took := finder().Send(context.Background(), []string{a.url, b.url, c.url}, e2, 2); len(took) != 2 {
+	if took, _ := finder().Send(context.Background(), []string{a.url, b.url, c.url}, e2, 2); len(took) != 2 {
 		t.Fatalf("with most 2 took %v", took)
 	}
 	// and outside of tests only at public wss addresses
 	strict := &Finder{Relay: mammut, Wait: time.Second}
-	if took := strict.Send(context.Background(), []string{a.url, "wss://127.0.0.1:1", "wss://localhost/", "wss://10.0.0.1/"}, e2, 8); len(took) != 0 {
-		t.Fatalf("a finder that is not private took %v", took)
+	if took, unsure := strict.Send(context.Background(), []string{a.url, "wss://127.0.0.1:1", "wss://localhost/", "wss://10.0.0.1/"}, e2, 8); len(took) != 0 || unsure != 0 {
+		t.Fatalf("a finder that is not private took %v, %d unsure", took, unsure)
+	}
+}
+
+// A relay that was sent the event and then says nothing, hangs up, or
+// answers something nobody can read may hold it: it counts as unsure, not
+// as one that did not take it.
+func TestSendCountsRelaysThatDidNotAnswerAsUnsure(t *testing.T) {
+	e := nostr.Event{Kind: 1059, CreatedAt: nostr.Now()}
+	e.Sign(nostr.Generate())
+	raw := func(answer func(c *ws.Conn, r *http.Request)) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := ws.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			if _, _, err := c.Read(r.Context()); err != nil {
+				return
+			}
+			answer(c, r)
+		}))
+		t.Cleanup(srv.Close)
+		return "ws" + strings.TrimPrefix(srv.URL, "http")
+	}
+	silent := raw(func(c *ws.Conn, r *http.Request) { <-r.Context().Done() })
+	hangsUp := raw(func(c *ws.Conn, r *http.Request) {})
+	garbled := raw(func(c *ws.Conn, r *http.Request) {
+		c.Write(r.Context(), ws.MessageText, []byte(`["OK","`+e.ID.Hex()+`","yes"]`))
+		<-r.Context().Done()
+	})
+	saysNo := raw(func(c *ws.Conn, r *http.Request) {
+		c.Write(r.Context(), ws.MessageText, []byte(`["OK","`+e.ID.Hex()+`",false,"blocked: no"]`))
+	})
+	saysYes := raw(func(c *ws.Conn, r *http.Request) {
+		c.Write(r.Context(), ws.MessageText, []byte(`["NOTICE","hello"]`))
+		c.Write(r.Context(), ws.MessageText, []byte(`["OK","`+strings.Repeat("0", 64)+`",true,""]`)) // about another event
+		c.Write(r.Context(), ws.MessageText, []byte(`["OK","`+e.ID.Hex()+`",true,""]`))
+	})
+	f := finder()
+	f.Wait = 300 * time.Millisecond
+	for name, c := range map[string]struct {
+		url    string
+		took   int
+		unsure int
+	}{
+		"says nothing": {silent, 0, 1}, "hangs up": {hangsUp, 0, 1}, "answers nonsense": {garbled, 0, 1},
+		"says no": {saysNo, 0, 0}, "says yes": {saysYes, 1, 0}, "is not there": {"ws://127.0.0.1:1", 0, 0},
+	} {
+		if took, unsure := f.Send(context.Background(), []string{c.url}, e, 8); len(took) != c.took || unsure != c.unsure {
+			t.Errorf("a relay that %s: took %d, unsure %d; want %d, %d", name, len(took), unsure, c.took, c.unsure)
+		}
 	}
 }
 
@@ -886,8 +938,8 @@ func TestSendConnectsToNothingOnThisMachine(t *testing.T) {
 	}
 	e := nostr.Event{Kind: 1059, CreatedAt: nostr.Now()}
 	e.Sign(nostr.Generate())
-	if took := strict.Send(context.Background(), []string{"wss://" + name + "/"}, e, 8); len(took) != 0 {
-		t.Fatalf("took %v", took)
+	if took, unsure := strict.Send(context.Background(), []string{"wss://" + name + "/"}, e, 8); len(took) != 0 || unsure != 0 {
+		t.Fatalf("took %v, %d unsure", took, unsure)
 	}
 	time.Sleep(50 * time.Millisecond)
 	if n := conns.Load(); n != 0 {

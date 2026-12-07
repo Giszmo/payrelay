@@ -123,6 +123,7 @@ textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; bac
       <div><input id="rsUrl" type="text" placeholder="bunker://…" autocomplete="off" spellcheck="false"></div>
       <button class="plain" id="rsGo" type="button">Connect</button>
     </div>
+    <button class="plain" id="rsShow" type="button" hidden>Or show a link and QR code for a signer app</button>
     <div id="rsOffer" hidden>
       <h3>Or let your signer connect to this page</h3>
       <p>On the phone that holds your signer app, <a id="rsLink" href="#">open this link</a>. From another device, scan the code with the signer app or <a href="#" id="rsCopy">copy the address</a> into it.</p>
@@ -358,7 +359,7 @@ async function addHere() {
   }
   if (!signer()) {
     sayHere('To sign, this page needs your browser extension or your remote signer. Connect one below, then press the button again.');
-    openSigner($('here'));
+    openSigner($('here'), false);
     return;
   }
   $('hereBtn').disabled = true;
@@ -421,12 +422,14 @@ const signer = () => remote || window.nostr || null;
 // authed sends a request signed for this page (NIP-98). A signer that does
 // not sign, which with a remote one includes nobody approving in time, gives
 // an answer that is not ok, with the reason as its error.
-async function authed(method, path, body) {
+async function authed(method, path, body, must) {
   const tags = [['u', location.origin + path], ['method', method]];
   if (body) tags.push(['payload', await sha256hex(body)]);
   let ev;
   try { ev = await signer().signEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), tags, content: '' }); }
   catch { return [{ ok: false }, { error: 'Your signer did not sign the request, so nothing was sent.' }]; }
+  // the account on the page is one key's: a signer that now holds another one must not change it, nor another account in its place
+  if (must && ev.pubkey !== must) return [{ ok: false }, { error: 'Your signer holds another key than the account shown here, so nothing was sent. Sign in again.' }];
   const r = await fetch(path, { method, body, headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(ev)), 'Content-Type': 'application/json' } });
   return [r, await r.json()];
 }
@@ -436,11 +439,14 @@ function sayRS(text, cls) { $('rsState').textContent = text; $('rsState').classN
 // openSigner shows the box that connects a remote signer, below el, and
 // loads what it needs: the code for it is only fetched for those who ask.
 let signerLib = null, offering = null;
-function openSigner(el) {
+function openSigner(el, link) {
   if (remote) return;
   el.after($('rs'));
   $('rs').hidden = false;
-  offer();
+  // the link needs the signer's code and a connection to the relays that carry
+  // it: both only for a visitor who asked for one
+  if (link) offer();
+  else $('rsShow').hidden = !SIGNER_RELAYS.length || !$('rsOffer').hidden || !!offering;
 }
 
 // loadSigner fetches the remote signer's code once; null if that failed.
@@ -465,21 +471,23 @@ function approve(url) {
 // and go nowhere else; the code is drawn here too.
 async function offer() {
   if (remote || offering) return;
+  $('rsShow').hidden = true;
   const stop = offering = new AbortController();
   const timer = setTimeout(() => stop.abort(), 10 * 60 * 1000);
   try {
     const lib = await loadSigner();
     if (!lib || !SIGNER_RELAYS.length) return;
-    const o = lib.offer({ relays: SIGNER_RELAYS, name: NAME, url: location.origin, perms: ['get_public_key', 'sign_event:27235', 'sign_event:10002'], onauth: approve, signal: stop.signal });
+    // no leave asked for relay lists (kind 10002): a signer should ask its owner each time one is to be replaced
+    const o = lib.offer({ relays: SIGNER_RELAYS, name: NAME, url: location.origin, perms: ['get_public_key', 'sign_event:27235'], onauth: approve, signal: stop.signal });
     $('rsLink').href = o.uri;
     $('rsUri').textContent = o.uri;
     $('rsQR').innerHTML = lib.qr(o.uri);
     $('rsOffer').hidden = false;
     await connected(await o.wait());
   } catch {
-    if (!remote && !stop.signal.aborted) sayRS('The relays that carry the link could not be reached. Close this box and open it again, or paste a bunker:// address.', 'err');
-    else if (!remote && offering === stop) sayRS('The link was open for ten minutes and has run out. Press "Connect a remote signer" again for a new one.');
-    if (!remote) $('rsOffer').hidden = true;
+    if (!remote && !stop.signal.aborted) sayRS('The relays that carry the link could not be reached. Paste a bunker:// address, or ask for the link again in a moment.', 'err');
+    else if (!remote && offering === stop) sayRS('The link was open for ten minutes and has run out. Ask for a new one below.');
+    if (!remote) { $('rsOffer').hidden = true; $('rsShow').hidden = !SIGNER_RELAYS.length; }
   } finally {
     clearTimeout(timer);
     if (offering === stop) offering = null;
@@ -490,6 +498,7 @@ async function offer() {
 // Such an address may hold a secret, so the field is emptied afterwards.
 async function connectBunker() {
   const url = $('rsUrl').value.trim();
+  if (remote) { $('rsUrl').value = ''; sayRS('A signer is connected already. Disconnect it first to connect another one.'); return; }
   if (!url.startsWith('bunker://')) { sayRS('That is not a bunker:// address. Your signer shows one under a name like "bunker" or "connect".', 'err'); return; }
   $('rsGo').disabled = true;
   sayRS('Connecting. Your signer may ask you to approve this page.');
@@ -509,13 +518,26 @@ async function connected(s) {
   if (offering) offering.abort();
   $('rsUrl').value = '';
   $('rsOffer').hidden = true;
+  $('rsShow').hidden = true;
   $('rsOpen').hidden = true;
   $('rsOff').hidden = false;
   $('usekey').textContent = 'Use my signer';
   $('usekey').hidden = false;
   if (!$('key').value) $('key').value = npub(pk);
   sayRS('Connected to the signer of ' + npub(pk) + '. This page now asks it where it would ask a browser extension.', 'ok');
+  // an account shown from before was signed for by whatever signed then
+  if (acctKey && acctKey !== pk) signOut('The signer changed. Sign in again to see its account.');
   did('signer-connected');
+}
+
+// signOut takes the account off the page: what signs now is not, or may not
+// be, the key it belongs to.
+let acctKey = null;
+function signOut(text) {
+  acctKey = null;
+  $('acct').hidden = true;
+  $('signin').hidden = false;
+  $('acctHint').textContent = text;
 }
 
 function disconnect() {
@@ -528,22 +550,20 @@ function disconnect() {
   $('usekey').textContent = 'Use my extension';
   $('usekey').hidden = !window.nostr;
   sayRS('');
-  if (!window.nostr) { // nothing is left that could sign for the account shown
-    $('acct').hidden = true;
-    $('signin').hidden = false;
-    $('acctHint').textContent = 'Signed out: the signer is disconnected.';
-  }
+  // the account shown was the signer's; an extension that is left may hold another key
+  if (acctKey || !window.nostr) signOut('Signed out: the signer is disconnected.' + (window.nostr ? ' Sign in again to use your extension.' : ''));
 }
 
 async function signin() {
   if (!signer()) {
     $('acctHint').textContent = 'No signer found. Install a browser extension (Alby, nos2x, Keys.band…) and reload, or connect a remote signer such as Amber below.';
-    openSigner($('rsOpen'));
+    openSigner($('rsOpen'), false);
     return;
   }
   if (remote) $('acctHint').textContent = 'Waiting for your signer. It may ask you to approve.';
   const [r, a] = await authed('GET', '/api/account');
   if (!r.ok) { $('acctHint').textContent = a.error; return; }
+  acctKey = a.pubkey;
   $('acctHint').textContent = 'Signed in as ' + npub(a.pubkey) + '.';
   $('acct').hidden = false;
   $('signin').hidden = true;
@@ -590,7 +610,7 @@ async function savePublic() {
     return;
   }
   const body = JSON.stringify({ kinds: parts.map(Number), day_sats: Number($('publicSats').value) || 0 });
-  const [r, j] = await authed('PUT', '/api/public-reads', body);
+  const [r, j] = await authed('PUT', '/api/public-reads', body, acctKey);
   if (r.ok) return showPublic(j, true);
   $('publicState').textContent = j.error;
   $('publicState').className = 'err';
@@ -599,7 +619,7 @@ async function savePublic() {
 async function saveNotify() {
   const method = document.querySelector('input[name=m]:checked')?.value || 'none';
   const body = JSON.stringify({ method, email: method === 'email' ? $('email').value.trim() : '' });
-  const [r, j] = await authed('PUT', '/api/notify', body);
+  const [r, j] = await authed('PUT', '/api/notify', body, acctKey);
   $('notifyState').textContent = r.ok ? 'Saved.' : j.error;
   $('notifyState').className = r.ok ? 'ok' : 'err';
 }
@@ -626,7 +646,8 @@ copier($('copyRelay'), $('relayAddr'), 'Copy address', 'copied-relay');
 copier($('copyNote'), $('note'), 'Copy the note', 'copied-note');
 if ($('listBtn')) { $('listBtn').onclick = checkList; $('hereBtn').onclick = addHere; }
 $('usekey').onclick = async () => { $('key').value = npub(await signer().getPublicKey()); };
-$('rsOpen').onclick = () => openSigner($('rsOpen'));
+$('rsOpen').onclick = () => openSigner($('rsOpen'), true);
+$('rsShow').onclick = offer;
 $('rsGo').onclick = connectBunker;
 $('rsOff').onclick = disconnect;
 $('rsCopy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('rsUri').textContent); };

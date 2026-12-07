@@ -34,8 +34,13 @@ type Teller struct {
 	// look: it is asked on every sign-in, so it has to be quick.
 	Skip func(pk nostr.PubKey) bool
 	// Send writes to pk about sponsors it was not told of yet, three at
-	// most, and says what came of it.
-	Send func(pk nostr.PubKey, sponsors []nostr.PubKey) Outcome
+	// most, and says what came of it. Right before the message leaves it
+	// has to call commit, which writes down that pk was told, and it must
+	// not send when commit fails: so a relay that stops in the middle, or a
+	// file that cannot be written, never leads to a second message. A Send
+	// that comes back with anything but Sent after commit takes that back:
+	// it knows that the message reached nobody.
+	Send func(pk nostr.PubKey, sponsors []nostr.PubKey, commit func() error) Outcome
 
 	sent int64 // messages since the start
 
@@ -52,10 +57,12 @@ type Teller struct {
 type Outcome int
 
 const (
-	// NotSent: the key could not be reached or looked up just now. It is
-	// tried again a day later at the earliest.
+	// NotSent: the key could not be looked up just now, or the message
+	// reached no relay for sure. It is tried again a day later at the
+	// earliest.
 	NotSent Outcome = iota
-	// Sent: the message went out. The key counts as told of these sponsors.
+	// Sent: the message went out, or may have: a relay that was sent it
+	// and did not answer counts. The key is told of these sponsors.
 	Sent
 	// NoNeed: the key needs no message as things are (its relay list names
 	// the relay). It is not looked at again for as long as Every.
@@ -178,53 +185,100 @@ func (t *Teller) signedIn(pk nostr.PubKey) func() {
 	}
 	t.busy[pk] = true
 	return func() {
-		out := NotSent
-		defer func() { // also when Send panics: the key is not left busy for good
-			if out != Sent {
-				t.mu.Lock()
-				delete(t.busy, pk)
-				if t.later == nil || len(t.later) > 100_000 {
-					t.later = map[nostr.PubKey]time.Time{}
-				}
-				wait := 24 * time.Hour
-				if out == NoNeed {
-					wait = t.every()
-				}
-				t.later[pk] = t.now().Add(wait)
-				t.mu.Unlock()
+		out, done := NotSent, false
+		var before *told // the key's record as it was, once commit changed it
+		committed := false
+		commit := func() error {
+			if committed {
+				return nil
 			}
+			err := t.change(func() {
+				rec := t.told[pk.Hex()]
+				if rec == nil {
+					rec = &told{}
+					t.told[pk.Hex()] = rec
+				}
+				before = &told{At: rec.At, Of: slices.Clone(rec.Of)}
+				rec.At = t.now().Unix()
+				for _, sp := range fresh {
+					rec.Of = append(rec.Of, sp.Hex())
+				}
+			}, func() { t.restore(pk, before) })
+			if err != nil {
+				return fmt.Errorf("saving %s: %w", t.Path, err)
+			}
+			committed = true
+			return nil
+		}
+		defer func() {
+			// Send came back and says the message reached nobody: the key
+			// is not told. After a panic nobody knows, and it stays told.
+			if committed && done && out != Sent {
+				if err := t.change(func() { t.restore(pk, before) }, nil); err != nil {
+					log.Printf("tell: saving %s: %v", t.Path, err) // told stays on file: no second message after a restart
+				}
+			}
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			delete(t.busy, pk)
+			if out == Sent {
+				t.sent++
+				return
+			}
+			if t.later == nil || len(t.later) > 100_000 {
+				t.later = map[nostr.PubKey]time.Time{}
+			}
+			wait := 24 * time.Hour
+			if out == NoNeed {
+				wait = t.every()
+			}
+			t.later[pk] = t.now().Add(wait)
 		}()
-		out = t.Send(pk, fresh)
-		if out != Sent {
-			return
+		res := t.Send(pk, fresh, commit)
+		if res == Sent && !committed {
+			// a Send that did not write it down first: do it now, late
+			if err := commit(); err != nil {
+				log.Printf("tell: %v", err)
+			}
 		}
-		t.saveMu.Lock() // taken before the record changes, so files are written in that order
-		defer t.saveMu.Unlock()
-		t.mu.Lock()
-		delete(t.busy, pk)
-		t.sent++
-		rec := t.told[pk.Hex()]
-		if rec == nil {
-			rec = &told{}
-			t.told[pk.Hex()] = rec
-		}
-		rec.At = t.now().Unix()
-		for _, sp := range fresh {
-			rec.Of = append(rec.Of, sp.Hex())
-		}
-		var b []byte
-		var err error
-		if t.Path != "" {
-			b, err = json.Marshal(t.told)
-		}
-		t.mu.Unlock()
-		// written without the lock sign-ins wait for: syncing a file takes its time
-		if t.Path != "" && err == nil {
-			err = billing.WriteAtomic(t.Path, b)
-		}
-		if err != nil {
-			// the message is out; unsaved, a restart could send it again
-			log.Printf("tell: saving %s: %v", t.Path, err)
-		}
+		out, done = res, true
 	}
+}
+
+// change applies f to what was told and writes that to Path. When the
+// write fails it applies undo, if there is one, and returns the error. The
+// file is written without the lock that sign-ins wait for.
+func (t *Teller) change(f, undo func()) error {
+	t.saveMu.Lock() // one writer at a time, in the order of their changes
+	defer t.saveMu.Unlock()
+	t.mu.Lock()
+	f()
+	var b []byte
+	var err error
+	if t.Path != "" {
+		b, err = json.Marshal(t.told)
+	}
+	t.mu.Unlock()
+	if err == nil && t.Path != "" {
+		err = billing.WriteAtomic(t.Path, b)
+	}
+	if err != nil && undo != nil {
+		t.mu.Lock()
+		undo()
+		t.mu.Unlock()
+	}
+	return err
+}
+
+// restore puts pk's record back to what it was before a commit. The caller
+// holds the lock.
+func (t *Teller) restore(pk nostr.PubKey, before *told) {
+	if before == nil {
+		return
+	}
+	if before.At == 0 && len(before.Of) == 0 {
+		delete(t.told, pk.Hex())
+		return
+	}
+	t.told[pk.Hex()] = before
 }

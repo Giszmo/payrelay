@@ -424,10 +424,11 @@ func Reads(e nostr.Event) []string {
 }
 
 // Send publishes e to relays that somebody's list names, the first most of
-// them, and returns those that said they took it. Like every relay a list
-// names, they are only connected to at public addresses, and this relay
-// itself is left out.
-func (f *Finder) Send(ctx context.Context, relays []string, e nostr.Event, most int) (took []string) {
+// them, and returns those that said they took it, and how many more may
+// hold it without having said so: e went out to them and no answer came in
+// time. Like every relay a list names, they are only connected to at public
+// addresses, and this relay itself is left out.
+func (f *Finder) Send(ctx context.Context, relays []string, e nostr.Event, most int) (took []string, unsure int) {
 	seen := map[string]bool{nostr.NormalizeURL(f.Relay): true}
 	var urls []string
 	for _, u := range relays {
@@ -442,14 +443,17 @@ func (f *Finder) Send(ctx context.Context, relays []string, e nostr.Event, most 
 	var wg sync.WaitGroup
 	for _, u := range urls {
 		wg.Go(func() {
-			if f.send(ctx, true, u, e) {
-				mu.Lock()
+			ok, maybe := f.sendTo(ctx, true, u, e)
+			mu.Lock()
+			defer mu.Unlock()
+			if ok {
 				took = append(took, u)
-				mu.Unlock()
+			} else if maybe {
+				unsure++
 			}
 		})
 	}
 	wg.Wait()
 	slices.Sort(took)
-	return took
+	return took, unsure
 }

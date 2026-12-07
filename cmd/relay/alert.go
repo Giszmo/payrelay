@@ -177,10 +177,13 @@ type sponsorNote struct {
 	Every                time.Duration
 	Find                 func(ctx context.Context, pk nostr.PubKey) relaylist.Found
 	Room                 func(pk nostr.PubKey) int64 // millisats pk may still draw from its sponsors
-	Tell                 func(ctx context.Context, pk nostr.PubKey, inbox []string, text string) (int, error)
+	// Tell sends the note (notify.Notifier.Tell).
+	Tell func(ctx context.Context, pk nostr.PubKey, inbox []string, text string, ready func() error) (took, unsure int, err error)
 }
 
-func (s *sponsorNote) send(pk nostr.PubKey, sponsors []nostr.PubKey) notify.Outcome {
+// send is notify.Teller's Send: commit writes down that pk was told and is
+// called right before the note leaves.
+func (s *sponsorNote) send(pk nostr.PubKey, sponsors []nostr.PubKey, commit func() error) notify.Outcome {
 	if len(sponsors) == 0 {
 		return notify.NotSent
 	}
@@ -210,11 +213,14 @@ func (s *sponsorNote) send(pk nostr.PubKey, sponsors []nostr.PubKey) notify.Outc
 	}
 	ctx, cancel = context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	took, err := s.Tell(ctx, pk, inbox, text)
-	if err != nil || took == 0 {
-		log.Printf("tell %s: not sent (%d relays took it): %v", pk.Hex(), took, err)
+	took, unsure, err := s.Tell(ctx, pk, inbox, text, commit)
+	if err != nil || took+unsure == 0 {
+		// no relay was sent it, or every one said no: it reached nobody
+		log.Printf("tell %s: not sent, no relay took it: %v", pk.Hex(), err)
 		return notify.NotSent
 	}
-	log.Printf("tell %s: told of %d sponsors, taken by %d relays", pk.Hex(), len(sponsors), took)
+	// a relay that was sent the note and did not answer may hold it: the
+	// key counts as told, or it would get the note again and again
+	log.Printf("tell %s: told of %d sponsors, taken by %d relays, %d more did not answer", pk.Hex(), len(sponsors), took, unsure)
 	return notify.Sent
 }

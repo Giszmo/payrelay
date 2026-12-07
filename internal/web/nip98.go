@@ -38,7 +38,8 @@ func nip98Event(r *http.Request, body []byte, publicURL string) (nostr.PubKey, n
 	if e.Kind != nostr.KindHTTPAuth {
 		return nostr.PubKey{}, none, errors.New("NIP-98 event must be kind 27235")
 	}
-	if d := nostr.Now() - e.CreatedAt; d > 60 || d < -60 {
+	// a remote signer's owner may take two minutes to approve
+	if d := nostr.Now() - e.CreatedAt; d > 150 || d < -60 {
 		return nostr.PubKey{}, none, errors.New("NIP-98 event too old or in the future")
 	}
 	if !e.VerifySignature() {
