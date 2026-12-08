@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -16,6 +18,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/relaylist"
+	"github.com/Giszmo/payrelay/internal/web"
 )
 
 func parseNpub(s string) (nostr.PubKey, error) {
@@ -213,6 +216,48 @@ func sponsoredText(relay, address, home string, what int, names []string, total 
 		text += " Answer \"stop\" and it stops."
 	}
 	return relay + ": you are sponsored", text
+}
+
+// stopWord finds the word a key answers to get no more notes.
+var stopWord = regexp.MustCompile(`(?i)\b(stop|unsubscribe)\b`)
+
+// saysStop reports whether a private message to the relay's key asks for
+// no more notes: it has the word "stop" or "unsubscribe" in it. Taking a
+// message for that by mistake costs its sender a few notes it did not
+// mind; missing one costs the relay a report.
+func saysStop(text string) bool {
+	return stopWord.MatchString(text[:min(len(text), 2000)])
+}
+
+// reportBrake is notify.Teller's Hold: it says true while most or more of
+// the keys the relay wrote to have reported or muted its key within the
+// given time, as reported counts them, and it tells alert once each time
+// that begins. It asks reported at most once a minute.
+func reportBrake(most int, within time.Duration, reported func(within time.Duration) (all, told int), now func() time.Time, alert func(text string)) func() bool {
+	var mu sync.Mutex
+	var asked time.Time
+	held := false
+	return func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if t := now(); asked.IsZero() || t.Sub(asked) >= time.Minute || t.Before(asked) {
+			asked = t
+			_, told := reported(within)
+			was := held
+			held = told >= most
+			switch {
+			case held && !was:
+				text := fmt.Sprintf("%d of the keys the relay wrote to reported or muted its key in the last %s: the notes to sponsored keys are paused. They go on by themselves when fewer than %d such keys are left in that time, or at once with a higher -tell-sponsored-max-reports.", told, web.Span(within), most)
+				log.Printf("tell: %s", text)
+				if alert != nil {
+					go alert(text)
+				}
+			case !held && was:
+				log.Printf("tell: fewer than %d keys the relay wrote to reported or muted its key in the last %s: the notes to sponsored keys go on", most, web.Span(within))
+			}
+		}
+		return held
+	}
 }
 
 // minRoom is the least a sponsored key must still be able to draw, in

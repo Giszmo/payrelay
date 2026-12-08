@@ -210,3 +210,69 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 		}
 	}
 }
+
+func TestSaysStop(t *testing.T) {
+	for text, want := range map[string]bool{
+		"stop": true, "Stop.": true, " STOP! ": true, `"stop"`: true, "please stop writing to me": true, "Unsubscribe": true,
+		"": false, "thanks, added it": false, "unstoppable": false, "stopped by, nice relay": false, "how do I add the relay?": false,
+		strings.Repeat("a ", 1500) + "stop": false, // only the start of a long text is read
+	} {
+		if saysStop(text) != want {
+			t.Errorf("saysStop(%.40q) = %v", text, !want)
+		}
+	}
+}
+
+// The brake holds while enough keys the relay wrote to reported it, says so
+// once each time that begins, and asks for the count once a minute at most.
+func TestReportBrake(t *testing.T) {
+	logged := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(logged)
+	now := time.Unix(1_800_000_000, 0)
+	all, told, asks := 0, 0, 0
+	alerts := make(chan string, 10)
+	hold := reportBrake(3, 30*24*time.Hour, func(within time.Duration) (int, int) {
+		if within != 30*24*time.Hour {
+			t.Errorf("asked for %s", within)
+		}
+		asks++
+		return all, told
+	}, func() time.Time { return now }, func(text string) { alerts <- text })
+	step := func(d time.Duration, a, tl int, want bool, what string) {
+		t.Helper()
+		now, all, told = now.Add(d), a, tl
+		if hold() != want {
+			t.Errorf("%s: hold = %v", what, !want)
+		}
+	}
+	step(0, 0, 0, false, "nobody reported")
+	step(time.Second, 9, 3, false, "the count is asked once a minute")
+	if asks != 1 {
+		t.Fatalf("asked %d times within a second", asks)
+	}
+	step(time.Minute, 9, 2, false, "strangers' reports do not count")
+	step(time.Minute, 9, 3, true, "three keys the relay wrote to")
+	step(time.Minute, 9, 4, true, "still held")
+	select {
+	case text := <-alerts:
+		if !strings.Contains(text, "3 of the keys the relay wrote to reported or muted its key in the last 30 days: the notes to sponsored keys are paused.") {
+			t.Errorf("alert %q", text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no alert when the hold began")
+	}
+	step(time.Minute, 9, 2, false, "they aged out")
+	step(time.Minute, 9, 5, true, "and again")
+	select {
+	case <-alerts:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no alert when the hold began again")
+	}
+	select {
+	case text := <-alerts:
+		t.Fatalf("a third alert: %q", text)
+	case <-time.After(50 * time.Millisecond):
+	}
+	step(-time.Hour, 0, 0, false, "a clock set back asks again")
+}

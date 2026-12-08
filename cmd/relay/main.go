@@ -165,6 +165,7 @@ func main() {
 	tellEvery := flag.Duration("tell-sponsored-every", 0, "tell a key that members sponsor, when it signs in, who sponsors it and how to add the relay: about each new sponsor and each top-up of a sponsor, and one message per key in this time at most, as a NIP-17 DM from the relay's key; not to keys that paid here or whose relay list names the relay; needs -relay-url and -list-relays (0: nobody is told)")
 	tellPerHour := flag.Int("tell-sponsored-per-hour", 60, "how many sponsored keys an hour are looked up for -tell-sponsored-every")
 	tellRemind := flag.Duration("tell-sponsored-remind", 0, "remind a sponsored key that was told and has no news since, when it signs in this long after the last message; each further reminder waits twice as long (0: no reminders)")
+	tellMaxReports := flag.Int("tell-sponsored-max-reports", 5, "pause the notes to sponsored keys while this many of the keys the relay wrote to have reported its key (kind 1984) or put it on their public mute list within 30 days, as -watch-every sees it, and tell the admin (0: never pause)")
 	tellReminders := flag.Int("tell-sponsored-reminders", 3, "how many reminders in a row a sponsored key gets at most; a new sponsor or a sponsor's top-up starts the count again")
 	toldPath := flag.String("told", "told.json", "which sponsored key was told of which sponsor, and when")
 	watchEvery := flag.Duration("watch-every", 15*time.Minute, "how often -watch-relays and this relay's own store are asked for what is sent to the relay's key: private messages, public replies, reports (kind 1984) and public mute lists that name it; what is new is logged (\"watch:\") and sent to the admin; needs -relay-key (0: nobody looks)")
@@ -472,6 +473,32 @@ func main() {
 					if err := teller.Load(); err != nil {
 						log.Fatalf("-told: %v", err)
 					}
+					if watcher != nil {
+						// what comes back decides who is written to: a key
+						// that says stop, reports or mutes hears no more,
+						// and too many of those pause it all
+						note.Stop = true
+						watcher.Told = teller.Wrote
+						stop := func(from nostr.PubKey, why string) {
+							if fresh, err := teller.Stop(from); err != nil {
+								log.Printf("tell %s: %s, but that could not be written down: %v", from.Hex(), why, err)
+							} else if fresh {
+								log.Printf("tell %s: %s: no more notes to it", from.Hex(), why)
+							}
+						}
+						watcher.OnPrivate = func(from nostr.PubKey, text string) {
+							// only from a key that got a note: strangers
+							// write to the relay's key too, mostly spam
+							if saysStop(text) && teller.Wrote(from) {
+								stop(from, "it answered stop")
+							}
+						}
+						watcher.OnReport = func(from nostr.PubKey) { stop(from, "it reported or muted the relay's key") }
+						if *tellMaxReports > 0 {
+							teller.Hold = reportBrake(*tellMaxReports, billing.Period, watcher.Reported, time.Now,
+								func(text string) { tellAdmin(*relayName + ": " + text) })
+						}
+					}
 					g.Sponsored = teller.SignedIn
 				}
 				var firstPayments, greeted atomic.Int64
@@ -554,6 +581,9 @@ func main() {
 						st.Paid[0].Load(), st.PaidSats[0].Load(), st.Paid[1].Load(), st.PaidSats[1].Load(), firstPayments.Load(), greeted.Load())
 					if teller != nil {
 						line += fmt.Sprintf(", notes to sponsored keys=%d (reminders %d), keys that stopped them=%d", teller.Told(), teller.Reminded(), teller.Stopped())
+					}
+					if watcher != nil {
+						line += "; sent to the relay's key: " + watcher.Line()
 					}
 					if finder != nil && ctx != nil {
 						if n, ok := finder.Count(ctx); ok {
