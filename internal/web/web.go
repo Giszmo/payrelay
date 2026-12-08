@@ -320,7 +320,10 @@ func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
 type poolPart struct {
 	Left float64 `json:"left_sats"`
 	In   float64 `json:"in_sats"`
-	Ends int64   `json:"ends"` // unix seconds: what is left then goes to the relay
+	Ends int64   `json:"ends"` // unix seconds: what is left then goes to the relay, or starts over
+	// Renews: at its end what is left starts over for as long again, and
+	// nothing goes to the relay.
+	Renews bool `json:"renews,omitempty"`
 }
 
 // poolParts lists what of a's pool ends and when, in the order it was paid
@@ -330,8 +333,8 @@ func (s *Server) poolParts(a billing.Account) []poolPart {
 	now := s.Ledger.Now()
 	var out []poolPart
 	for _, p := range a.Parts {
-		if p.Left > 0 && p.Live(now) {
-			out = append(out, poolPart{float64(p.Left) / 1000, float64(p.In) / 1000, p.Ends})
+		if p.Left > 0 && (p.Live(now) || !p.ToRelay) {
+			out = append(out, poolPart{float64(p.Left) / 1000, float64(p.In) / 1000, p.Ends, !p.ToRelay})
 		}
 	}
 	return out

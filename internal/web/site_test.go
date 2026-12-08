@@ -260,6 +260,32 @@ func TestPoolCopyFollowsThePoolLife(t *testing.T) {
 		lacks(name, page, "ntroductory offer", "does not expire", "It has no time limit", "For now a sponsor pool")
 	}
 
+	// as the relay runs: what is left starts over every 30 days, nothing
+	// goes to the relay, and fewer than ten follows share a pool evenly
+	l.PoolRenews, l.EvenSplit = true, true
+	home, pay, terms = pages()
+	has("home", home,
+		"Each of them can draw up to 10% of the pool in 30 days, or an even share when the member follows fewer than 10.",
+		"<b>Introductory offer:</b> nothing in a pool goes to the relay. Every 30 days the pool starts over, and everyone the member follows can draw their share of what is in it again. A larger top-up starts it over at once.",
+		"One person can draw at most 10% of the pool in 30 days, or an even share of it if you follow fewer than 10 people. After a first 1,000 sat top-up, 500 sats sponsor the people you follow and in the first 30 days nobody can take more than 50 of them if you follow 10 or more.",
+		"Every 30 days the pool starts over: each of the people you follow can then draw their share of what is in it again, whatever they drew before, also when your own balance is empty. A top-up starts it over at once, with the 30 days counted from there, unless its pool share is smaller than what one person can draw of the pool; such a top-up is added to the pool as it is. As an introductory offer nothing of a pool goes to the relay. For later top-ups we may keep what is left after 30 days.")
+	has("pay", pay, "each drawing up to 10% of it in 30 days, or an even share if you follow fewer than 10. As an introductory offer nothing of it goes to the relay: every 30 days the pool starts over and each of them can draw their share of what is in it again. A larger top-up starts it over at once.",
+		"Nothing of it is lost meanwhile, and it starts working when a list shows up.")
+	has("terms", terms,
+		"Each of them can draw up to 10% of the pool in 30 days, or an even share of it when the key follows fewer than 10. Every 30 days the pool starts over: each of them can then draw their share of what is in it at that time, whatever they drew before. A top-up starts the pool over at once, and the 30 days count from there, unless the top-up's pool share is smaller than what one of them can draw of the pool at most: such a top-up is added to the pool as it is.",
+		"For now nothing of a sponsor pool goes to us. That is an introductory offer. For later top-ups we may keep what is left of a top-up's pool share 30 days after the payment.",
+		"are favours.")
+	for name, page := range map[string]string{"home": home, "pay": pay, "terms": terms} {
+		lacks(name, page, "stays with the relay", "stays with us", "does not expire", "no time limit", "every sat", "can be drawn on for", "Pools from top-ups made before")
+	}
+	// starting over without a life is nothing: the pages say what holds
+	l.PoolLife = 0
+	home, _, terms = pages()
+	has("home", home, "a pool has no time limit", "or an even share when the member follows fewer than 10.")
+	has("terms", terms, "For now a sponsor pool has no time limit.", "or an even share of it when the key follows fewer than 10. What they never draw stays with us.")
+	lacks("home", home, "starts over")
+	l.PoolLife, l.PoolRenews, l.EvenSplit = 30*24*time.Hour, false, false
+
 	// no lane, no sponsor share: the favours are what is left of them
 	l.PoolLife, l.Share, s.Site.LaneChars = 0, 0, 0
 	_, _, terms = pages()

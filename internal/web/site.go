@@ -8,6 +8,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"html/template"
+	"math"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -119,6 +120,12 @@ type sheet struct {
 	// drawn on; 0: without end. PoolLifeS is the same in seconds.
 	PoolLife  time.Duration `json:"-"`
 	PoolLifeS int64         `json:"sponsor_pool_life_s,omitempty"`
+	// PoolRenews: what is left of the pool share of a payment made now
+	// starts over at its end instead of going to the relay. EvenSplit: a
+	// member that follows fewer than 1/MaxDraw keys lets each of them draw
+	// an even share.
+	PoolRenews bool `json:"sponsor_pool_renews,omitempty"`
+	EvenSplit  bool `json:"sponsor_even_split,omitempty"`
 	// Estimate: /api/estimate/<key> answers what a key's public activity
 	// would cost.
 	Estimate bool `json:"estimate"`
@@ -153,6 +160,7 @@ func (s *Server) sheet() sheet {
 		Share:    s.Ledger.Share,
 		MaxDraw:  s.Ledger.MaxDraw,
 		PoolLife: s.Ledger.PoolLife, PoolLifeS: int64(s.Ledger.PoolLife / time.Second),
+		PoolRenews: s.Ledger.PoolLife > 0 && s.Ledger.PoolRenews, EvenSplit: s.Ledger.EvenSplit,
 		Estimate: s.Estimates != nil,
 	}
 }
@@ -244,16 +252,36 @@ func favours(sponsoring, lane bool) string {
 	return "Free reading is a favour. Nobody has a claim to it."
 }
 
+// few is the number of follows below which they share a pool evenly
+// instead of drawing MaxDraw each; 0 when that is off or never the case.
+func few(sh sheet) int {
+	if !sh.EvenSplit || sh.MaxDraw <= 0 || sh.MaxDraw >= 1 {
+		return 0
+	}
+	return int(math.Ceil(1/sh.MaxDraw - 1e-9))
+}
+
 // poolRule says how much one follow can draw, and poolEnd how long a pool
 // lasts: both depend on whether the pool share of a top-up has a life.
 func poolRule(v view, def float64) string {
-	if v.PoolFor != "" {
-		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool share of each top-up. After a " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + " of them."
+	even, many := "", ""
+	if v.Few > 1 {
+		even = ", or an even share of it if you follow fewer than " + num(float64(v.Few), 0) + " people"
+		many = " if you follow " + num(float64(v.Few), 0) + " or more"
 	}
-	return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of everything you have put into the pool. After a single " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + "; further top-ups raise that limit."
+	if v.PoolFor != "" && v.Sheet.PoolRenews {
+		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool in " + v.PoolFor + even + ". After a first " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and in the first " + v.PoolFor + " nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + " of them" + many + "."
+	}
+	if v.PoolFor != "" {
+		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool share of each top-up" + even + ". After a " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + " of them" + many + "."
+	}
+	return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of everything you have put into the pool" + even + ". After a single " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + many + "; further top-ups raise that limit."
 }
 
 func poolEnd(v view) string {
+	if v.PoolFor != "" && v.Sheet.PoolRenews {
+		return "Every " + v.PoolFor + " the pool starts over: each of the people you follow can then draw their share of what is in it again, whatever they drew before, also when your own balance is empty. A top-up starts it over at once, with the " + v.PoolFor + " counted from there, unless its pool share is smaller than what one person can draw of the pool; such a top-up is added to the pool as it is. As an introductory offer nothing of a pool goes to the relay. For later top-ups we may keep what is left after " + v.PoolFor + "."
+	}
 	if v.PoolFor != "" {
 		return "The pool share of a top-up can be drawn on for " + v.PoolFor + " after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay. Pools from top-ups made before this limit have no end."
 	}
@@ -279,6 +307,7 @@ type view struct {
 	Lasts     string  // how long the suggested top-up's balance lasts that member
 	LaneFor   string  // how long a stranger's reply is kept
 	PoolFor   string  // how long the pool share of a top-up can be drawn on; "": without end
+	Few       int     // fewer follows than this share a pool evenly; 0: never
 	Favours   string  // the terms' sentence on what nobody pays for
 	Own1      float64 // the share of a top-up that reaches the balance
 	TermsDate string
@@ -333,6 +362,7 @@ func (s *Server) view(r *http.Request) view {
 	if v.Sheet.PoolLife > 0 {
 		v.PoolFor = Span(v.Sheet.PoolLife)
 	}
+	v.Few = few(v.Sheet)
 	v.Favours = favours(v.Sheet.Share > 0, v.Strangers && v.LaneChars > 0)
 	v.TermsDate = TermsDate
 	if c := v.Contact; strings.HasPrefix(c, "https://") {

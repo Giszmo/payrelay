@@ -480,10 +480,37 @@ func TestAccountAndSheetShowPoolLife(t *testing.T) {
 		second["left_sats"] != 50.0 || second["ends"] != float64(paid.Unix()+86400+2592000) {
 		t.Fatalf("parts: %v", parts)
 	}
+	if _, has := first["renews"]; has {
+		t.Fatalf("a part paid to end says it starts over: %v", first)
+	}
+	if m := getSheet(); m["sponsor_pool_renews"] != nil || m["sponsor_even_split"] != nil {
+		t.Fatalf("sheet: %v", m)
+	}
 	// the first part's life is over: the account counts it for nothing
 	now = paid.Add(30 * 24 * time.Hour)
 	acct = account()
 	if parts, _ = acct["pool_parts"].([]any); acct["pool_sats"] != 250.0 || len(parts) != 1 {
 		t.Fatalf("account after the first part's life: %v", acct)
+	}
+	// a part paid to start over says so, and so does the sheet
+	l.PoolRenews, l.EvenSplit = true, true
+	l.Credit(pk, 200_000)
+	acct = account()
+	parts, _ = acct["pool_parts"].([]any)
+	if len(parts) < 2 {
+		t.Fatalf("account: %v", acct)
+	}
+	renews := 0
+	for _, p := range parts {
+		if p.(map[string]any)["renews"] == true {
+			renews++
+			// the payment's 100 and the 200 from before pools had a life
+			if p.(map[string]any)["in_sats"] != 300.0 || acct["pool_sats"] != 350.0 {
+				t.Fatalf("the part that starts over: %v", p)
+			}
+		}
+	}
+	if m := getSheet(); renews != 1 || m["sponsor_pool_renews"] != true || m["sponsor_even_split"] != true {
+		t.Fatalf("parts %v, sheet %v", parts, m)
 	}
 }

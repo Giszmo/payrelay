@@ -114,8 +114,8 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
     </div>
     {{if .Sheet.Share}}<div class="tier">
       <h3>People members follow</h3>
-      <p>Of every top-up, {{pct .Sheet.Share}} goes into the member's sponsor pool. Everyone the member follows can publish events up to {{size .MaxBytes}} without paying anything. Each of them can draw up to {{pct .Sheet.MaxDraw}} of {{if .PoolFor}}the pool share of each top-up, for {{.PoolFor}} after the payment{{else}}what the member put into the pool{{end}}.</p>
-      <p class="pays"><b>Who pays</b> The pools of the members following them. {{if .PoolFor}}What nobody draws in that time stays with the relay.{{else}}What nobody draws stays with the relay. <b>Introductory offer:</b> a pool has no time limit. It stays open to the people the member follows until they have used it.{{end}}</p>
+      <p>Of every top-up, {{pct .Sheet.Share}} goes into the member's sponsor pool. Everyone the member follows can publish events up to {{size .MaxBytes}} without paying anything. Each of them can draw up to {{pct .Sheet.MaxDraw}} of {{if and .PoolFor .Sheet.PoolRenews}}the pool in {{.PoolFor}}{{else if .PoolFor}}the pool share of each top-up, for {{.PoolFor}} after the payment{{else}}what the member put into the pool{{end}}{{if gt .Few 1}}, or an even share when the member follows fewer than {{.Few}}{{end}}.</p>
+      <p class="pays"><b>Who pays</b> The pools of the members following them. {{if and .PoolFor .Sheet.PoolRenews}}<b>Introductory offer:</b> nothing in a pool goes to the relay. Every {{.PoolFor}} the pool starts over, and everyone the member follows can draw their share of what is in it again. A larger top-up starts it over at once.{{else if .PoolFor}}What nobody draws in that time stays with the relay.{{else}}What nobody draws stays with the relay. <b>Introductory offer:</b> a pool has no time limit. It stays open to the people the member follows until they have used it.{{end}}</p>
     </div>{{end}}
     {{if .Strangers}}<div class="tier">
       <h3>Everyone else</h3>

@@ -105,7 +105,9 @@ func main() {
 		poolsPath   = flag.String("pools", "pools.json", "what the trust job found for each payer's sponsor pool, which the pay page tells the payer (\"\": it says nothing)")
 		poolShare   = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
 		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool (with -sponsor-pool-life: of the pool share of each payment)")
-		poolLife    = flag.Duration("sponsor-pool-life", 0, "how long the pool share of a payment can be drawn on, counted from the payment: what is left of it then goes to the relay, and one follow may draw -sponsor-max-draw of each such share; it holds for the payments made while it is set, and each of them keeps the end it got then; pools from before stay without end (0: no end)")
+		poolLife    = flag.Duration("sponsor-pool-life", 0, "how long the pool share of a payment can be drawn on, counted from the payment, and one follow may draw -sponsor-max-draw of each such share; what is left of it then starts over or goes to the relay (-sponsor-pool-renews); it holds for the payments made while it is set, and each of them keeps the end it got then (0: no end)")
+		poolRenews  = flag.Bool("sponsor-pool-renews", true, "with -sponsor-pool-life: what is left of the pool share of a payment when its life is over stays in the pool and starts over for as long again, every follow drawing its share of what is left anew; pools from before -sponsor-pool-life are taken over and do the same. false: it goes to the relay, for the payments made from then on; pools from before stay without end")
+		evenSplit   = flag.Bool("sponsor-even-split", true, "a member that follows fewer keys than 1/-sponsor-max-draw lets each of them draw an even share of its pool instead of -sponsor-max-draw")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
 		prices      = billing.DefaultPrices()
 		inviteEvery = flag.Duration("invite-every", 6*time.Hour, "a non-member key hears the NOTIFY pay invitation at most this often")
@@ -229,7 +231,7 @@ func main() {
 			if *poolLife != 0 && *poolLife < time.Second {
 				log.Fatalf("-sponsor-pool-life must be 0 or a second at least")
 			}
-			ledger.PoolLife = *poolLife
+			ledger.PoolLife, ledger.PoolRenews, ledger.EvenSplit = *poolLife, *poolRenews, *evenSplit
 			if err := ledger.Load(*ledgerPath); err != nil {
 				log.Fatalf("ledger: %v", err) // never start over an unreadable ledger: it would be overwritten
 			}

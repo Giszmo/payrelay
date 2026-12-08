@@ -22,7 +22,7 @@ func lifeLedger() (*Ledger, *time.Time, *[]lapse) {
 	l, now := newTestLedger()
 	l.Share, l.MaxDraw, l.PoolLife = DefaultShare, DefaultMaxDraw, month
 	var lapsed []lapse
-	l.Lapse = func(pk nostr.PubKey, p PoolPart) { lapsed = append(lapsed, lapse{pk, p}) }
+	l.Lapse = func(pk nostr.PubKey, p PoolPart) { lapsed = append(lapsed, lapse{pk: pk, part: p}) }
 	return l, now, &lapsed
 }
 
@@ -398,7 +398,10 @@ func TestLifeChangedLeavesTheEndsOfPaidPartsAlone(t *testing.T) {
 	l.Credit(alice, 1_000_000) // ends three months from here
 	third := *now
 	a, _ := l.Account(alice)
-	if len(a.Parts) != 3 || a.Parts[0].Ends != first.Add(month).Unix() || a.Parts[1].Ends != second.Add(7*24*time.Hour).Unix() || a.Parts[2].Ends != third.Add(3*month).Unix() {
+	// the one that ends first comes first, whenever it was paid
+	if len(a.Parts) != 3 || a.Parts[0].At != second.Unix() || a.Parts[0].Ends != second.Add(7*24*time.Hour).Unix() ||
+		a.Parts[1].At != first.Unix() || a.Parts[1].Ends != first.Add(month).Unix() ||
+		a.Parts[2].At != third.Unix() || a.Parts[2].Ends != third.Add(3*month).Unix() {
 		t.Fatalf("ends %+v", a.Parts)
 	}
 	// ten days in: a shorter life since did not cut the first part, and

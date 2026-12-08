@@ -10,8 +10,10 @@ It runs as **Mammut** at [mammut.nostr.info](https://mammut.nostr.info)
 - **T1** members prepay a balance in sats and are billed for what they use.
 - **T2** are the follows of paying members. Half of every payment goes to the
   payer's sponsor pool instead of its balance, and everyone the payer follows
-  pays their use from that pool, each a tenth of what the payer put in at most.
-  What they never draw stays with the relay.
+  pays their use from that pool, each a tenth of it at most, or an even share
+  when the payer follows fewer than ten. Every 30 days, and with a payment
+  that is not small against the pool, the pool starts over: each follow can
+  draw its share of what is in it again.
 - **T3** strangers may read while the relay has spare capacity; the stranger
   allotment shrinks to zero when the relay gets busy, so members are never
   crowded out.
@@ -160,11 +162,28 @@ draw from a sponsor, as a share of all the sponsor put into its pool. A pool
 does not expire and outlasts its payer's own balance, unless
 `-sponsor-pool-life` (off) is set: then the pool share of each payment made
 from then on can be drawn on for that long, by one follow up to
-`-sponsor-max-draw` of that share, and what is left of it goes to the relay.
-Pools from before keep running without end. The trust job
+`-sponsor-max-draw` of that share. What is left of it then starts over for as
+long again (`-sponsor-pool-renews`, on): every follow can draw its share of
+what is left anew, nothing goes to the relay, and the pools from before are
+taken over and do the same, counted from the takeover. A payment starts the
+payer's pool over as well: what was left and the payment's share are one pool
+from there, with a life that counts from the payment. A payment whose pool
+share is less than the most one follow can draw of what is left is added to
+the pool as it is: anybody can pay into any key, and a follow must not buy
+itself a new share for the smallest payment. With
+`-sponsor-pool-renews=false` what is left goes to the relay instead, for the
+payments made from then on; each payment keeps what it was paid with.
+`-sponsor-even-split` (on): a payer that follows fewer keys than
+1/`-sponsor-max-draw` lets each of them draw an even share. The trust job
 (`./trust -h`) only finds out who follows whom.
 
 ## Operations
+
+- **Going back to a binary from before pools started over** (9c65e6e and
+  older) is safe for one `-sponsor-pool-life` after the first start of a newer
+  one: those binaries read the ledger, but give what is left of a part at its
+  end to the relay, and no part written here ends sooner. Later, fold each
+  part's `left_msat` back into `pool_msat` first.
 
 State lives in the working directory (paths are flags):
 
