@@ -257,7 +257,7 @@ func poolEnd(v view) string {
 	if v.PoolFor != "" {
 		return "The pool share of a top-up can be drawn on for " + v.PoolFor + " after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay. Pools from top-ups made before this limit have no end."
 	}
-	return "As an introductory offer the pool has no time limit: it keeps working when your own balance is empty, until the people you follow have used it up. For later top-ups we may limit how long a pool can be drawn on."
+	return "As an introductory offer the pool has no time limit, and it keeps working when your own balance is empty. What the people you follow never use stays with the relay. For later top-ups we may limit how long a pool can be drawn on."
 }
 
 type view struct {

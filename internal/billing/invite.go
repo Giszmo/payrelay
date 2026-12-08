@@ -116,6 +116,17 @@ func (l *Ledger) SponsorsOf(pk nostr.PubKey) (sponsors []nostr.PubKey, room int6
 	return sponsors, room
 }
 
+// PutIn is all pk ever put into its sponsor pool, in millisats: it only
+// grows, and it grows with each of pk's payments.
+func (l *Ledger) PutIn(pk nostr.PubKey) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a := l.accounts[pk]; a != nil {
+		return a.PoolPutIn()
+	}
+	return 0
+}
+
 // Paid reports whether pk ever paid here or used a balance of its own: such
 // a key knows the relay, whatever tier it is in now.
 func (l *Ledger) Paid(pk nostr.PubKey) bool {

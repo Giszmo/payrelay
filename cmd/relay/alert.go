@@ -197,19 +197,19 @@ func sponsoredText(relay, address, home string, what int, names []string, total 
 	if home != "" {
 		text += "\nRates, conditions and how it works: " + home
 	}
+	// the time as it is set, never a longer one than holds
 	d := every
-	if d >= time.Hour {
-		d = d.Round(time.Hour)
-	}
 	often := "once in " + d.String()
 	switch {
 	case d <= 0:
 	case d == 7*24*time.Hour:
 		often = "once a week"
-	case d >= 28*24*time.Hour && d <= 31*24*time.Hour:
+	case d == 30*24*time.Hour:
 		often = "once a month"
 	case d%(24*time.Hour) == 0:
 		often = fmt.Sprintf("once in %d days", d/(24*time.Hour))
+	case d%time.Hour == 0:
+		often = fmt.Sprintf("once in %d hours", d/time.Hour)
 	}
 	text += fmt.Sprintf("\n\n%s writes to you about your sponsors at most %s.", relay, often)
 	if stop {

@@ -33,6 +33,7 @@ type tellEnv struct {
 	boom      bool   // it panics
 	commitErr error  // what commit said, last time
 	midway    func() // called between commit and the answer
+	first     func() // called before commit: the look that takes its time
 }
 
 func newTellEnv(t *testing.T) *tellEnv {
@@ -56,6 +57,9 @@ func (e *tellEnv) teller(path string) *Teller {
 			}
 			if e.out != Sent {
 				return e.out
+			}
+			if e.first != nil {
+				e.first()
 			}
 			if e.commitErr = commit(); e.commitErr != nil {
 				return NotSent
@@ -567,16 +571,75 @@ func TestTellerHolds(t *testing.T) {
 	}
 }
 
+// A stop or a hold that comes while a note is being made (the look at the
+// key's relay list takes its time) still counts: the note does not leave.
+func TestTellerStopAndHoldReachANoteOnItsWay(t *testing.T) {
+	e := newTellEnv(t)
+	k, h, a := key(), key(), key()
+	e.sponsors[k], e.sponsors[h] = []nostr.PubKey{a}, []nostr.PubKey{a}
+	e.first = func() {
+		if fresh, err := e.t.Stop(k); err != nil || !fresh {
+			t.Errorf("Stop: %v, %v", fresh, err)
+		}
+	}
+	e.signIn(k)
+	if len(e.sent) != 0 || !errors.Is(e.commitErr, errStopped) || e.t.Wrote(k) || e.t.Stopped() != 1 {
+		t.Fatalf("sent %v to a key that said stop while its note was made (commit: %v)", e.sent, e.commitErr)
+	}
+	hold := false
+	e.t.Hold = func() bool { return hold }
+	e.first = func() { hold = true }
+	e.signIn(h)
+	if len(e.sent) != 0 || !errors.Is(e.commitErr, errStopped) || e.t.Wrote(h) {
+		t.Fatalf("sent %v although the hold began while the note was made (commit: %v)", e.sent, e.commitErr)
+	}
+	// once the hold is over the key gets its note, a day later at the earliest
+	hold, e.first = false, nil
+	e.now = e.now.Add(25 * time.Hour)
+	e.signIn(h)
+	e.signIn(k)
+	if len(e.sent) != 1 || e.to[0] != h {
+		t.Fatalf("sent %v to %v, want the one note to the key that was held", e.sent, e.to)
+	}
+}
+
+// The file stays readable for the version before this one: "of" lists every
+// sponsor a key was told of, whoever wrote the record.
+func TestTellerKeepsTheFileReadableForTheVersionBefore(t *testing.T) {
+	e := newTellEnv(t)
+	k, a, b := key(), key(), key()
+	e.putIn[a], e.putIn[b] = 5, 7
+	e.sponsors[k] = []nostr.PubKey{a}
+	e.signIn(k)
+	e.sponsors[k] = []nostr.PubKey{a, b}
+	e.now = e.now.Add(31 * day)
+	e.signIn(k)
+	var onFile map[string]struct {
+		At int64    `json:"at"`
+		Of []string `json:"of"`
+	}
+	raw, _ := os.ReadFile(e.t.Path)
+	if err := json.Unmarshal(raw, &onFile); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{a.Hex(), b.Hex()}
+	slices.Sort(want)
+	if rec := onFile[k.Hex()]; rec.At != e.now.Unix() || !slices.Equal(rec.Of, want) {
+		t.Fatalf("on file: %s", raw)
+	}
+}
+
 // A file from before pool sizes were kept: each sponsor named there counts
-// as told with the pool it has at the start, and the key hears nothing for
-// the month the old text promised, whatever the news. After that a later
-// top-up is news.
+// as told with the pool it has at the start. The key keeps what the text of
+// that time promised: nothing for a month, and one note about each sponsor,
+// so no top-up and no reminder until a new sponsor brings a note in today's
+// words. From then on it is a key like any other.
 func TestTellerTakesOverAnOlderFile(t *testing.T) {
 	e := newTellEnv(t)
 	e.t.Every, e.t.Remind, e.t.Reminders = 7*day, 7*day, 3
 	k, a, b, c := key(), key(), key(), key()
 	at := e.now.Unix()
-	old := `{"` + k.Hex() + `":{"at":` + strconv.FormatInt(at, 10) + `,"of":["` + a.Hex() + `","` + b.Hex() + `","not a key"]}}`
+	old := `{"` + k.Hex() + `":{"at":` + strconv.FormatInt(at, 10) + `,"of":["` + a.Hex() + `","` + b.Hex() + `"]}}`
 	if err := os.WriteFile(e.t.Path, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -589,31 +652,77 @@ func TestTellerTakesOverAnOlderFile(t *testing.T) {
 	if err := json.Unmarshal(raw, &onFile); err != nil {
 		t.Fatal(err)
 	}
+	both := []string{a.Hex(), b.Hex()}
+	slices.Sort(both)
 	rec := onFile[k.Hex()]
-	if rec.At != at || len(rec.Of) != 0 || rec.In[a.Hex()] != 500_000 || rec.In[b.Hex()] != 700_000 || rec.Quiet != at+30*86400 {
+	if rec.At != at || !slices.Equal(rec.Of, both) || rec.In[a.Hex()] != 500_000 || rec.In[b.Hex()] != 700_000 || rec.Quiet != at+30*86400 || !rec.Old {
 		t.Fatalf("taken over as %s", raw)
 	}
-	e.sponsors[k] = []nostr.PubKey{a, b, c}
+	e.sponsors[k] = []nostr.PubKey{a, b}
 	e.putIn[a] = 900_000
-	e.now = e.now.Add(29 * day)
-	e.signIn(k)
+	for _, d := range []int{29, 2, 30, 60, 300} {
+		e.now = e.now.Add(time.Duration(d) * day)
+		e.signIn(k)
+	}
 	if len(e.sent) != 0 {
-		t.Fatalf("sent %v within the month the old text promised", e.sent)
+		t.Fatalf("sent %+v to a key that was promised one note about each sponsor", e.notes)
 	}
-	e.now = e.now.Add(2 * day)
-	e.signIn(k)
-	if len(e.sent) != 1 || !slices.Equal(e.notes[0].New, []nostr.PubKey{c}) || !slices.Equal(e.notes[0].Again, []nostr.PubKey{a}) {
-		t.Fatalf("after the month sent %+v, want the new sponsor and the top-up", e.notes)
-	}
-	// a second start changes nothing
+	// a second start changes nothing, and takes nothing over twice
 	e.t = e.teller(e.t.Path)
+	e.t.Every, e.t.Remind, e.t.Reminders = 7*day, 7*day, 3
+	e.putIn[b] = 800_000
 	if err := e.t.Load(); err != nil {
 		t.Fatal(err)
 	}
-	e.now = e.now.Add(400 * day)
 	e.signIn(k)
-	if len(e.sent) != 1 {
-		t.Fatalf("sent %v after a second start", e.sent)
+	if len(e.sent) != 0 {
+		t.Fatalf("sent %+v after a second start", e.notes)
+	}
+	// a new sponsor: one note, which also tells of the top-ups, and the key is like any other from there
+	e.sponsors[k] = []nostr.PubKey{a, b, c}
+	e.signIn(k)
+	if len(e.sent) != 1 || !slices.Equal(e.notes[0].New, []nostr.PubKey{c}) || !slices.Equal(e.notes[0].Again, []nostr.PubKey{a, b}) {
+		t.Fatalf("with a new sponsor sent %+v, want the new one and the two top-ups", e.notes)
+	}
+	e.now = e.now.Add(8 * day)
+	e.signIn(k)
+	if len(e.sent) != 2 || !e.notes[1].Reminder {
+		t.Fatalf("a week later sent %+v, want a reminder", e.notes)
+	}
+}
+
+// A record taken over while the ledger had no pool for its sponsor (a
+// start on the wrong ledger, say): the pool counts as unknown, and whatever
+// it turns out to be is no news. Only what it grows by afterwards is.
+func TestTellerTakesNoNewsFromAPoolItNeverKnew(t *testing.T) {
+	e := newTellEnv(t)
+	k, a, c := key(), key(), key()
+	old := `{"` + k.Hex() + `":{"at":` + strconv.FormatInt(e.now.Unix(), 10) + `,"of":["` + a.Hex() + `","not a key"]}}`
+	if err := os.WriteFile(e.t.Path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.t.Load(); err != nil { // the ledger knows no pool of a
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(e.t.Path); !strings.Contains(string(raw), `"`+a.Hex()+`":-1`) || !strings.Contains(string(raw), `"not a key":-1`) {
+		t.Fatalf("taken over as %s", raw)
+	}
+	e.t = e.teller(e.t.Path) // the next start has the right ledger
+	e.putIn[a], e.putIn[c] = 500_000, 1
+	if err := e.t.Load(); err != nil {
+		t.Fatal(err)
+	}
+	e.sponsors[k] = []nostr.PubKey{a, c}
+	e.now = e.now.Add(31 * day)
+	e.signIn(k) // the new sponsor c ends the old promise; a's pool, first seen now, is no top-up
+	if len(e.sent) != 1 || !slices.Equal(e.notes[0].New, []nostr.PubKey{c}) || len(e.notes[0].Again) != 0 {
+		t.Fatalf("sent %+v, want a note about the new sponsor only", e.notes)
+	}
+	e.putIn[a] = 600_000
+	e.now = e.now.Add(31 * day)
+	e.signIn(k)
+	if len(e.sent) != 2 || !slices.Equal(e.notes[1].Again, []nostr.PubKey{a}) {
+		t.Fatalf("sent %+v, want the real top-up told", e.notes)
 	}
 }
 

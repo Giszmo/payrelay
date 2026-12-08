@@ -2,6 +2,7 @@ package notify
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -101,12 +102,17 @@ const (
 type told struct {
 	// At is when it was last written to.
 	At int64 `json:"at"`
-	// Of are the sponsors it was told of, from files written before In
-	// was kept. Load turns them into In.
+	// Of are the sponsors it was told of, as the first version of this
+	// file listed them. It is kept in step with In, so that the version
+	// before this one, started on this file, still knows whom it told.
 	Of []string `json:"of,omitempty"`
 	// In is, for each sponsor it was told of, what that sponsor had put
-	// into its pool then.
+	// into its pool then; unknownPool when nobody could tell.
 	In map[string]int64 `json:"in,omitempty"`
+	// Old: the key's last note was the first text, which promised to
+	// write once about each sponsor. Until a new sponsor brings a note in
+	// today's words, it hears of no top-up and gets no reminder.
+	Old bool `json:"old,omitempty"`
 	// Again counts the reminders since the last news.
 	Again int `json:"again,omitempty"`
 	// Quiet is a time before which the key gets no message: what an
@@ -114,6 +120,16 @@ type told struct {
 	Quiet int64 `json:"quiet,omitempty"`
 	// Stop: the key asked for no more messages, or reported the relay.
 	Stop bool `json:"stop,omitempty"`
+}
+
+// unknownPool stands in a record for a sponsor whose pool was not known
+// when the record was taken over. The first look that finds a pool puts
+// that in its place, without news.
+const unknownPool = -1
+
+// list brings Of in step with In.
+func (r *told) list() {
+	r.Of = slices.Sorted(maps.Keys(r.In))
 }
 
 func (r *told) clone() *told {
@@ -144,9 +160,10 @@ func (t *Teller) every() time.Duration {
 // key would be told once more after each restart.
 //
 // A record from before pool sizes were kept names its sponsors only. Each
-// of them counts as told with the pool the sponsor has now, and the key
-// keeps what the text of that time promised it: no message for 30 days. So
-// PutIn has to answer from the loaded ledger when Load runs.
+// of them counts as told with the pool the sponsor has now, or with
+// unknownPool when it has none on the ledger as loaded. The key keeps what
+// the text of that time promised it: no message for 30 days, and one about
+// each sponsor only (Old).
 func (t *Teller) Load() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -165,24 +182,28 @@ func (t *Teller) Load() error {
 			delete(t.told, h)
 			continue
 		}
-		if len(rec.Of) == 0 {
-			continue
-		}
-		if rec.In == nil {
-			rec.In = map[string]int64{}
-		}
+		took := false
 		for _, sh := range rec.Of {
 			if _, ok := rec.In[sh]; ok {
 				continue
 			}
-			var in int64
+			in := int64(unknownPool)
 			if sp, err := nostr.PubKeyFromHex(sh); err == nil && t.PutIn != nil {
-				in = t.PutIn(sp)
+				if put := t.PutIn(sp); put > 0 {
+					in = put
+				}
+			}
+			if rec.In == nil {
+				rec.In = map[string]int64{}
 			}
 			rec.In[sh] = in
+			took = true
 		}
-		rec.Of = nil
-		rec.Quiet = max(rec.Quiet, rec.At+int64(billing.Period/time.Second))
+		if took {
+			rec.Old = true
+			rec.Quiet = max(rec.Quiet, rec.At+int64(billing.Period/time.Second))
+		}
+		rec.list()
 	}
 	b, err = json.Marshal(t.told)
 	if err != nil {
@@ -297,6 +318,7 @@ func (t *Teller) signedIn(pk nostr.PubKey) func() {
 		return nil
 	}
 	n := Note{Key: pk}
+	var again []nostr.PubKey
 	in := map[string]int64{} // what each sponsor in the news has put in, as of this look
 	for _, sp := range t.Sponsors(pk) {
 		if sp == pk || slices.Contains(n.All, sp) {
@@ -315,15 +337,30 @@ func (t *Teller) signedIn(pk nostr.PubKey) func() {
 		switch {
 		case !known:
 			n.New = append(n.New, sp)
+		case before == unknownPool:
+			if t.PutIn != nil && put > 0 {
+				rec.In[sp.Hex()] = put // now it is known; saved with the next change
+			}
+			continue
 		case t.PutIn != nil && put > before:
-			n.Again = append(n.Again, sp)
+			again = append(again, sp)
 		default:
 			continue
 		}
 		in[sp.Hex()] = put
 	}
+	old := rec != nil && rec.Old
+	if !old || len(n.New) > 0 {
+		// a key still under the first text's word hears of top-ups only
+		// next to a new sponsor
+		n.Again = again
+	} else {
+		for _, sp := range again {
+			delete(in, sp.Hex())
+		}
+	}
 	if len(n.New)+len(n.Again) == 0 {
-		if len(n.All) == 0 || !t.remindDue(rec, now) {
+		if old || len(n.All) == 0 || !t.remindDue(rec, now) {
 			return nil // nobody sponsors it now, or it heard all there is
 		}
 		n.Reminder = true
@@ -352,8 +389,16 @@ func (t *Teller) signedIn(pk nostr.PubKey) func() {
 			if committed {
 				return nil
 			}
+			// the look took its time: what came meanwhile counts
+			if t.Hold != nil && t.Hold() {
+				return errStopped
+			}
+			stopped := false
 			err := t.change(func() {
 				rec := t.told[pk.Hex()]
+				if stopped = rec != nil && rec.Stop; stopped {
+					return
+				}
 				before = rec.clone()
 				if rec == nil {
 					rec = &told{}
@@ -364,12 +409,20 @@ func (t *Teller) signedIn(pk nostr.PubKey) func() {
 					rec.Again++
 					return
 				}
-				rec.Again = 0
+				rec.Again, rec.Old = 0, false
 				if rec.In == nil {
 					rec.In = map[string]int64{}
 				}
 				maps.Copy(rec.In, in)
-			}, func() { t.restore(pk, before) })
+				rec.list()
+			}, func() {
+				if !stopped {
+					t.restore(pk, before)
+				}
+			})
+			if stopped {
+				return errStopped
+			}
 			if err != nil {
 				return fmt.Errorf("saving %s: %w", t.Path, err)
 			}
@@ -413,6 +466,10 @@ func (t *Teller) signedIn(pk nostr.PubKey) func() {
 		out, done = res, true
 	}
 }
+
+// errStopped is what commit says when the key asked for no more notes, or
+// all notes were put on hold, while its note was being made.
+var errStopped = errors.New("no notes to this key any more")
 
 // change applies f to what was told and writes that to Path. When the
 // write fails it applies undo, if there is one, and returns the error. The

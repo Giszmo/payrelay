@@ -55,7 +55,7 @@ textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; bac
   </nav>
   <div class="wrap top">
     <h1>Top up your balance</h1>
-    <p class="lede">Your first top-up makes you a member of {{.Name}}. The balance is charged for what you keep stored, what you download and the work your queries take.{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} goes into your sponsor pool instead of your balance: the people you follow publish here on it, each drawing up to {{pct .Sheet.MaxDraw}} of {{if .PoolFor}}each top-up's share, for {{.PoolFor}} after the payment. What they have not used by then stays with the relay.{{else}}what you put in. As an introductory offer the pool has no time limit.{{end}}{{end}}</p>
+    <p class="lede">Your first top-up makes you a member of {{.Name}}. The balance is charged for what you keep stored, what you download and the work your queries take.{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} goes into your sponsor pool instead of your balance: the people you follow publish here on it, each drawing up to {{pct .Sheet.MaxDraw}} of {{if .PoolFor}}each top-up's share, for {{.PoolFor}} after the payment. What they have not used by then stays with the relay.{{else}}what you put in. What they never use stays with the relay. As an introductory offer the pool has no time limit.{{end}}{{end}}</p>
   </div>
   {{template "shelf"}}
 </header>

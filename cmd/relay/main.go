@@ -465,7 +465,7 @@ func main() {
 						Room: func(pk nostr.PubKey) int64 { _, room := ledger.SponsorsOf(pk); return room }}
 					teller = &notify.Teller{Path: *toldPath, Every: *tellEvery, PerHour: *tellPerHour,
 						Remind: *tellRemind, Reminders: *tellReminders,
-						PutIn: func(sp nostr.PubKey) int64 { a, _ := ledger.Account(sp); return a.PoolPutIn() },
+						PutIn: ledger.PutIn,
 						// a key that paid knows the relay, and one that wants no messages gets none
 						Skip:     func(pk nostr.PubKey) bool { return ledger.Paid(pk) || nt.Refuses(pk) },
 						Sponsors: func(pk nostr.PubKey) []nostr.PubKey { sp, _ := ledger.SponsorsOf(pk); return sp },

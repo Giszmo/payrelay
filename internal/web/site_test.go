@@ -226,17 +226,21 @@ func TestPoolCopyFollowsThePoolLife(t *testing.T) {
 	}
 	home, pay, terms := pages()
 	has("home", home,
-		"<b>Introductory offer:</b> every sat of a top-up pays for use at the listed prices, 50% for the member's own and 50% for the people the member follows, with no time limit.",
+		"What nobody draws stays with the relay. <b>Introductory offer:</b> a pool has no time limit. It stays open to the people the member follows until they have used it.",
 		"Each of them can draw up to 10% of what the member put into the pool.",
-		"As an introductory offer the pool has no time limit: it keeps working when your own balance is empty",
+		"As an introductory offer the pool has no time limit, and it keeps working when your own balance is empty. What the people you follow never use stays with the relay.",
 		"nobody can take more than 50; further top-ups raise that limit.")
-	has("pay", pay, "each drawing up to 10% of what you put in. As an introductory offer the pool has no time limit.",
+	has("pay", pay, "each drawing up to 10% of what you put in. What they never use stays with the relay. As an introductory offer the pool has no time limit.",
 		"It has no time limit, and it starts working when a list shows up.")
 	has("terms", terms,
+		"up to 10% of everything that was put into the pool. What they never draw stays with us.",
 		"For now a sponsor pool has no time limit. That is an introductory offer. For later top-ups we may limit how long a pool can be drawn on, for example to 30 days after the payment, and keep what is left.",
 		"Access that a member sponsors, free reading and visitors&#39; replies are favours. Nobody has a claim to them, and what was published that way can be deleted at any time.")
 	for name, page := range map[string]string{"home": home, "pay": pay, "terms": terms} {
-		lacks(name, page, "does not expire", "after the payment{{", "stays with the relay", "stays with us")
+		lacks(name, page, "does not expire", "every sat")
+		if name != "terms" { // the terms name 30 days as what may come
+			lacks(name, page, "after the payment")
+		}
 	}
 
 	l.PoolLife = 30 * 24 * time.Hour
