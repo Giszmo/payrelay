@@ -94,7 +94,7 @@ func TestSponsoredTextNamesSponsorsRoomAndTheStep(t *testing.T) {
 			t.Errorf("kind %d, %d of %d sponsors named, less than a sat of room, no home, monthly, no stop:\n%s", c.what, c.named, c.total, text)
 		}
 	}
-	for every, often := range map[time.Duration]string{3 * 24 * time.Hour: "once in 3 days.", 90 * time.Minute: "once in 2h0m0s."} {
+	for every, often := range map[time.Duration]string{3 * 24 * time.Hour: "once in 3 days.", 90 * time.Minute: "once in 2h0m0s.", 6 * time.Second: "once in 6s.", 14 * 24 * time.Hour: "once in 14 days."} {
 		if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, abc[:1], 1, 5000, every, false); !strings.HasSuffix(text, "at most "+often) {
 			t.Errorf("every %s:\n%s", every, text)
 		}
