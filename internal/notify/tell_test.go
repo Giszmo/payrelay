@@ -2,12 +2,14 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +21,9 @@ type tellEnv struct {
 	t        *Teller
 	now      time.Time
 	sponsors map[nostr.PubKey][]nostr.PubKey
-	sent     [][]nostr.PubKey // the sponsors named in each message
+	sent     [][]nostr.PubKey // the sponsors each message is about
+	notes    []Note
+	putIn    map[nostr.PubKey]int64 // what each sponsor put into its pool
 	to       []nostr.PubKey
 	reach    bool
 	out      Outcome // what Send answers when it reaches the key
@@ -32,7 +36,7 @@ type tellEnv struct {
 }
 
 func newTellEnv(t *testing.T) *tellEnv {
-	e := &tellEnv{now: time.Unix(1_800_000_000, 0), sponsors: map[nostr.PubKey][]nostr.PubKey{}, reach: true, out: Sent}
+	e := &tellEnv{now: time.Unix(1_800_000_000, 0), sponsors: map[nostr.PubKey][]nostr.PubKey{}, putIn: map[nostr.PubKey]int64{}, reach: true, out: Sent}
 	e.t = e.teller(filepath.Join(t.TempDir(), "told.json"))
 	return e
 }
@@ -40,7 +44,12 @@ func newTellEnv(t *testing.T) *tellEnv {
 func (e *tellEnv) teller(path string) *Teller {
 	return &Teller{Path: path, Now: func() time.Time { return e.now },
 		Sponsors: func(pk nostr.PubKey) []nostr.PubKey { return e.sponsors[pk] },
-		Send: func(pk nostr.PubKey, sp []nostr.PubKey, commit func() error) Outcome {
+		PutIn:    func(sp nostr.PubKey) int64 { return e.putIn[sp] },
+		Send: func(n Note, commit func() error) Outcome {
+			pk, sp := n.Key, append(slices.Clone(n.New), n.Again...)
+			if n.Reminder {
+				sp = n.All
+			}
 			e.looks++
 			if !e.reach {
 				return NotSent
@@ -62,6 +71,7 @@ func (e *tellEnv) teller(path string) *Teller {
 			}
 			e.to = append(e.to, pk)
 			e.sent = append(e.sent, slices.Clone(sp))
+			e.notes = append(e.notes, n)
 			return Sent
 		}}
 }
@@ -328,20 +338,282 @@ func TestTellGoesThroughPublishWhateverTheKeyChose(t *testing.T) {
 	}
 }
 
-// One message names three sponsors at most; the others are named in later
-// messages, so the key hears of each by name.
-func TestTellerNamesThreeSponsorsAMessage(t *testing.T) {
+// One message is about every sponsor the key was not told of, however many
+// there are: whoever writes the text names a few and counts the rest. None
+// of them is news afterwards.
+func TestTellerTellsOfAllNewSponsorsAtOnce(t *testing.T) {
 	e := newTellEnv(t)
 	k := key()
-	sp := []nostr.PubKey{key(), key(), key(), key(), key()}
-	e.sponsors[k] = sp
+	sp := []nostr.PubKey{key(), key(), key(), key(), key(), key(), key()}
+	e.sponsors[k] = append(slices.Clone(sp), sp[0], k) // a sponsor named twice and the key itself count for nothing
 	e.signIn(k)
 	e.now = e.now.Add(31 * day)
 	e.signIn(k)
+	if len(e.sent) != 1 || !slices.Equal(e.sent[0], sp) || !slices.Equal(e.notes[0].New, sp) || !slices.Equal(e.notes[0].All, sp) || e.notes[0].Reminder {
+		t.Fatalf("sent %v, want one message about all seven", e.sent)
+	}
+}
+
+// A sponsor that tops up its pool is news again, once per top-up, and the
+// message says which sponsors are new and which topped up.
+func TestTellerTellsAgainWhenASponsorTopsUp(t *testing.T) {
+	e := newTellEnv(t)
+	k, a, b, c := key(), key(), key(), key()
+	e.putIn[a], e.putIn[b] = 500_000, 500_000
+	e.sponsors[k] = []nostr.PubKey{a, b}
+	e.signIn(k)
 	e.now = e.now.Add(31 * day)
 	e.signIn(k)
-	if len(e.sent) != 2 || !slices.Equal(e.sent[0], sp[:3]) || !slices.Equal(e.sent[1], sp[3:]) {
-		t.Fatalf("sent %v, want the first three, then a month later the other two, then nothing", e.sent)
+	if len(e.sent) != 1 {
+		t.Fatalf("sent %v, want nothing without news", e.sent)
+	}
+	e.putIn[a] = 1_000_000
+	e.signIn(k)
+	e.signIn(k)
+	if len(e.sent) != 2 || !slices.Equal(e.notes[1].Again, []nostr.PubKey{a}) || len(e.notes[1].New) != 0 {
+		t.Fatalf("after a top-up sent %+v, want one message about the sponsor that topped up", e.notes)
+	}
+	// the same pool is not news twice, a larger one is, next to a new sponsor
+	e.now = e.now.Add(31 * day)
+	e.signIn(k)
+	if len(e.sent) != 2 {
+		t.Fatalf("told of the same top-up twice: %v", e.sent)
+	}
+	e.putIn[a], e.putIn[c] = 1_500_000, 100_000
+	e.sponsors[k] = []nostr.PubKey{a, b, c}
+	e.signIn(k)
+	if len(e.sent) != 3 || !slices.Equal(e.notes[2].New, []nostr.PubKey{c}) || !slices.Equal(e.notes[2].Again, []nostr.PubKey{a}) {
+		t.Fatalf("sent %+v, want a third message: one new sponsor, one top-up", e.notes)
+	}
+	// a pool that shrank or stayed is no news, and nor is anything without PutIn
+	e.putIn[a] = 1
+	e.now = e.now.Add(31 * day)
+	e.signIn(k)
+	e.t.PutIn = nil
+	e.signIn(k)
+	if len(e.sent) != 3 {
+		t.Fatalf("sent %v without a top-up", e.sent)
+	}
+}
+
+// A top-up that lands while a note is on its way is not lost: the key was
+// told of the pool as it was when the note was decided.
+func TestTellerKeepsThePoolItToldOf(t *testing.T) {
+	e := newTellEnv(t)
+	k, a := key(), key()
+	e.putIn[a] = 500_000
+	e.sponsors[k] = []nostr.PubKey{a}
+	e.midway = func() { e.putIn[a] = 900_000 }
+	e.signIn(k)
+	e.midway = nil
+	e.now = e.now.Add(31 * day)
+	e.signIn(k)
+	if len(e.sent) != 2 || !slices.Equal(e.notes[1].Again, []nostr.PubKey{a}) {
+		t.Fatalf("sent %+v, want the top-up told a month later", e.notes)
+	}
+}
+
+// A key with no news is reminded: after Remind, then after twice that, and
+// so on, Reminders times at most. News starts the count again.
+func TestTellerRemindsAFewTimesEverMoreRarely(t *testing.T) {
+	e := newTellEnv(t)
+	e.t.Every, e.t.Remind, e.t.Reminders = 7*day, 7*day, 3
+	k, a, b := key(), key(), key()
+	e.sponsors[k] = []nostr.PubKey{a}
+	e.signIn(k) // day 0: the news
+	at := func(d int, want int, what string) {
+		t.Helper()
+		e.now = time.Unix(1_800_000_000, 0).Add(time.Duration(d) * day)
+		e.signIn(k)
+		if len(e.sent) != want {
+			t.Fatalf("day %d: %d messages, want %d (%s)", d, len(e.sent), want, what)
+		}
+	}
+	at(6, 1, "too early for a reminder")
+	at(7, 2, "first reminder a week after the news")
+	if n := e.notes[1]; !n.Reminder || !slices.Equal(n.All, []nostr.PubKey{a}) || len(n.New)+len(n.Again) != 0 {
+		t.Fatalf("the reminder: %+v", n)
+	}
+	at(20, 2, "the second waits two weeks")
+	at(21, 3, "second reminder")
+	at(48, 3, "the third waits four weeks")
+	at(49, 4, "third reminder")
+	at(400, 4, "no fourth")
+	if e.t.Told() != 4 || e.t.Reminded() != 3 {
+		t.Fatalf("Told %d Reminded %d, want 4 and 3", e.t.Told(), e.t.Reminded())
+	}
+	// news starts it over, also across a restart
+	e.sponsors[k] = []nostr.PubKey{a, b}
+	at(401, 5, "a new sponsor")
+	if e.notes[4].Reminder {
+		t.Fatal("the news went out as a reminder")
+	}
+	e.t = e.teller(e.t.Path)
+	e.t.Every, e.t.Remind, e.t.Reminders = 7*day, 7*day, 3
+	if err := e.t.Load(); err != nil {
+		t.Fatal(err)
+	}
+	at(407, 5, "too early")
+	at(408, 6, "first reminder after the news")
+	if n := e.notes[5]; !n.Reminder || len(n.All) != 2 {
+		t.Fatalf("the reminder after the restart: %+v", n)
+	}
+	// a key nobody sponsors any more is not reminded, and nor is anybody with reminders off
+	e.sponsors[k] = nil
+	at(500, 6, "no sponsor left")
+	e.sponsors[k] = []nostr.PubKey{a, b}
+	e.t.Remind = 0
+	at(600, 6, "reminders off")
+}
+
+// A reminder that reached nobody does not count as one.
+func TestTellerDoesNotCountAReminderThatReachedNobody(t *testing.T) {
+	e := newTellEnv(t)
+	e.t.Every, e.t.Remind, e.t.Reminders = 7*day, 7*day, 1
+	k, a := key(), key()
+	e.sponsors[k] = []nostr.PubKey{a}
+	e.signIn(k)
+	e.now = e.now.Add(8 * day)
+	e.lost = true
+	e.signIn(k)
+	e.lost = false
+	e.now = e.now.Add(2 * day)
+	e.signIn(k)
+	e.now = e.now.Add(400 * day)
+	e.signIn(k)
+	if len(e.sent) != 2 || !e.notes[1].Reminder {
+		t.Fatalf("sent %+v, want the news and the one reminder", e.notes)
+	}
+}
+
+// A key that said stop gets nothing any more, whatever the news, also after
+// a restart; and a stop that comes while a note is on its way holds even if
+// that note is taken back.
+func TestTellerStopsForGood(t *testing.T) {
+	e := newTellEnv(t)
+	e.t.Every, e.t.Remind, e.t.Reminders = 7*day, 7*day, 3
+	k, never, a, b := key(), key(), key(), key()
+	e.sponsors[k], e.sponsors[never] = []nostr.PubKey{a}, []nostr.PubKey{a}
+	e.signIn(k)
+	if !e.t.Wrote(k) || e.t.Wrote(never) {
+		t.Fatal("Wrote does not say who was written to")
+	}
+	for i, want := range []bool{true, false} {
+		if fresh, err := e.t.Stop(k); err != nil || fresh != want {
+			t.Fatalf("Stop %d: %v, %v", i, fresh, err)
+		}
+	}
+	if fresh, err := e.t.Stop(never); err != nil || !fresh || e.t.Stopped() != 2 || e.t.Wrote(never) {
+		t.Fatalf("Stop for a key never written to: %v, %v; Stopped %d", fresh, err, e.t.Stopped())
+	}
+	e.t = e.teller(e.t.Path)
+	e.t.Every, e.t.Remind, e.t.Reminders = 7*day, 7*day, 3
+	if err := e.t.Load(); err != nil {
+		t.Fatal(err)
+	}
+	e.sponsors[k], e.sponsors[never] = []nostr.PubKey{a, b}, []nostr.PubKey{a, b}
+	e.putIn[a] = 5
+	e.now = e.now.Add(100 * day)
+	e.signIn(k)
+	e.signIn(never)
+	if len(e.sent) != 1 || e.t.Stopped() != 2 {
+		t.Fatalf("sent %v after the stop; Stopped %d", e.sent, e.t.Stopped())
+	}
+	// the stop arrives while the first note to another key is leaving, and that note reaches nobody
+	late := key()
+	e.sponsors[late] = []nostr.PubKey{a}
+	e.midway = func() {
+		if _, err := e.t.Stop(late); err != nil {
+			t.Error(err)
+		}
+	}
+	e.lost = true
+	e.signIn(late)
+	e.midway, e.lost = nil, false
+	e.now = e.now.Add(100 * day)
+	e.signIn(late)
+	if len(e.sent) != 1 || e.t.Stopped() != 3 {
+		t.Fatalf("sent %v to a key that said stop while its note was on the way", e.sent)
+	}
+	// a stop that cannot be written down is an error and does not hold in memory alone
+	other := key()
+	e.sponsors[other] = []nostr.PubKey{a}
+	good := e.t.Path
+	e.t.Path = filepath.Join(filepath.Dir(good), "gone", "told.json")
+	if fresh, err := e.t.Stop(other); err == nil || fresh {
+		t.Fatalf("Stop with the file unwritable: %v, %v", fresh, err)
+	}
+	e.t.Path = good
+	if e.t.Stopped() != 3 {
+		t.Fatalf("Stopped %d after a stop that was not saved", e.t.Stopped())
+	}
+}
+
+// While Hold says so nobody is written to; afterwards it goes on.
+func TestTellerHolds(t *testing.T) {
+	e := newTellEnv(t)
+	k, a := key(), key()
+	e.sponsors[k] = []nostr.PubKey{a}
+	hold := true
+	e.t.Hold = func() bool { return hold }
+	e.signIn(k)
+	if e.looks != 0 {
+		t.Fatal("looked at a key while on hold")
+	}
+	hold = false
+	e.signIn(k)
+	if len(e.sent) != 1 {
+		t.Fatalf("sent %v after the hold", e.sent)
+	}
+}
+
+// A file from before pool sizes were kept: each sponsor named there counts
+// as told with the pool it has at the start, and the key hears nothing for
+// the month the old text promised, whatever the news. After that a later
+// top-up is news.
+func TestTellerTakesOverAnOlderFile(t *testing.T) {
+	e := newTellEnv(t)
+	e.t.Every, e.t.Remind, e.t.Reminders = 7*day, 7*day, 3
+	k, a, b, c := key(), key(), key(), key()
+	at := e.now.Unix()
+	old := `{"` + k.Hex() + `":{"at":` + strconv.FormatInt(at, 10) + `,"of":["` + a.Hex() + `","` + b.Hex() + `","not a key"]}}`
+	if err := os.WriteFile(e.t.Path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.putIn[a], e.putIn[b] = 500_000, 700_000
+	if err := e.t.Load(); err != nil {
+		t.Fatal(err)
+	}
+	var onFile map[string]told
+	raw, _ := os.ReadFile(e.t.Path)
+	if err := json.Unmarshal(raw, &onFile); err != nil {
+		t.Fatal(err)
+	}
+	rec := onFile[k.Hex()]
+	if rec.At != at || len(rec.Of) != 0 || rec.In[a.Hex()] != 500_000 || rec.In[b.Hex()] != 700_000 || rec.Quiet != at+30*86400 {
+		t.Fatalf("taken over as %s", raw)
+	}
+	e.sponsors[k] = []nostr.PubKey{a, b, c}
+	e.putIn[a] = 900_000
+	e.now = e.now.Add(29 * day)
+	e.signIn(k)
+	if len(e.sent) != 0 {
+		t.Fatalf("sent %v within the month the old text promised", e.sent)
+	}
+	e.now = e.now.Add(2 * day)
+	e.signIn(k)
+	if len(e.sent) != 1 || !slices.Equal(e.notes[0].New, []nostr.PubKey{c}) || !slices.Equal(e.notes[0].Again, []nostr.PubKey{a}) {
+		t.Fatalf("after the month sent %+v, want the new sponsor and the top-up", e.notes)
+	}
+	// a second start changes nothing
+	e.t = e.teller(e.t.Path)
+	if err := e.t.Load(); err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(400 * day)
+	e.signIn(k)
+	if len(e.sent) != 1 {
+		t.Fatalf("sent %v after a second start", e.sent)
 	}
 }
 
@@ -399,7 +671,7 @@ func TestTellerOutlivesAPanicInSend(t *testing.T) {
 	k, a := key(), key()
 	e.sponsors[k] = []nostr.PubKey{a}
 	send := e.t.Send
-	e.t.Send = func(nostr.PubKey, []nostr.PubKey, func() error) Outcome { panic("boom") }
+	e.t.Send = func(Note, func() error) Outcome { panic("boom") }
 	done := make(chan struct{})
 	logged := log.Writer()
 	log.SetOutput(io.Discard)

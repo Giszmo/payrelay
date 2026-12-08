@@ -160,8 +160,10 @@ func main() {
 	signerRelays := flag.String("signer-relays", "wss://relay.primal.net,wss://nos.lol", "public relays that carry remote signer messages (NIP-46, kind 24133) for anybody: the pay page names them in the nostrconnect:// link it makes for a signer app (\"\": no such link, only a signer's bunker:// address)")
 	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the pay page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
 	listPrivate := flag.Bool("list-relays-private", false, "for tests on one machine only: relays that somebody's relay list names may be at ws:// and at addresses of this machine and of private networks")
-	tellEvery := flag.Duration("tell-sponsored-every", 0, "tell a key that members sponsor, when it signs in, who sponsors it and how to add the relay: once about each sponsor, and one message per key in this time at most, as a NIP-17 DM from the relay's key; not to keys that paid here or whose relay list names the relay; needs -relay-url and -list-relays (0: nobody is told)")
+	tellEvery := flag.Duration("tell-sponsored-every", 0, "tell a key that members sponsor, when it signs in, who sponsors it and how to add the relay: about each new sponsor and each top-up of a sponsor, and one message per key in this time at most, as a NIP-17 DM from the relay's key; not to keys that paid here or whose relay list names the relay; needs -relay-url and -list-relays (0: nobody is told)")
 	tellPerHour := flag.Int("tell-sponsored-per-hour", 60, "how many sponsored keys an hour are looked up for -tell-sponsored-every")
+	tellRemind := flag.Duration("tell-sponsored-remind", 0, "remind a sponsored key that was told and has no news since, when it signs in this long after the last message; each further reminder waits twice as long (0: no reminders)")
+	tellReminders := flag.Int("tell-sponsored-reminders", 3, "how many reminders in a row a sponsored key gets at most; a new sponsor or a sponsor's top-up starts the count again")
 	toldPath := flag.String("told", "told.json", "which sponsored key was told of which sponsor, and when")
 	funnelEvery := flag.Duration("funnel-every", time.Hour, "how often the \"funnel:\" line is logged, after a first one a minute after the start: page views, invoices, payments and relay lists since the start")
 	memberIPs := flag.String("member-ips", "", "file kept up to date with the addresses members are signed in from, or were until -member-ips-keep ago, one per line (IPv6 as its /64): for a firewall that lets those open more connections than strangers. Members pay for each connection (\"\": not written)")
@@ -443,6 +445,8 @@ func main() {
 						Find: finder.Find, Tell: nt.Tell,
 						Room: func(pk nostr.PubKey) int64 { _, room := ledger.SponsorsOf(pk); return room }}
 					teller = &notify.Teller{Path: *toldPath, Every: *tellEvery, PerHour: *tellPerHour,
+						Remind: *tellRemind, Reminders: *tellReminders,
+						PutIn: func(sp nostr.PubKey) int64 { a, _ := ledger.Account(sp); return a.PoolIn },
 						// a key that paid knows the relay, and one that wants no messages gets none
 						Skip:     func(pk nostr.PubKey) bool { return ledger.Paid(pk) || nt.Refuses(pk) },
 						Sponsors: func(pk nostr.PubKey) []nostr.PubKey { sp, _ := ledger.SponsorsOf(pk); return sp },
@@ -531,7 +535,7 @@ func main() {
 						site.Funnel.Line(), g.Stats.Notified.Load(), st.Asked[0].Load(), st.Asked[1].Load(),
 						st.Paid[0].Load(), st.PaidSats[0].Load(), st.Paid[1].Load(), st.PaidSats[1].Load(), firstPayments.Load(), greeted.Load())
 					if teller != nil {
-						line += fmt.Sprintf(", sponsored keys told=%d", teller.Told())
+						line += fmt.Sprintf(", notes to sponsored keys=%d (reminders %d), keys that stopped them=%d", teller.Told(), teller.Reminded(), teller.Stopped())
 					}
 					if finder != nil && ctx != nil {
 						if n, ok := finder.Count(ctx); ok {

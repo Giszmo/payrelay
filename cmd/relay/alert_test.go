@@ -61,30 +61,42 @@ func TestAdminDMToARelayThatWantsAuth(t *testing.T) {
 }
 
 func TestSponsoredTextNamesSponsorsRoomAndTheStep(t *testing.T) {
-	month := 30 * 24 * time.Hour
-	subject, one := sponsoredText("Mammut", "wss://mammut.example/", "https://mammut.example", []string{"nostr:npub1a"}, 50_400, month)
+	week := 7 * 24 * time.Hour
+	subject, one := sponsoredText("Mammut", "wss://mammut.example/", "https://mammut.example", noteNew, []string{"nostr:npub1a"}, 1, 50_400, week, true)
 	if subject != "Mammut: you are sponsored" {
 		t.Errorf("subject %q", subject)
 	}
-	for _, want := range []string{
-		"nostr:npub1a follows you and sponsors you on Mammut, a Nostr relay that its members pay for by use",
-		"publish on Mammut without paying, for up to 50 sats of use, while that member's pool lasts.",
-		"add wss://mammut.example as a relay you write to and read from",
-		"How it works: https://mammut.example",
-		"once about each sponsor, and at most once a month.",
+	want := "nostr:npub1a sponsors your use of the Mammut Nostr relay. You can publish on Mammut without paying, for up to 50 sats of use.\n\n" +
+		"To use it, open the relay settings of your client and add wss://mammut.example as a relay you write to and read from.\n" +
+		"Rates, conditions and how it works: https://mammut.example\n\n" +
+		"Mammut writes to you about your sponsors at most once a week. Answer \"stop\" and it stops."
+	if one != want {
+		t.Errorf("the note about one new sponsor:\n%s\nwant:\n%s", one, want)
+	}
+	abc := []string{"A", "B", "C", "D", "E"}
+	for _, c := range []struct {
+		what, named, total int
+		start              string
+	}{
+		{noteNew, 2, 2, "A and B sponsor your use of the Mammut Nostr relay."},
+		{noteNew, 3, 3, "A, B and C sponsor your use of the Mammut Nostr relay."},
+		{noteNew, 3, 4, "A, B, C and one more member sponsor your use of the Mammut Nostr relay."},
+		{noteNew, 5, 120, "A, B, C and 117 more members sponsor your use of the Mammut Nostr relay."}, // never more than three names
+		{noteNew, 1, 0, "A sponsors your use of the Mammut Nostr relay."},                             // a total below the names counts as the names
+		{noteToppedUp, 1, 1, "A topped up and keeps sponsoring your use of the Mammut Nostr relay."},
+		{noteToppedUp, 2, 2, "A and B topped up and keep sponsoring your use of the Mammut Nostr relay."},
+		{noteReminder, 1, 1, "A still sponsors your use of the Mammut Nostr relay."},
+		{noteReminder, 3, 9, "A, B, C and 6 more members still sponsor your use of the Mammut Nostr relay."},
 	} {
-		if !strings.Contains(one, want) {
-			t.Errorf("text lacks %q:\n%s", want, one)
+		_, text := sponsoredText("Mammut", "wss://mammut.example/", "", c.what, abc[:c.named], c.total, 999, 30*24*time.Hour, false)
+		if !strings.HasPrefix(text, c.start+" You can publish on Mammut without paying.\n\n") || strings.Contains(text, "how it works") ||
+			!strings.HasSuffix(text, "Mammut writes to you about your sponsors at most once a month.") {
+			t.Errorf("kind %d, %d of %d sponsors named, less than a sat of room, no home, monthly, no stop:\n%s", c.what, c.named, c.total, text)
 		}
 	}
-	for n, want := range map[int]string{
-		2: "A and B follow you and sponsor you on Mammut",
-		3: "A, B and C follow you and sponsor you on Mammut",
-	} {
-		_, text := sponsoredText("Mammut", "wss://mammut.example/", "", []string{"A", "B", "C"}[:n], 999, time.Hour)
-		if !strings.HasPrefix(text, want) || !strings.Contains(text, "without paying, while those members' pools last.") || strings.Contains(text, "How it works") ||
-			!strings.Contains(text, "at most once in 1h0m0s.") {
-			t.Errorf("%d sponsors, less than a sat of room, no home, hourly:\n%s", n, text)
+	for every, often := range map[time.Duration]string{3 * 24 * time.Hour: "once in 3 days.", 90 * time.Minute: "once in 2h0m0s."} {
+		if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, abc[:1], 1, 5000, every, false); !strings.HasSuffix(text, "at most "+often) {
+			t.Errorf("every %s:\n%s", every, text)
 		}
 	}
 }
@@ -138,7 +150,7 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 				}
 				return c.took, c.unsure, nil
 			}}
-		if got := n.send(k, []nostr.PubKey{a, b}, func() error { commits++; return nil }); got != c.want || told != c.told {
+		if got := n.send(notify.Note{Key: k, New: []nostr.PubKey{a, b}}, func() error { commits++; return nil }); got != c.want || told != c.told {
 			t.Errorf("%s: outcome %d (Tell called: %v), want %d (%v)", name, got, told, c.want, c.told)
 		}
 		// whatever left was written down first, once; nothing is written down for a key that gets nothing
@@ -146,7 +158,7 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 			t.Errorf("%s: commit called %d times, want %d", name, commits, wantCommits)
 		}
 		if c.want == notify.Sent {
-			if !strings.HasPrefix(text, "nostr:"+nip19.EncodeNpub(a)+" and nostr:"+nip19.EncodeNpub(b)+" follow you") {
+			if !strings.HasPrefix(text, "nostr:"+nip19.EncodeNpub(a)+" and nostr:"+nip19.EncodeNpub(b)+" sponsor your use of the Mammut Nostr relay.") {
 				t.Errorf("%s: text %q", name, text)
 			}
 			if c.found.List != nil && !slices.Equal(inbox, []string{"wss://in.example/", "wss://both.example/"}) {
@@ -165,10 +177,36 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 			t.Error("sent although the record could not be written")
 			return 1, 0, nil
 		}}
-	if n.send(k, []nostr.PubKey{a}, func() error { return stop }) != notify.NotSent {
+	if n.send(notify.Note{Key: k, New: []nostr.PubKey{a}}, func() error { return stop }) != notify.NotSent {
 		t.Error("Sent although the record could not be written")
 	}
-	if (&sponsorNote{}).send(k, nil, nil) != notify.NotSent {
+	if (&sponsorNote{}).send(notify.Note{Key: k}, nil) != notify.NotSent || (&sponsorNote{}).send(notify.Note{Key: k, Reminder: true}, nil) != notify.NotSent {
 		t.Error("a note about no sponsor")
+	}
+	// which note it is: new sponsors are named before those that topped up, a
+	// top-up alone and a reminder say so, and beyond three names the rest are counted
+	c, d, e := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	link := func(pk nostr.PubKey) string { return "nostr:" + nip19.EncodeNpub(pk) }
+	for name, c := range map[string]struct {
+		note notify.Note
+		want string
+	}{
+		"new and topped up": {notify.Note{Key: k, New: []nostr.PubKey{b}, Again: []nostr.PubKey{a}}, link(b) + " and " + link(a) + " sponsor your use"},
+		"topped up":         {notify.Note{Key: k, Again: []nostr.PubKey{a}, All: []nostr.PubKey{a, b}}, link(a) + " topped up and keeps sponsoring your use"},
+		"reminder":          {notify.Note{Key: k, Reminder: true, All: []nostr.PubKey{a, b}}, link(a) + " and " + link(b) + " still sponsor your use"},
+		"five":              {notify.Note{Key: k, New: []nostr.PubKey{a, b, c}, Again: []nostr.PubKey{d, e}}, link(a) + ", " + link(b) + ", " + link(c) + " and 2 more members sponsor your use"},
+	} {
+		var text string
+		n := &sponsorNote{Relay: "Mammut", Address: "wss://mammut.example/", Every: 7 * 24 * time.Hour, Stop: true,
+			Find: func(context.Context, nostr.PubKey) relaylist.Found { return relaylist.Found{Looked: true} },
+			Room: func(nostr.PubKey) int64 { return 50_000 },
+			Tell: func(_ context.Context, _ nostr.PubKey, _ []string, tx string, ready func() error) (int, int, error) {
+				text = tx
+				return 1, 0, ready()
+			}}
+		if n.send(c.note, func() error { return nil }) != notify.Sent || !strings.HasPrefix(text, c.want+" of the Mammut Nostr relay. ") ||
+			!strings.HasSuffix(text, "at most once a week. Answer \"stop\" and it stops.") || strings.Count(text, "nostr:npub1") > 3 {
+			t.Errorf("%s:\n%s", name, text)
+		}
 	}
 }

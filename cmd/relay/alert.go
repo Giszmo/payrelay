@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -137,31 +138,75 @@ func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Ac
 	return s
 }
 
+// What a note to a sponsored key is about.
+const (
+	noteNew      = iota // sponsors it was not told of (and maybe some that topped up)
+	noteToppedUp        // only sponsors that topped up
+	noteReminder        // nothing new
+)
+
+// mostNames is how many sponsors a note names; the rest are counted.
+const mostNames = 3
+
 // sponsoredText tells a key that members sponsor what that means and the
-// one step it takes to use it. sponsors are the members it is told of now,
-// one to three, as they are to be named (nostr: links, which clients show
-// as names); roomMsat is what the key may still draw from all its sponsors;
-// every is the least time between two such messages to one key.
-func sponsoredText(relay, address, home string, sponsors []string, roomMsat int64, every time.Duration) (subject, text string) {
-	who, verb, it := sponsors[0], "follows you and sponsors you", "that member's pool lasts"
-	if n := len(sponsors); n > 1 {
-		verb, it = "follow you and sponsor you", "those members' pools last"
-		who = strings.Join(sponsors[:n-1], ", ") + " and " + sponsors[n-1]
+// one step it takes to use it. names are the sponsors as they are to be
+// named (nostr: links, which clients show as names), mostNames at most, and
+// total how many sponsors the note is about; what says which kind of note
+// it is; roomMsat is what the key may still draw from all its sponsors;
+// every is the least time between two such messages to one key; stop says
+// whether an answer "stop" is read.
+func sponsoredText(relay, address, home string, what int, names []string, total int, roomMsat int64, every time.Duration, stop bool) (subject, text string) {
+	names = names[:min(len(names), mostNames)]
+	total = max(total, len(names))
+	who, one := names[0], total == 1
+	switch more := total - len(names); {
+	case more == 1:
+		who = strings.Join(names, ", ") + " and one more member"
+	case more > 1:
+		who = fmt.Sprintf("%s and %d more members", strings.Join(names, ", "), more)
+	case len(names) > 1:
+		who = strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 	}
-	upTo := ""
+	verb := "sponsor"
+	switch what {
+	case noteToppedUp:
+		verb = "topped up and keep sponsoring"
+		if one {
+			verb = "topped up and keeps sponsoring"
+		}
+	case noteReminder:
+		verb = "still sponsor"
+		if one {
+			verb = "still sponsors"
+		}
+	default:
+		if one {
+			verb = "sponsors"
+		}
+	}
+	text = fmt.Sprintf("%s %s your use of the %s Nostr relay.", who, verb, relay)
 	if sats := roomMsat / 1000; sats >= 1 {
-		upTo = fmt.Sprintf(" for up to %d sats of use,", sats)
+		text += fmt.Sprintf(" You can publish on %s without paying, for up to %d sats of use.", relay, sats)
+	} else {
+		text += fmt.Sprintf(" You can publish on %s without paying.", relay)
 	}
-	text = fmt.Sprintf("%s %s on %s, a Nostr relay that its members pay for by use: part of what a member pays is for the people it follows. So you can publish on %s without paying,%s while %s.", who, verb, relay, relay, upTo, it)
 	text += "\n\nTo use it, open the relay settings of your client and add " + strings.TrimSuffix(address, "/") + " as a relay you write to and read from."
 	if home != "" {
-		text += "\nHow it works: " + home
+		text += "\nRates, conditions and how it works: " + home
 	}
-	often := "once a month"
-	if every < 28*24*time.Hour {
-		often = "once in " + every.String()
+	often := "once in " + every.Round(time.Hour).String()
+	switch d := every.Round(time.Hour); {
+	case d == 7*24*time.Hour:
+		often = "once a week"
+	case d >= 28*24*time.Hour && d <= 31*24*time.Hour:
+		often = "once a month"
+	case d%(24*time.Hour) == 0:
+		often = fmt.Sprintf("once in %d days", d/(24*time.Hour))
 	}
-	text += fmt.Sprintf("\n\n%s writes to you once about each sponsor, and at most %s.", relay, often)
+	text += fmt.Sprintf("\n\n%s writes to you about your sponsors at most %s.", relay, often)
+	if stop {
+		text += " Answer \"stop\" and it stops."
+	}
 	return relay + ": you are sponsored", text
 }
 
@@ -175,16 +220,27 @@ const minRoom = 1000
 type sponsorNote struct {
 	Relay, Address, Home string
 	Every                time.Duration
-	Find                 func(ctx context.Context, pk nostr.PubKey) relaylist.Found
-	Room                 func(pk nostr.PubKey) int64 // millisats pk may still draw from its sponsors
+	// Stop: answers to the relay's key are read, so the note may say that
+	// "stop" ends it.
+	Stop bool
+	Find func(ctx context.Context, pk nostr.PubKey) relaylist.Found
+	Room func(pk nostr.PubKey) int64 // millisats pk may still draw from its sponsors
 	// Tell sends the note (notify.Notifier.Tell).
 	Tell func(ctx context.Context, pk nostr.PubKey, inbox []string, text string, ready func() error) (took, unsure int, err error)
 }
 
-// send is notify.Teller's Send: commit writes down that pk was told and is
-// called right before the note leaves.
-func (s *sponsorNote) send(pk nostr.PubKey, sponsors []nostr.PubKey, commit func() error) notify.Outcome {
-	if len(sponsors) == 0 {
+// send is notify.Teller's Send: commit writes down that the key was told
+// and is called right before the note leaves.
+func (s *sponsorNote) send(n notify.Note, commit func() error) notify.Outcome {
+	pk := n.Key
+	what, about := noteNew, append(slices.Clone(n.New), n.Again...) // those never named come first
+	switch {
+	case n.Reminder:
+		what, about = noteReminder, n.All
+	case len(n.New) == 0:
+		what = noteToppedUp
+	}
+	if len(about) == 0 {
 		return notify.NotSent
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -200,13 +256,13 @@ func (s *sponsorNote) send(pk nostr.PubKey, sponsors []nostr.PubKey, commit func
 	if room < minRoom {
 		return notify.NotSent
 	}
-	names := make([]string, len(sponsors))
-	for i, sp := range sponsors {
+	names := make([]string, 0, mostNames)
+	for _, sp := range about[:min(len(about), mostNames)] {
 		// no profile name: it is whatever the sponsor calls itself, and
 		// this message carries the relay's word
-		names[i] = "nostr:" + nip19.EncodeNpub(sp)
+		names = append(names, "nostr:"+nip19.EncodeNpub(sp))
 	}
-	_, text := sponsoredText(s.Relay, s.Address, s.Home, names, room, s.Every)
+	_, text := sponsoredText(s.Relay, s.Address, s.Home, what, names, len(about), room, s.Every, s.Stop)
 	var inbox []string
 	if f.List != nil {
 		inbox = relaylist.Reads(*f.List)
@@ -221,6 +277,7 @@ func (s *sponsorNote) send(pk nostr.PubKey, sponsors []nostr.PubKey, commit func
 	}
 	// a relay that was sent the note and did not answer may hold it: the
 	// key counts as told, or it would get the note again and again
-	log.Printf("tell %s: told of %d sponsors, taken by %d relays, %d more did not answer", pk.Hex(), len(sponsors), took, unsure)
+	kind := [...]string{"told of", "told of the top-up of", "reminded of"}[what]
+	log.Printf("tell %s: %s %d sponsors, taken by %d relays, %d more did not answer", pk.Hex(), kind, len(about), took, unsure)
 	return notify.Sent
 }
