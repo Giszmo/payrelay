@@ -380,10 +380,16 @@ func (w *Watcher) collect(ctx context.Context, inbox, mutes []nostr.Filter) (in,
 	}
 	seenIn, seenMu := map[nostr.ID]bool{}, map[nostr.ID]bool{}
 	add := func(list *[]found, seen map[nostr.ID]bool, e nostr.Event, url string) {
-		if !seen[e.ID] {
-			seen[e.ID] = true
-			*list = append(*list, found{e, url})
+		if seen[e.ID] {
+			return
 		}
+		// checked here, before it counts as seen: a copy with a broken
+		// signature must not stand in for the real one from another relay
+		if !e.CheckID() || !e.VerifySignature() {
+			return
+		}
+		seen[e.ID] = true
+		*list = append(*list, found{e, url})
 	}
 	if w.Local != nil {
 		answered = true
@@ -805,6 +811,19 @@ func (w *Watcher) Line() string {
 	}
 	return fmt.Sprintf("private messages=%d (%d from keys we wrote to) public notes=%d reactions=%d reports=%d by %d keys (%d we wrote to) mute lists=%d (%d)",
 		st.Private, st.PrivateTold, st.Notes, st.Reactions, st.ReportsAll, reporters, rTold, muters, mTold)
+}
+
+// Against reports whether pk reported the relay's key or names it on its
+// public mute list, as far as the watcher saw.
+func (w *Watcher) Against(pk nostr.PubKey) bool {
+	hex := pk.Hex()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.st.Reports[hex]; ok {
+		return true
+	}
+	m, ok := w.st.Mutes[hex]
+	return ok && !m.Off
 }
 
 // Reported is how many keys reported the relay's key or put it on their

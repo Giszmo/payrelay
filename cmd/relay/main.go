@@ -325,8 +325,11 @@ func main() {
 		// no key or nobody is to look. Hooks are set before it runs.
 		var watcher *watch.Watcher
 		if haveKey {
-			watcher = newWatcher(relaySK, *watchRelays, *watchState, *watchEvery, *watchAlertEvery,
-				func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) },
+			// The relay's own store is not asked: a member may store events
+			// of many megabytes that name the key, and reading those every
+			// pass is not worth what they could say. Whoever answers the
+			// relay's key in public or in private does it on other relays too.
+			watcher = newWatcher(relaySK, *watchRelays, *watchState, *watchEvery, *watchAlertEvery, nil,
 				func(text string) { tellAdmin(*relayName + ": " + text) })
 		}
 		// SIGUSR1 sends the admin a test message, to check that alerts
@@ -467,7 +470,10 @@ func main() {
 						Remind: *tellRemind, Reminders: *tellReminders,
 						PutIn: ledger.PutIn,
 						// a key that paid knows the relay, and one that wants no messages gets none
-						Skip:     func(pk nostr.PubKey) bool { return ledger.Paid(pk) || nt.Refuses(pk) },
+						// nor one that reported the relay's key or mutes it
+						Skip: func(pk nostr.PubKey) bool {
+							return ledger.Paid(pk) || nt.Refuses(pk) || (watcher != nil && watcher.Against(pk))
+						},
 						Sponsors: func(pk nostr.PubKey) []nostr.PubKey { sp, _ := ledger.SponsorsOf(pk); return sp },
 						Send:     note.send}
 					if err := teller.Load(); err != nil {
@@ -493,7 +499,14 @@ func main() {
 								stop(from, "it answered stop")
 							}
 						}
-						watcher.OnReport = func(from nostr.PubKey) { stop(from, "it reported or muted the relay's key") }
+						// only for a key that got a note, like the stop
+						// word: anybody can sign a report. One that was
+						// never written to stays unwritten through Skip.
+						watcher.OnReport = func(from nostr.PubKey) {
+							if teller.Wrote(from) {
+								stop(from, "it reported or muted the relay's key")
+							}
+						}
 						if *tellMaxReports > 0 {
 							teller.Hold = reportBrake(*tellMaxReports, billing.Period, watcher.Reported, time.Now,
 								func(text string) { tellAdmin(*relayName + ": " + text) })

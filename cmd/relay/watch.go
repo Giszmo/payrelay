@@ -30,7 +30,10 @@ func newWatcher(sk nostr.SecretKey, relays, path string, every, alertEvery time.
 		}
 	}
 	if err := w.Load(); err != nil {
-		log.Fatalf("-watch-state: %v", err)
+		// not worth the relay: without its file the watcher would tell of
+		// everything again, so nobody watches until the file is put right
+		log.Printf("watch: -watch-state: %v: nobody watches what is sent to the relay's key until that is put right", err)
+		return nil
 	}
 	log.Printf("watch: looking every %s on %d relays for what is sent to the relay's key; so far: %s", every, len(w.Relays), w.Line())
 	return w

@@ -231,11 +231,11 @@ func saysStop(text string) bool {
 
 // reportBrake is notify.Teller's Hold: it says true while most or more of
 // the keys the relay wrote to have reported or muted its key within the
-// given time, as reported counts them, and it tells alert once each time
-// that begins. It asks reported at most once a minute.
+// given time, as reported counts them, and it tells alert when that begins,
+// once a day at most. It asks reported at most once a minute.
 func reportBrake(most int, within time.Duration, reported func(within time.Duration) (all, told int), now func() time.Time, alert func(text string)) func() bool {
 	var mu sync.Mutex
-	var asked time.Time
+	var asked, alerted time.Time
 	held := false
 	return func() bool {
 		mu.Lock()
@@ -249,8 +249,17 @@ func reportBrake(most int, within time.Duration, reported func(within time.Durat
 			case held && !was:
 				text := fmt.Sprintf("%d of the keys the relay wrote to reported or muted its key in the last %s: the notes to sponsored keys are paused. They go on by themselves when fewer than %d such keys are left in that time, or at once with a higher -tell-sponsored-max-reports.", told, web.Span(within), most)
 				log.Printf("tell: %s", text)
-				if alert != nil {
-					go alert(text)
+				// a key that mutes and unmutes in turns must not make this a stream
+				if alert != nil && (alerted.IsZero() || t.Sub(alerted) >= 24*time.Hour || t.Before(alerted)) {
+					alerted = t
+					go func() {
+						defer func() {
+							if r := recover(); r != nil {
+								log.Printf("tell: telling the admin: %v", r)
+							}
+						}()
+						alert(text)
+					}()
 				}
 			case !held && was:
 				log.Printf("tell: fewer than %d keys the relay wrote to reported or muted its key in the last %s: the notes to sponsored keys go on", most, web.Span(within))

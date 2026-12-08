@@ -683,3 +683,54 @@ func TestLoadRefusesAFileItCannotRead(t *testing.T) {
 		t.Error("a state file that cannot be written was accepted")
 	}
 }
+
+// A relay that answers first with a copy whose signature is broken does not
+// hide the real event another relay has: the copy is thrown out before it
+// counts as seen.
+func TestAForgedCopyDoesNotHideTheRealOne(t *testing.T) {
+	a := nostr.Generate()
+	real := signed(t, a, kindReport, at(-time.Hour), "spam", nostr.Tag{"p", relayPK.Hex(), "spam"})
+	bad := real
+	bad.Sig[5] ^= 1
+	hostile := newFake(t, bad)
+	honest := newFake(t, real)
+	honest.before = func(func(string), string) { time.Sleep(300 * time.Millisecond) }
+	var r rec
+	w := watcher(t, t.TempDir(), &r, hostile, honest)
+	for range 3 {
+		w.Pass(context.Background())
+	}
+	if _, reports, _ := r.get(); len(reports) != 1 || reports[0] != nostr.GetPublicKey(a).Hex() {
+		t.Fatalf("reports handled with a hostile relay answering first: %v, want the one real report once", reports)
+	}
+	// and the hostile relay alone gets nothing counted
+	var r2 rec
+	w2 := watcher(t, t.TempDir(), &r2, hostile)
+	w2.Pass(context.Background())
+	if _, reports, _ := r2.get(); len(reports) != 0 {
+		t.Fatalf("a report with a broken signature counted: %v", reports)
+	}
+}
+
+// Against names the keys that reported the relay's key or mute it now, and
+// nobody else.
+func TestAgainstNamesReportersAndMuters(t *testing.T) {
+	a, b, c := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	report := signed(t, a, kindReport, at(-time.Hour), "spam", nostr.Tag{"p", relayPK.Hex(), "spam"})
+	mutes := signed(t, b, kindMutes, at(-time.Hour), "", nostr.Tag{"p", relayPK.Hex()})
+	note := signed(t, c, kindNote, at(-time.Hour), "thanks", nostr.Tag{"p", relayPK.Hex()})
+	var r rec
+	w := watcher(t, t.TempDir(), &r, newFake(t, report, mutes, note))
+	if w.Against(nostr.GetPublicKey(a)) {
+		t.Fatal("against before anything was seen")
+	}
+	w.Pass(context.Background())
+	for name, c := range map[string]struct {
+		sk   nostr.SecretKey
+		want bool
+	}{"the reporter": {a, true}, "the muter": {b, true}, "the one who said thanks": {c, false}} {
+		if got := w.Against(nostr.GetPublicKey(c.sk)); got != c.want {
+			t.Errorf("%s: Against = %v", name, got)
+		}
+	}
+}

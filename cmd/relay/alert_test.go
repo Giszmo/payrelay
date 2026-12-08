@@ -265,14 +265,22 @@ func TestReportBrake(t *testing.T) {
 	step(time.Minute, 9, 2, false, "they aged out")
 	step(time.Minute, 9, 5, true, "and again")
 	select {
-	case <-alerts:
-	case <-time.After(2 * time.Second):
-		t.Fatal("no alert when the hold began again")
-	}
-	select {
 	case text := <-alerts:
-		t.Fatalf("a third alert: %q", text)
+		t.Fatalf("a second alert within the day: %q", text)
 	case <-time.After(50 * time.Millisecond):
 	}
+	step(time.Minute, 9, 0, false, "released")
+	step(25*time.Hour, 9, 5, true, "and held again a day later")
+	select {
+	case <-alerts:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no alert when the hold began again a day later")
+	}
+	// an alert that panics takes nothing down
+	boom := reportBrake(1, time.Hour, func(time.Duration) (int, int) { return 1, 1 }, func() time.Time { return now }, func(string) { panic("boom") })
+	if !boom() {
+		t.Error("no hold")
+	}
+	time.Sleep(50 * time.Millisecond)
 	step(-time.Hour, 0, 0, false, "a clock set back asks again")
 }
