@@ -37,11 +37,11 @@ func TestPoolShareWithALifeIsAPartOfItsOwn(t *testing.T) {
 	if a.Balance != 500_000 || a.Pool != 0 || a.PoolIn != 0 || a.PartsIn != 500_000 || len(a.Parts) != 1 {
 		t.Fatalf("1000 sats paid: %+v", a)
 	}
-	if p := a.Parts[0]; p.At != now.Unix() || p.In != 500_000 || p.Left != 500_000 || len(p.By) != 0 {
+	if p := a.Parts[0]; p.At != now.Unix() || p.Ends != now.Add(month).Unix() || p.In != 500_000 || p.Left != 500_000 || len(p.By) != 0 {
 		t.Fatalf("part %+v", p)
 	}
-	if a.PoolLeft(*now, month) != 500_000 || a.PoolPutIn() != 500_000 {
-		t.Fatalf("left %d put in %d", a.PoolLeft(*now, month), a.PoolPutIn())
+	if a.PoolLeft(*now) != 500_000 || a.PoolPutIn() != 500_000 {
+		t.Fatalf("left %d put in %d", a.PoolLeft(*now), a.PoolPutIn())
 	}
 	if !l.Known(alice) || !l.Paid(alice) {
 		t.Fatal("a payer with a part is not known")
@@ -105,7 +105,7 @@ func TestFollowIsCappedPartByPart(t *testing.T) {
 		t.Fatalf("parts %+v", a.Parts)
 	}
 	// the first part ends: g is left with its tenth of the second
-	*now = time.Unix(a.Parts[0].At, 0).Add(month)
+	*now = time.Unix(a.Parts[0].Ends, 0)
 	if _, room := l.SponsorsOf(g); room != 5_000 {
 		t.Fatalf("room once the first part ended: %d", room)
 	}
@@ -165,7 +165,7 @@ func TestPoolFromBeforeNeverLapses(t *testing.T) {
 	if a.Pool != 500_000 || a.PoolIn != 500_000 || a.Lapsed != 0 || len(a.Parts) != 0 || len(*lapsed) != 0 {
 		t.Fatalf("ten years later: %+v, lapsed %v", a, *lapsed)
 	}
-	if a.PoolLeft(*now, month) != 500_000 || l.Tier(f) != gate.T2 {
+	if a.PoolLeft(*now) != 500_000 || l.Tier(f) != gate.T2 {
 		t.Fatal("the pool from before is gone")
 	}
 	queries(l, f, 60_000)
@@ -185,8 +185,8 @@ func TestPartLapsesWhenItsLifeIsOver(t *testing.T) {
 	// the last second of its life
 	*now = paid.Add(month - time.Second)
 	a, _ := l.Account(alice)
-	if _, room := l.SponsorsOf(f); room != 30_000 || l.Tier(f) != gate.T2 || a.PoolLeft(*now, month) != 480_000 {
-		t.Fatalf("a second before the end: room %d tier %v left %d", room, l.Tier(f), a.PoolLeft(*now, month))
+	if _, room := l.SponsorsOf(f); room != 30_000 || l.Tier(f) != gate.T2 || a.PoolLeft(*now) != 480_000 {
+		t.Fatalf("a second before the end: room %d tier %v left %d", room, l.Tier(f), a.PoolLeft(*now))
 	}
 	if l.Flush(); len(*lapsed) != 0 {
 		t.Fatalf("lapsed a second early: %+v", *lapsed)
@@ -194,8 +194,8 @@ func TestPartLapsesWhenItsLifeIsOver(t *testing.T) {
 	// its life is over: it counts for nothing at once, before any flush
 	*now = paid.Add(month)
 	a, _ = l.Account(alice)
-	if sp, room := l.SponsorsOf(f); room != 0 || len(sp) != 0 || l.Tier(f) != gate.T3 || a.PoolLeft(*now, month) != 0 {
-		t.Fatalf("at the end: sponsors %v room %d tier %v left %d", sp, room, l.Tier(f), a.PoolLeft(*now, month))
+	if sp, room := l.SponsorsOf(f); room != 0 || len(sp) != 0 || l.Tier(f) != gate.T3 || a.PoolLeft(*now) != 0 {
+		t.Fatalf("at the end: sponsors %v room %d tier %v left %d", sp, room, l.Tier(f), a.PoolLeft(*now))
 	}
 	if len(a.Parts) != 1 || a.Lapsed != 0 {
 		t.Fatalf("booked without a flush: %+v", a)
@@ -206,7 +206,7 @@ func TestPartLapsesWhenItsLifeIsOver(t *testing.T) {
 	if len(a.Parts) != 0 || a.Lapsed != 480_000 || a.PartsIn != 500_000 || a.Balance != 500_000 || a.PoolPutIn() != 500_000 {
 		t.Fatalf("after the flush: %+v", a)
 	}
-	if len(*lapsed) != 1 || (*lapsed)[0].pk != alice || (*lapsed)[0].part.Left != 480_000 || (*lapsed)[0].part.At != paid.Unix() {
+	if len(*lapsed) != 1 || (*lapsed)[0].pk != alice || (*lapsed)[0].part.Left != 480_000 || (*lapsed)[0].part.At != paid.Unix() || (*lapsed)[0].part.Ends != paid.Add(month).Unix() {
 		t.Fatalf("lapsed %+v", *lapsed)
 	}
 	l.Flush()
@@ -316,7 +316,7 @@ func TestSaveLoadKeepsParts(t *testing.T) {
 	}
 	l2.SetSponsors(Sponsors{f: {alice}})
 	a, _ := l2.Account(alice)
-	if len(a.Parts) != 1 || a.Parts[0].Left != 47_000 || a.Parts[0].In != 50_000 || a.Parts[0].At != now.Unix() || a.Parts[0].By[f.Hex()] != 3_000 || a.PartsIn != 50_000 || a.Balance != 50_000 {
+	if len(a.Parts) != 1 || a.Parts[0].Left != 47_000 || a.Parts[0].In != 50_000 || a.Parts[0].At != now.Unix() || a.Parts[0].Ends != now.Add(month).Unix() || a.Parts[0].By[f.Hex()] != 3_000 || a.PartsIn != 50_000 || a.Balance != 50_000 {
 		t.Fatalf("payer %+v", a)
 	}
 	if fa, _ := l2.Account(f); fa.FromParts != 3_000 {
@@ -345,23 +345,91 @@ func TestSaveLoadKeepsParts(t *testing.T) {
 	}
 }
 
-// with the life taken away again, the parts that are left have no end, and
-// new payments go where they went before
-func TestLifeTakenAwayKeepsTheParts(t *testing.T) {
+// a part keeps the end it got when it was paid: taking the life away later
+// does not make it last, and does not end it early
+func TestLifeTakenAwayLeavesThePartsEndAlone(t *testing.T) {
 	l, now, lapsed := lifeLedger()
 	alice, f := key(), key()
 	l.Credit(alice, 1_000_000)
+	paid := *now
 	l.SetSponsors(Sponsors{f: {alice}})
 	l.PoolLife = 0
-	*now = now.Add(3 * month)
-	l.Flush()
-	a, _ := l.Account(alice)
-	if len(a.Parts) != 1 || a.Lapsed != 0 || len(*lapsed) != 0 || a.PoolLeft(*now, 0) != 500_000 || l.Tier(f) != gate.T2 {
-		t.Fatalf("%+v", a)
-	}
+	// the payment made without a life goes where it went before
+	*now = paid.Add(24 * time.Hour)
 	l.Credit(alice, 1_000_000)
-	if a, _ := l.Account(alice); len(a.Parts) != 1 || a.Pool != 500_000 || a.PoolIn != 500_000 || a.PoolPutIn() != 1_000_000 {
+	a, _ := l.Account(alice)
+	if len(a.Parts) != 1 || a.Parts[0].Ends != paid.Add(month).Unix() || a.Pool != 500_000 || a.PoolIn != 500_000 || a.PoolPutIn() != 1_000_000 {
 		t.Fatalf("payment without a life: %+v", a)
+	}
+	// a second before its end the part is as it was
+	*now = paid.Add(month - time.Second)
+	l.Flush()
+	a, _ = l.Account(alice)
+	if _, room := l.SponsorsOf(f); len(a.Parts) != 1 || a.Lapsed != 0 || len(*lapsed) != 0 || a.PoolLeft(*now) != 1_000_000 || room != 100_000 {
+		t.Fatalf("a second before the part's end: %+v, room %d", a, room)
+	}
+	// at its end it is over, though pools have no life now
+	*now = paid.Add(month)
+	if _, room := l.SponsorsOf(f); a.PoolLeft(*now) != 500_000 || room != 50_000 {
+		t.Fatalf("at the part's end: left %d room %d", a.PoolLeft(*now), room)
+	}
+	l.Flush()
+	a, _ = l.Account(alice)
+	if len(a.Parts) != 0 || a.Lapsed != 500_000 || len(*lapsed) != 1 || a.Pool != 500_000 {
+		t.Fatalf("after the part's end: %+v", a)
+	}
+}
+
+// a life that is changed holds for the payments made from then on: the
+// parts paid before keep their ends, a shorter life does not cut them and a
+// longer one does not stretch them
+func TestLifeChangedLeavesTheEndsOfPaidPartsAlone(t *testing.T) {
+	l, now, lapsed := lifeLedger()
+	alice, f := key(), key()
+	l.Credit(alice, 1_000_000) // ends a month from here
+	first := *now
+	l.SetSponsors(Sponsors{f: {alice}})
+	l.PoolLife = 7 * 24 * time.Hour
+	*now = first.Add(24 * time.Hour)
+	l.Credit(alice, 1_000_000) // ends a week from here
+	second := *now
+	l.PoolLife = 3 * month
+	*now = first.Add(2 * 24 * time.Hour)
+	l.Credit(alice, 1_000_000) // ends three months from here
+	third := *now
+	a, _ := l.Account(alice)
+	if len(a.Parts) != 3 || a.Parts[0].Ends != first.Add(month).Unix() || a.Parts[1].Ends != second.Add(7*24*time.Hour).Unix() || a.Parts[2].Ends != third.Add(3*month).Unix() {
+		t.Fatalf("ends %+v", a.Parts)
+	}
+	// ten days in: a shorter life since did not cut the first part, and
+	// the second went at its own week
+	*now = first.Add(10 * 24 * time.Hour)
+	l.Flush()
+	a, _ = l.Account(alice)
+	if len(a.Parts) != 2 || a.Parts[0].At != first.Unix() || a.Parts[1].At != third.Unix() || a.Lapsed != 500_000 || len(*lapsed) != 1 || (*lapsed)[0].part.At != second.Unix() {
+		t.Fatalf("ten days in: %+v, lapsed %+v", a, *lapsed)
+	}
+	if _, room := l.SponsorsOf(f); room != 100_000 {
+		t.Fatalf("room ten days in: %d", room)
+	}
+	// the first part ends at its month, though the life is three now
+	*now = first.Add(month)
+	l.Flush()
+	a, _ = l.Account(alice)
+	if len(a.Parts) != 1 || a.Parts[0].At != third.Unix() || a.Lapsed != 1_000_000 {
+		t.Fatalf("a month in: %+v", a)
+	}
+	// and the third lives its three months
+	*now = third.Add(3*month - time.Second)
+	if l.Flush(); l.Tier(f) != gate.T2 {
+		t.Fatal("the part paid with three months of life ended early")
+	}
+	*now = third.Add(3 * month)
+	if l.Flush(); l.Tier(f) != gate.T3 {
+		t.Fatal("the part paid with three months of life outlived them")
+	}
+	if a, _ = l.Account(alice); len(a.Parts) != 0 || a.Lapsed != 1_500_000 {
+		t.Fatalf("at the end: %+v", a)
 	}
 }
 

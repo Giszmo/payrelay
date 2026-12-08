@@ -464,6 +464,12 @@ func TestAccountAndSheetShowPoolLife(t *testing.T) {
 	if got := getSheet()["sponsor_pool_life_s"]; got != 2592000.0 {
 		t.Fatalf("sheet: sponsor_pool_life_s %v", got)
 	}
+	// the life is changed after the payments: the sheet says the new one,
+	// and each part keeps the end it was paid with
+	l.PoolLife = 7 * 24 * time.Hour
+	if got := getSheet()["sponsor_pool_life_s"]; got != 604800.0 {
+		t.Fatalf("sheet after the change: sponsor_pool_life_s %v", got)
+	}
 	acct = account()
 	parts, _ := acct["pool_parts"].([]any)
 	if acct["pool_sats"] != 750.0 || len(parts) != 2 {

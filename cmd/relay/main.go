@@ -104,7 +104,7 @@ func main() {
 		poolsPath   = flag.String("pools", "pools.json", "what the trust job found for each payer's sponsor pool, which the pay page tells the payer (\"\": it says nothing)")
 		poolShare   = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
 		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool")
-		poolLife    = flag.Duration("sponsor-pool-life", 0, "how long the pool share of a payment can be drawn on, counted from the payment: what is left of it then goes to the relay, and one follow may draw -sponsor-max-draw of each such share; it holds for the payments made while it is set, pools from before stay without end (0: no end)")
+		poolLife    = flag.Duration("sponsor-pool-life", 0, "how long the pool share of a payment can be drawn on, counted from the payment: what is left of it then goes to the relay, and one follow may draw -sponsor-max-draw of each such share; it holds for the payments made while it is set, and each of them keeps the end it got then; pools from before stay without end (0: no end)")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
 		prices      = billing.DefaultPrices()
 		inviteEvery = flag.Duration("invite-every", 6*time.Hour, "a non-member key hears the NOTIFY pay invitation at most this often")
@@ -220,8 +220,8 @@ func main() {
 				log.Fatalf("-sponsor-share must be in [0, 1) and -sponsor-max-draw in (0, 1]")
 			}
 			ledger.Share, ledger.MaxDraw = *poolShare, *maxDraw
-			if *poolLife < 0 {
-				log.Fatalf("-sponsor-pool-life must not be negative")
+			if *poolLife != 0 && *poolLife < time.Second {
+				log.Fatalf("-sponsor-pool-life must be 0 or a second at least")
 			}
 			ledger.PoolLife = *poolLife
 			if err := ledger.Load(*ledgerPath); err != nil {
