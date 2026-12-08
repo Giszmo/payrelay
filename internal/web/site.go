@@ -115,6 +115,10 @@ type sheet struct {
 	// balance; MaxDraw of the pool is the most one follow may draw.
 	Share   float64 `json:"sponsor_share"`
 	MaxDraw float64 `json:"sponsor_max_draw"`
+	// PoolLife is how long the pool share of a payment made now can be
+	// drawn on; 0: without end. PoolLifeS is the same in seconds.
+	PoolLife  time.Duration `json:"-"`
+	PoolLifeS int64         `json:"sponsor_pool_life_s,omitempty"`
 	// Estimate: /api/estimate/<key> answers what a key's public activity
 	// would cost.
 	Estimate bool `json:"estimate"`
@@ -148,6 +152,7 @@ func (s *Server) sheet() sheet {
 		Email:    s.Email,
 		Share:    s.Ledger.Share,
 		MaxDraw:  s.Ledger.MaxDraw,
+		PoolLife: s.Ledger.PoolLife, PoolLifeS: int64(s.Ledger.PoolLife / time.Second),
 		Estimate: s.Estimates != nil,
 	}
 }

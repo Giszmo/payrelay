@@ -50,7 +50,7 @@ func (iv *Inviter) Text(pk nostr.PubKey) string {
 	var lines []string
 	who := "nostr:" + nip19.EncodeNpub(pk)
 	switch {
-	case known && (acct.Spent > 0 || len(acct.Payments) > 0 || acct.Balance != 0 || acct.PoolIn > 0):
+	case known && (acct.Spent > 0 || len(acct.Payments) > 0 || acct.Balance != 0 || acct.PoolPutIn() > 0):
 		// a payer first, even one members follow: it knows how to top up
 		lines = append(lines, fmt.Sprintf("The prepaid balance of %s on %s has run out, so this relay now treats it as a guest: reading only, and only while the relay is not busy.", who, iv.Relay),
 			"Top up to keep publishing here.")
@@ -98,7 +98,7 @@ func (l *Ledger) wasSponsored(pk nostr.PubKey) bool {
 		return true
 	}
 	a := l.accounts[pk]
-	return a != nil && len(a.From) > 0
+	return a != nil && (len(a.From) > 0 || a.FromParts > 0)
 }
 
 // SponsorsOf are the members whose pools have room for pk right now, and
@@ -106,8 +106,9 @@ func (l *Ledger) wasSponsored(pk nostr.PubKey) bool {
 func (l *Ledger) SponsorsOf(pk nostr.PubKey) (sponsors []nostr.PubKey, room int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.Now()
 	for _, sp := range l.sponsors[pk] {
-		if r := l.roomLocked(pk, sp); r > 0 {
+		if r := l.roomLocked(pk, sp, now); r > 0 {
 			sponsors = append(sponsors, sp)
 			room += r
 		}
@@ -121,5 +122,5 @@ func (l *Ledger) Paid(pk nostr.PubKey) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	a := l.accounts[pk]
-	return a != nil && (a.Spent > 0 || len(a.Payments) > 0 || a.Balance != 0 || a.PoolIn > 0 || len(a.Invoices) > 0)
+	return a != nil && (a.Spent > 0 || len(a.Payments) > 0 || a.Balance != 0 || a.PoolPutIn() > 0 || len(a.Invoices) > 0)
 }
