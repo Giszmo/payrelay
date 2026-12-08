@@ -165,7 +165,7 @@ func main() {
 	tellPerHour := flag.Int("tell-sponsored-per-hour", 60, "how many sponsored keys an hour are looked up for -tell-sponsored-every")
 	toldPath := flag.String("told", "told.json", "which sponsored key was told of which sponsor, and when")
 	watchEvery := flag.Duration("watch-every", 15*time.Minute, "how often -watch-relays and this relay's own store are asked for what is sent to the relay's key: private messages, public replies, reports (kind 1984) and public mute lists that name it; what is new is logged (\"watch:\") and sent to the admin; needs -relay-key (0: nobody looks)")
-	watchRelays := flag.String("watch-relays", "wss://nos.lol,wss://relay.primal.net,wss://relay.damus.io,wss://relay.ditto.pub", "public relays asked for -watch-every: those the relay's key names as its inbox (kind 10050) and where people answer in public")
+	watchRelays := flag.String("watch-relays", "wss://nos.lol,wss://relay.primal.net,wss://offchain.pub,wss://relay.ditto.pub", "public relays asked for -watch-every: those the relay's key names as its inbox (kind 10050) and where people answer in public")
 	watchState := flag.String("watch-state", "watch.json", "what -watch-every handled already and its counts, so that nothing is reported twice")
 	watchAlertEvery := flag.Duration("watch-alert-every", time.Hour, "the admin gets at most one message in this time about what -watch-every found; what is new meanwhile goes out together")
 	funnelEvery := flag.Duration("funnel-every", time.Hour, "how often the \"funnel:\" line is logged, after a first one a minute after the start: page views, invoices, payments and relay lists since the start")
