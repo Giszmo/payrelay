@@ -44,6 +44,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/payers"
 	"github.com/Giszmo/payrelay/internal/relaylist"
 	"github.com/Giszmo/payrelay/internal/trust"
+	"github.com/Giszmo/payrelay/internal/watch"
 	"github.com/Giszmo/payrelay/internal/web"
 )
 
@@ -166,6 +167,10 @@ func main() {
 	tellRemind := flag.Duration("tell-sponsored-remind", 0, "remind a sponsored key that was told and has no news since, when it signs in this long after the last message; each further reminder waits twice as long (0: no reminders)")
 	tellReminders := flag.Int("tell-sponsored-reminders", 3, "how many reminders in a row a sponsored key gets at most; a new sponsor or a sponsor's top-up starts the count again")
 	toldPath := flag.String("told", "told.json", "which sponsored key was told of which sponsor, and when")
+	watchEvery := flag.Duration("watch-every", 15*time.Minute, "how often -watch-relays and this relay's own store are asked for what is sent to the relay's key: private messages, public replies, reports (kind 1984) and public mute lists that name it; what is new is logged (\"watch:\") and sent to the admin; needs -relay-key (0: nobody looks)")
+	watchRelays := flag.String("watch-relays", "wss://nos.lol,wss://relay.primal.net,wss://offchain.pub,wss://relay.ditto.pub", "public relays asked for -watch-every: those the relay's key names as its inbox (kind 10050) and where people answer in public")
+	watchState := flag.String("watch-state", "watch.json", "what -watch-every handled already and its counts, so that nothing is reported twice")
+	watchAlertEvery := flag.Duration("watch-alert-every", time.Hour, "the admin gets at most one message in this time about what -watch-every found; what is new meanwhile goes out together")
 	funnelEvery := flag.Duration("funnel-every", time.Hour, "how often the \"funnel:\" line is logged, after a first one a minute after the start: page views, invoices, payments and relay lists since the start")
 	memberIPs := flag.String("member-ips", "", "file kept up to date with the addresses members are signed in from, or were until -member-ips-keep ago, one per line (IPv6 as its /64): for a firewall that lets those open more connections than strangers. Members pay for each connection (\"\": not written)")
 	memberIPsKeep := flag.Duration("member-ips-keep", 10*time.Minute, "how long an address stays in -member-ips after its last member connection")
@@ -314,6 +319,14 @@ func main() {
 					relay.BroadcastEvent(e)
 				}
 			}, text)
+		}
+		// watcher reads what comes back to the relay's key; nil when it has
+		// no key or nobody is to look. Hooks are set before it runs.
+		var watcher *watch.Watcher
+		if haveKey {
+			watcher = newWatcher(relaySK, *watchRelays, *watchState, *watchEvery, *watchAlertEvery,
+				func(f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) },
+				func(text string) { tellAdmin(*relayName + ": " + text) })
 		}
 		// SIGUSR1 sends the admin a test message, to check that alerts
 		// arrive. It is caught without an admin too: unhandled it would end
@@ -739,6 +752,9 @@ func main() {
 			}
 		}()
 
+		if watcher != nil {
+			go watcher.Run(context.Background())
+		}
 		go func() {
 			if funnelLine == nil {
 				return
