@@ -103,7 +103,7 @@ func main() {
 		sponsorPath = flag.String("sponsors", "sponsors.json", "who sponsors whom, from the trust job, reloaded with the member file")
 		poolsPath   = flag.String("pools", "pools.json", "what the trust job found for each payer's sponsor pool, which the pay page tells the payer (\"\": it says nothing)")
 		poolShare   = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
-		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool")
+		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool (with -sponsor-pool-life: of the pool share of each payment)")
 		poolLife    = flag.Duration("sponsor-pool-life", 0, "how long the pool share of a payment can be drawn on, counted from the payment: what is left of it then goes to the relay, and one follow may draw -sponsor-max-draw of each such share; it holds for the payments made while it is set, and each of them keeps the end it got then; pools from before stay without end (0: no end)")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
 		prices      = billing.DefaultPrices()
@@ -451,7 +451,7 @@ func main() {
 						Room: func(pk nostr.PubKey) int64 { _, room := ledger.SponsorsOf(pk); return room }}
 					teller = &notify.Teller{Path: *toldPath, Every: *tellEvery, PerHour: *tellPerHour,
 						Remind: *tellRemind, Reminders: *tellReminders,
-						PutIn: func(sp nostr.PubKey) int64 { a, _ := ledger.Account(sp); return a.PoolIn },
+						PutIn: func(sp nostr.PubKey) int64 { a, _ := ledger.Account(sp); return a.PoolPutIn() },
 						// a key that paid knows the relay, and one that wants no messages gets none
 						Skip:     func(pk nostr.PubKey) bool { return ledger.Paid(pk) || nt.Refuses(pk) },
 						Sponsors: func(pk nostr.PubKey) []nostr.PubKey { sp, _ := ledger.SponsorsOf(pk); return sp },

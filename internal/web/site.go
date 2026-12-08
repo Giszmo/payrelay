@@ -86,7 +86,7 @@ type Site struct {
 }
 
 // TermsDate is when terms.html last changed.
-const TermsDate = "2 December 2026"
+const TermsDate = "8 December 2026"
 
 type example struct {
 	Name      string  `json:"name"`
@@ -230,6 +230,36 @@ func span(days float64) string {
 
 type qa struct{ Q, A string }
 
+// favours is the terms' sentence on what the relay gives without being
+// paid by whoever gets it: nobody has a claim to it.
+func favours(sponsoring, lane bool) string {
+	switch {
+	case sponsoring && lane:
+		return "Access that a member sponsors, free reading and visitors' replies are favours. Nobody has a claim to them, and what was published that way can be deleted at any time."
+	case sponsoring:
+		return "Access that a member sponsors and free reading are favours. Nobody has a claim to them, and what was published that way can be deleted at any time."
+	case lane:
+		return "Free reading and visitors' replies are favours. Nobody has a claim to them, and what was published that way can be deleted at any time."
+	}
+	return "Free reading is a favour. Nobody has a claim to it."
+}
+
+// poolRule says how much one follow can draw, and poolEnd how long a pool
+// lasts: both depend on whether the pool share of a top-up has a life.
+func poolRule(v view, def float64) string {
+	if v.PoolFor != "" {
+		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool share of each top-up. After a " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + " of them."
+	}
+	return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of everything you have put into the pool. After a single " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + "; further top-ups raise that limit."
+}
+
+func poolEnd(v view) string {
+	if v.PoolFor != "" {
+		return "The pool share of a top-up can be drawn on for " + v.PoolFor + " after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay. Pools from top-ups made before this limit have no end."
+	}
+	return "As an introductory offer the pool has no time limit: it keeps working when your own balance is empty, until the people you follow have used it up. For later top-ups we may limit how long a pool can be drawn on."
+}
+
 type view struct {
 	Site
 	Name      string
@@ -248,6 +278,8 @@ type view struct {
 	Pool      float64 // sats of it that go to the sponsor pool
 	Lasts     string  // how long the suggested top-up's balance lasts that member
 	LaneFor   string  // how long a stranger's reply is kept
+	PoolFor   string  // how long the pool share of a top-up can be drawn on; "": without end
+	Favours   string  // the terms' sentence on what nobody pays for
 	Own1      float64 // the share of a top-up that reaches the balance
 	TermsDate string
 	// ContactURL is Contact as a link, when it is an email address or a URL.
@@ -298,6 +330,10 @@ func (s *Server) view(r *http.Request) view {
 		v.Image = v.Icon
 	}
 	v.Own1 = 1 - v.Sheet.Share
+	if v.Sheet.PoolLife > 0 {
+		v.PoolFor = Span(v.Sheet.PoolLife)
+	}
+	v.Favours = favours(v.Sheet.Share > 0, v.Strangers && v.LaneChars > 0)
 	v.TermsDate = TermsDate
 	if c := v.Contact; strings.HasPrefix(c, "https://") {
 		v.ContactURL = c
@@ -354,7 +390,7 @@ func (v view) faq() []qa {
 	}
 	if sh := v.Sheet.Share; sh > 0 {
 		def := float64(v.Sheet.Default)
-		out = slices.Insert(out, 4, qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. One person can draw at most " + pct(v.Sheet.MaxDraw) + " of everything you have put into the pool. After a single " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + "; further top-ups raise that limit. Follow lists are read again every few minutes, so a first top-up or a new follow takes that long to count. The pool does not expire and keeps working when your own balance is empty. What the people you follow never use stays with the relay."})
+		out = slices.Insert(out, 4, qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. " + poolRule(v, def) + " Follow lists are read again every few minutes, so a first top-up or a new follow takes that long to count. " + poolEnd(v)})
 	}
 	if v.FreeAge > 0 {
 		out = append(out, qa{"Do I pay forever for a note that many people read?", "No. Once an event is older than " + span(v.FreeAge.Hours()/24) + " and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."})

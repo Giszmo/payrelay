@@ -40,11 +40,14 @@ h1 { font-size: clamp(2.1rem, 5.4vw, 3.4rem); line-height: 1.05; color: var(--tu
 
   <h2>Paying</h2>
   <p>Members prepay in sats over Lightning.{{if .Sheet.Share}} Of every top-up, {{pct .Own1}} becomes the key's balance and {{pct .Sheet.Share}} goes into its sponsor pool.{{end}} The balance is charged for what the key keeps stored, downloads and queries, at the <a href="{{.HomeURL}}/#prices">prices on the home page</a>. {{if .PublicReads}}A key that turns on public reads is also charged for what anyone reads of the kinds it listed, up to the daily budget it set. {{end}}Prices are set in US dollars and converted to sats at the current Bitcoin price. We can change them at any time, and a change applies to use from then on.</p>
-  {{if .Sheet.Share}}<p>The sponsor pool pays for what the people the key follows use here, each of them up to {{pct .Sheet.MaxDraw}} of everything that was put into the pool. What they never draw stays with us.</p>
-  {{end}}<p><strong>A top-up buys use of the relay. It is not a deposit.</strong> A balance{{if .Sheet.Share}} or a sponsor pool{{end}} cannot be paid out, moved to another key or refunded, and it earns nothing. Anyone can top up any key; the payment then belongs to that key, not to whoever paid.</p>
+  {{if .Sheet.Share}}{{if .PoolFor}}<p>The sponsor pool pays for what the people the key follows use here. The pool share of a top-up can be drawn on for {{.PoolFor}} after the payment, by each of them up to {{pct .Sheet.MaxDraw}} of it. What is left of it then stays with us. Pools from top-ups made before this limit applied have no time limit, and each of those people can draw up to {{pct .Sheet.MaxDraw}} of everything that was put into them.</p>
+  {{else}}<p>The sponsor pool pays for what the people the key follows use here, each of them up to {{pct .Sheet.MaxDraw}} of everything that was put into the pool.</p>
+  <p>For now a sponsor pool has no time limit. That is an introductory offer. For later top-ups we may limit how long a pool can be drawn on, for example to 30 days after the payment, and keep what is left.</p>
+  {{end}}{{end}}<p><strong>A top-up buys use of the relay. It is not a deposit.</strong> A balance{{if .Sheet.Share}} or a sponsor pool{{end}} cannot be paid out, moved to another key or refunded, and it earns nothing. Anyone can top up any key; the payment then belongs to that key, not to whoever paid.</p>
 
   <h2>We may delete and refuse anything</h2>
   <p><strong>We may delete any event, refuse any event, and limit or block any key or connection, at any time, for any reason or for none, without notice and without a refund.</strong></p>
+  <p>{{.Favours}}</p>
   <p>Reasons that make it likely are spam, abuse of the relay, content that is illegal where we operate, more load than the relay can carry, and events whose owner no longer has a balance to pay for them.</p>
   <p>So do not make {{.Name}} the only place where something you care about is stored. Nostr is built for publishing to several relays. Use that.</p>
 

@@ -196,6 +196,75 @@ func TestTermsPage(t *testing.T) {
 	}
 }
 
+// What the pages say about how long a sponsor pool lasts follows the
+// setting: without a life it is the introductory offer with no time limit,
+// with one every page names it and none promises more.
+func TestPoolCopyFollowsThePoolLife(t *testing.T) {
+	srv, l, _, s := newSite(t)
+	s.Site.Strangers, s.Site.LaneChars = true, 280
+	pages := func() (home, pay, terms string) {
+		_, home = get(t, srv.URL+"/")
+		_, pay = get(t, srv.URL+"/pay")
+		_, terms = get(t, srv.URL+"/terms")
+		return
+	}
+	has := func(name, page string, want ...string) {
+		t.Helper()
+		for _, w := range want {
+			if !strings.Contains(page, w) {
+				t.Errorf("%s lacks %q", name, w)
+			}
+		}
+	}
+	lacks := func(name, page string, not ...string) {
+		t.Helper()
+		for _, n := range not {
+			if strings.Contains(page, n) {
+				t.Errorf("%s says %q", name, n)
+			}
+		}
+	}
+	home, pay, terms := pages()
+	has("home", home,
+		"<b>Introductory offer:</b> every sat of a top-up pays for use at the listed prices, 50% for the member's own and 50% for the people the member follows, with no time limit.",
+		"Each of them can draw up to 10% of what the member put into the pool.",
+		"As an introductory offer the pool has no time limit: it keeps working when your own balance is empty",
+		"nobody can take more than 50; further top-ups raise that limit.")
+	has("pay", pay, "each drawing up to 10% of what you put in. As an introductory offer the pool has no time limit.",
+		"It has no time limit, and it starts working when a list shows up.")
+	has("terms", terms,
+		"For now a sponsor pool has no time limit. That is an introductory offer. For later top-ups we may limit how long a pool can be drawn on, for example to 30 days after the payment, and keep what is left.",
+		"Access that a member sponsors, free reading and visitors&#39; replies are favours. Nobody has a claim to them, and what was published that way can be deleted at any time.")
+	for name, page := range map[string]string{"home": home, "pay": pay, "terms": terms} {
+		lacks(name, page, "does not expire", "after the payment{{", "stays with the relay", "stays with us")
+	}
+
+	l.PoolLife = 30 * 24 * time.Hour
+	home, pay, terms = pages()
+	has("home", home,
+		"Each of them can draw up to 10% of the pool share of each top-up, for 30 days after the payment.",
+		"What nobody draws in that time stays with the relay.",
+		"One person can draw at most 10% of the pool share of each top-up.",
+		"can be drawn on for 30 days after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay.")
+	has("pay", pay, "each drawing up to 10% of each top-up's share, for 30 days after the payment. What they have not used by then stays with the relay.",
+		"and the 30 days it can be drawn on count from the payment.")
+	has("terms", terms,
+		"The pool share of a top-up can be drawn on for 30 days after the payment, by each of them up to 10% of it. What is left of it then stays with us.",
+		"Pools from top-ups made before this limit applied have no time limit",
+		"are favours.")
+	for name, page := range map[string]string{"home": home, "pay": pay, "terms": terms} {
+		lacks(name, page, "ntroductory offer", "does not expire", "It has no time limit", "For now a sponsor pool")
+	}
+
+	// no lane, no sponsor share: the favours are what is left of them
+	l.PoolLife, l.Share, s.Site.LaneChars = 0, 0, 0
+	_, _, terms = pages()
+	has("terms", terms, "<p>Free reading is a favour. Nobody has a claim to it.</p>")
+	l.Share = 0.5
+	_, _, terms = pages()
+	has("terms", terms, "<p>Access that a member sponsors and free reading are favours. Nobody")
+}
+
 func TestRobotsAndSitemap(t *testing.T) {
 	srv, _, _, s := newSite(t)
 	s.PublicURL = "https://pay.example"

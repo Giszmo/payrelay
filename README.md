@@ -157,7 +157,11 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 Sponsoring: `-sponsor-share` (0.5) is the part of every payment that goes to
 the payer's sponsor pool, `-sponsor-max-draw` (0.1) the most one follow may
 draw from a sponsor, as a share of all the sponsor put into its pool. A pool
-does not expire and outlasts its payer's own balance. The trust job
+does not expire and outlasts its payer's own balance, unless
+`-sponsor-pool-life` (off) is set: then the pool share of each payment made
+from then on can be drawn on for that long, by one follow up to
+`-sponsor-max-draw` of that share, and what is left of it goes to the relay.
+Pools from before keep running without end. The trust job
 (`./trust -h`) only finds out who follows whom.
 
 ## Operations
