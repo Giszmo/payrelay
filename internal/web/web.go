@@ -285,7 +285,7 @@ func (s *Server) pool(pk nostr.PubKey, since time.Time) *poolInfo {
 	if s.Pools == nil || s.Ledger.Share <= 0 {
 		return nil
 	}
-	if a, _ := s.Ledger.Account(pk); a.PoolLeft(s.Ledger.Now(), s.Ledger.PoolLife) <= 0 {
+	if a, _ := s.Ledger.Account(pk); a.PoolLeft(s.Ledger.Now()) <= 0 {
 		return nil // nothing in it: the job does not read this key's list
 	}
 	p, checked, ok := s.Pools(pk)
@@ -323,19 +323,15 @@ type poolPart struct {
 	Ends int64   `json:"ends"` // unix seconds: what is left then goes to the relay
 }
 
-// poolParts lists what of a's pool ends and when, the soonest first (the
-// order they were paid in). What
-// of pool_sats is in none of them has no end. Empty when pools have no life.
+// poolParts lists what of a's pool ends and when, in the order it was paid
+// in. Each part has the end it got when it was paid. What of pool_sats is
+// in none of them has no end.
 func (s *Server) poolParts(a billing.Account) []poolPart {
-	life := s.Ledger.PoolLife
-	if life <= 0 {
-		return nil
-	}
 	now := s.Ledger.Now()
 	var out []poolPart
 	for _, p := range a.Parts {
-		if p.Left > 0 && p.Live(now, life) {
-			out = append(out, poolPart{float64(p.Left) / 1000, float64(p.In) / 1000, time.Unix(p.At, 0).Add(life).Unix()})
+		if p.Left > 0 && p.Live(now) {
+			out = append(out, poolPart{float64(p.Left) / 1000, float64(p.In) / 1000, p.Ends})
 		}
 	}
 	return out
@@ -357,7 +353,7 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 		"pubkey":        pk.Hex(),
 		"tier":          s.Ledger.Tier(pk).String(),
 		"balance_sats":  float64(a.Balance) / 1000,
-		"pool_sats":     float64(a.PoolLeft(s.Ledger.Now(), s.Ledger.PoolLife)) / 1000,
+		"pool_sats":     float64(a.PoolLeft(s.Ledger.Now())) / 1000,
 		"spent_30d":     float64(a.Used.Sum(now)) / 1000,
 		"stored_mb":     float64(a.StoredBytes) / 1e6,
 		"days_left":     round(days, 1),

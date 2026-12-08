@@ -9,7 +9,8 @@
 // of them together what is in it. What they never draw stays with the relay.
 // With a PoolLife, the pool share of every payment made from then on is a
 // part of its own that the follows can draw on for that long: what is left
-// of it then goes to the relay. Strangers are not metered.
+// of it then goes to the relay. A part's end is set when it is paid and
+// stays what it is, whatever PoolLife is later. Strangers are not metered.
 //
 // The relay process owns the ledger: it debits it every flush and phase 4's
 // pay flow credits it. The trust job only reads the saved copy.
@@ -172,8 +173,8 @@ type Account struct {
 	// again does not renew a cap.
 	From map[string]int64 `json:"drawn_from,omitempty"`
 	// Parts are the pool shares of the payments made while the pool had a
-	// life (Ledger.PoolLife), oldest first: each one is drawn on for that
-	// long, and what is left of it then goes to the relay. Pool, PoolIn
+	// life (Ledger.PoolLife), oldest first: each one is drawn on until its
+	// end, and what is left of it then goes to the relay. Pool, PoolIn
 	// and From know nothing of them: those are the pool without a life.
 	Parts []PoolPart `json:"pool_parts,omitempty"`
 	// PartsIn is all that ever went into parts, Lapsed what was left of
@@ -199,7 +200,10 @@ const keepInvoices = 200
 
 // PoolPart is the pool share of one payment, in millisats.
 type PoolPart struct {
-	At   int64 `json:"at"` // when it was paid, unix seconds
+	At int64 `json:"at"` // when it was paid, unix seconds
+	// Ends is when its life is over, unix seconds: At and the PoolLife of
+	// the day it was paid. A PoolLife set later does not move it.
+	Ends int64 `json:"ends"`
 	In   int64 `json:"in_msat"`
 	Left int64 `json:"left_msat"`
 	// By is what each follow drew from this part, by hex key: a follow's
@@ -207,18 +211,18 @@ type PoolPart struct {
 	By map[string]int64 `json:"by,omitempty"`
 }
 
-// Live reports whether the part can still be drawn on at now: for life
-// after its payment, and without end when there is no life.
-func (p PoolPart) Live(now time.Time, life time.Duration) bool {
-	return life <= 0 || now.Sub(time.Unix(p.At, 0)) < life
+// Live reports whether the part can still be drawn on at now: until its
+// end, which is the first moment it cannot.
+func (p PoolPart) Live(now time.Time) bool {
+	return now.Before(time.Unix(p.Ends, 0))
 }
 
 // PoolLeft is what the key's follows can still draw at now, all of them
 // together: the pool without a life and every part that is live.
-func (a Account) PoolLeft(now time.Time, life time.Duration) int64 {
+func (a Account) PoolLeft(now time.Time) int64 {
 	left := a.Pool
 	for _, p := range a.Parts {
-		if p.Live(now, life) {
+		if p.Live(now) {
 			left += p.Left
 		}
 	}
@@ -288,9 +292,10 @@ type Ledger struct {
 	MaxDraw float64
 	// PoolLife is how long the pool share of a payment can be drawn on,
 	// counted from the payment; what is left of it then goes to the relay.
-	// 0: no end. It holds for the payments credited while it is set: what
-	// went into a pool without it stays there without end, and with it
-	// set to 0 again the parts that are left have no end either.
+	// 0: no end. It is read when a payment is credited and at no other
+	// time: what went into a pool without it stays there without end, and
+	// a part keeps the end it got when it was paid, whatever this is
+	// changed to later.
 	PoolLife time.Duration
 	// Lapse, when set, is called after a flush for each part whose life
 	// ended with something left in it. It runs without the lock. Without
@@ -404,7 +409,7 @@ func (l *Ledger) oldRoomLocked(pk, sp nostr.PubKey) int64 {
 // nothing once its life is over, else what is left in it, and no more than
 // MaxDraw of what went into it, less what the key drew from it before.
 func (l *Ledger) partRoom(p *PoolPart, hex string, now time.Time) int64 {
-	if p.Left <= 0 || !p.Live(now, l.PoolLife) {
+	if p.Left <= 0 || !p.Live(now) {
 		return 0
 	}
 	return max(min(p.Left, int64(l.MaxDraw*float64(p.In))-p.By[hex]), 0)
@@ -466,7 +471,8 @@ func (l *Ledger) creditLocked(a *Account, msat int64) {
 	now := l.Now()
 	a.Balance += msat - pool
 	if l.PoolLife > 0 && pool > 0 {
-		a.Parts = append(a.Parts, PoolPart{At: now.Unix(), In: pool, Left: pool})
+		at := now.Unix()
+		a.Parts = append(a.Parts, PoolPart{At: at, Ends: time.Unix(at, 0).Add(l.PoolLife).Unix(), In: pool, Left: pool})
 		a.PartsIn += pool
 	} else {
 		a.Pool += pool
@@ -616,9 +622,6 @@ type lapse struct {
 // lapseLocked takes the parts whose life is over at now off their accounts
 // and books what was left of them as lapsed: it is the relay's from here.
 func (l *Ledger) lapseLocked(now time.Time) []lapse {
-	if l.PoolLife <= 0 {
-		return nil
-	}
 	var out []lapse
 	for pk, a := range l.accounts {
 		if len(a.Parts) == 0 {
@@ -626,7 +629,7 @@ func (l *Ledger) lapseLocked(now time.Time) []lapse {
 		}
 		keep := a.Parts[:0]
 		for _, p := range a.Parts {
-			if p.Live(now, l.PoolLife) {
+			if p.Live(now) {
 				keep = append(keep, p)
 				continue
 			}
@@ -653,7 +656,7 @@ func (l *Ledger) tellLapsed(lapsed []lapse) {
 			continue
 		}
 		log.Printf("pool: %d of the %d msat that %s put into its sponsor pool on %s were not drawn in %s and are the relay's now",
-			x.part.Left, x.part.In, x.pk.Hex(), time.Unix(x.part.At, 0).UTC().Format("2006-01-02"), l.PoolLife)
+			x.part.Left, x.part.In, x.pk.Hex(), time.Unix(x.part.At, 0).UTC().Format("2006-01-02"), time.Duration(x.part.Ends-x.part.At)*time.Second)
 	}
 }
 
@@ -790,7 +793,7 @@ func (l *Ledger) Save(path string) error {
 		a.Payments.prune(now)
 		a.Drawn.prune(now)
 		a.Used.prune(now)
-		m[pk.Hex()] = savedAccount{l.copyLocked(a), a.Payments.Sum(now), a.PoolLeft(now, l.PoolLife) - a.Pool} // maps cloned: encoded after unlock
+		m[pk.Hex()] = savedAccount{l.copyLocked(a), a.Payments.Sum(now), a.PoolLeft(now) - a.Pool} // maps cloned: encoded after unlock
 	}
 	l.dirty = false
 	l.mu.Unlock()
