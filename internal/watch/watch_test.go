@@ -326,6 +326,18 @@ func TestNobodySpeaksInAnothersName(t *testing.T) {
 	if _, _, ok := unwrap(relaySK, stolen); ok {
 		t.Fatalf("a seal the victim never signed was read")
 	}
+	// a seal with the victim's words that the victim's key did not sign:
+	// nothing but the signature tells it from a real one
+	key, _ = nip44.GenerateConversationKey(relayPK, victim)
+	c, _ = nip44.Encrypt(string(rumor), key)
+	unsignedSeal := signed(t, victim, nostr.KindSeal, at(-time.Hour), c)
+	unsignedSeal.Sig = signed(t, liar, nostr.KindSeal, at(-time.Hour), c).Sig
+	key, _ = nip44.GenerateConversationKey(relayPK, once)
+	sj, _ = json.Marshal(unsignedSeal)
+	c, _ = nip44.Encrypt(string(sj), key)
+	if _, _, ok := unwrap(relaySK, signed(t, once, kindWrap, at(-time.Hour), c, toRelay())); ok {
+		t.Fatalf("a seal with a signature that is not the victim's was read")
+	}
 	// an old-style message whose pubkey was swapped for the victim's
 	swapped := dm4(t, liar, at(-time.Hour), "stop")
 	swapped.PubKey = victim.Public()
