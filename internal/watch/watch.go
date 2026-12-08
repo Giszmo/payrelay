@@ -110,6 +110,12 @@ type Watcher struct {
 	Told func(nostr.PubKey) bool
 	// Alert sends text to the admin.
 	Alert func(text string)
+	// Name, when set, looks up the profile name of a key ("" when it has
+	// none): the message to the admin then names its keys that way. It is
+	// whatever the key's owner typed, so it is cleaned and shown in quotes.
+	// NameWait is how long one message waits for all its names (0: 5 s).
+	Name     func(ctx context.Context, pk nostr.PubKey) string
+	NameWait time.Duration
 	// OnPrivate is called once for every private message to the key, with
 	// its verified author and its text (control characters taken out, cut
 	// at 1000 characters). OnReport is called once for every report, and
@@ -121,6 +127,10 @@ type Watcher struct {
 	passMu sync.Mutex // one pass at a time
 	mu     sync.Mutex
 	st     state
+
+	nameMu  sync.Mutex
+	named   map[string]named // names found lately, by hex key
+	looking map[string]bool  // lookups that have not come back
 }
 
 // Item is one new thing, as it is logged and told to the admin.
@@ -611,7 +621,9 @@ func (w *Watcher) Pass(ctx context.Context) {
 	}
 	alert := ""
 	if w.Alert != nil && (len(st.Pending) > 0 || st.More > 0) && now.Unix()-st.Alerted >= int64(w.alertEvery()/time.Second) {
-		alert = alertText(st.Pending, st.More)
+		// the names are looked up before anything is written: the lookup
+		// is bounded, and a pass that then cannot write tells nobody
+		alert = alertText(st.Pending, st.More, w.names(st.Pending))
 		st.Pending, st.More, st.Alerted = nil, 0, now.Unix()
 	}
 	if w.Path != "" {
@@ -629,7 +641,7 @@ func (w *Watcher) Pass(ctx context.Context) {
 			log.Printf("watch: and %d more", len(fresh)-logLines)
 			break
 		}
-		log.Printf("watch: %s", it.line())
+		log.Printf("watch: %s", it.line(it.who()))
 	}
 	for _, f := range after {
 		func() {
@@ -712,6 +724,8 @@ func (it Item) link() string {
 	return "nostr:" + nip19.EncodeNevent(id, relays, pk)
 }
 
+// who names who an item is from for the log: the whole npub, so that the
+// key can be traced.
 func (it Item) who() string {
 	if it.Told {
 		return npub(it.From) + " (a key the relay wrote to)"
@@ -719,27 +733,28 @@ func (it Item) who() string {
 	return npub(it.From)
 }
 
-// line is the item for the log and for the admin.
-func (it Item) line() string {
+// line is the item for the log and for the admin, who being who it is
+// from: who() for the log, by() for the admin.
+func (it Item) line(who string) string {
 	said := ""
 	if it.Text != "" {
 		said = fmt.Sprintf(": %q", it.Text)
 	}
 	switch it.What {
 	case "private":
-		return fmt.Sprintf("private message from %s%s (gift wrap %s)", it.who(), said, it.ID)
+		return fmt.Sprintf("private message from %s%s (gift wrap %s)", who, said, it.ID)
 	case "dm":
-		return fmt.Sprintf("old-style private message from %s%s %s", it.who(), said, it.link())
+		return fmt.Sprintf("old-style private message from %s%s %s", who, said, it.link())
 	case "note":
-		return fmt.Sprintf("public note by %s%s %s", it.who(), said, it.link())
+		return fmt.Sprintf("public note by %s%s %s", who, said, it.link())
 	case "report":
 		kind := ""
 		if it.Type != "" {
 			kind = " for " + it.Type
 		}
-		return fmt.Sprintf("REPORT%s by %s%s %s", kind, it.who(), said, it.link())
+		return fmt.Sprintf("REPORT%s by %s%s %s", kind, who, said, it.link())
 	case "mute":
-		return fmt.Sprintf("MUTED by %s: its public mute list names the relay's key %s", it.who(), it.link())
+		return fmt.Sprintf("MUTED by %s: its public mute list names the relay's key %s", who, it.link())
 	}
 	return ""
 }
@@ -764,17 +779,14 @@ func (it Item) rank() int {
 }
 
 // alertText is one message to the admin about everything that waits.
-func alertText(items []Item, more int) string {
-	items = slices.Clone(items)
-	sort.SliceStable(items, func(i, j int) bool { return items[i].rank() < items[j].rank() })
+// names are the profile names of the keys it spells out, by hex key; a key
+// without one is shown as its short npub.
+func alertText(items []Item, more int, names map[string]string) string {
 	total := len(items) + more
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d new for the relay's key:", total)
-	for i, it := range items {
-		if i == alertItems {
-			break
-		}
-		fmt.Fprintf(&b, "\n%d. %s", i+1, it.line())
+	for i, it := range spelled(items) {
+		fmt.Fprintf(&b, "\n%d. %s", i+1, it.line(it.by(names)))
 	}
 	if rest := total - min(len(items), alertItems); rest > 0 {
 		fmt.Fprintf(&b, "\nand %d more, see the relay's log (\"watch:\").", rest)

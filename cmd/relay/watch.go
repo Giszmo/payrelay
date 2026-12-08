@@ -15,7 +15,7 @@ import (
 // private messages, public replies, reports and mute lists, looked for on
 // relays (comma-separated) and in the relay's own store every so often.
 // What is new is logged and goes to the admin through alert, bundled. The
-// caller may set Told, OnPrivate and OnReport on what it gets, and then
+// caller may set Told, Name, OnPrivate and OnReport on what it gets, and then
 // starts it with Run. It returns nil when every is 0: nobody watches.
 func newWatcher(sk nostr.SecretKey, relays, path string, every, alertEvery time.Duration,
 	local func(nostr.Filter) iter.Seq[nostr.Event], alert func(text string)) *watch.Watcher {

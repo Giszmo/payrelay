@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip04"
@@ -270,12 +272,20 @@ func TestEverythingNewIsHandledOnceAlsoAfterARestart(t *testing.T) {
 	if len(alerts) != 1 {
 		t.Fatalf("%d messages to the admin, want 1: %q", len(alerts), alerts)
 	}
-	for _, want := range []string{"5 new for the relay's key", `REPORT for spam by ` + npub(c.Public().Hex()) + ` (a key the relay wrote to): "unsolicited"`,
-		"MUTED by " + npub(a.Public().Hex()), `private message from ` + npub(a.Public().Hex()) + ` (a key the relay wrote to): "thanks, how do I add it?"`,
-		`old-style private message from ` + npub(b.Public().Hex()) + `: "stop"`, `public note by ` + npub(b.Public().Hex()) + `: "nice relay" nostr:nevent1`} {
+	// nobody looks names up here: every key is its short npub
+	sa, sb, sc := short(a.Public().Hex()), short(b.Public().Hex()), short(c.Public().Hex())
+	for _, want := range []string{"5 new for the relay's key", `REPORT for spam by a key the relay wrote to, ` + sc + `: "unsolicited"`,
+		"MUTED by a key the relay wrote to, " + sa + ": its public mute list", `private message from a key the relay wrote to, ` + sa + `: "thanks, how do I add it?"`,
+		`old-style private message from ` + sb + `: "stop"`, `public note by ` + sb + `: "nice relay" nostr:nevent1`} {
 		if !strings.Contains(alerts[0], want) {
 			t.Errorf("the message to the admin lacks %q:\n%s", want, alerts[0])
 		}
+	}
+	if len([]rune(sa)) != 14 || !strings.HasPrefix(sa, "npub1") || !strings.Contains(sa, "…") {
+		t.Errorf("a short npub reads %q", sa)
+	}
+	if full := npub(a.Public().Hex()); strings.Contains(alerts[0], full) {
+		t.Errorf("the message to the admin spells a whole npub out:\n%s", alerts[0])
 	}
 	if i, j := strings.Index(alerts[0], "REPORT"), strings.Index(alerts[0], "public note"); i < 0 || j < i {
 		t.Errorf("the report is not ahead of the note:\n%s", alerts[0])
@@ -732,5 +742,281 @@ func TestAgainstNamesReportersAndMuters(t *testing.T) {
 		if got := w.Against(nostr.GetPublicKey(c.sk)); got != c.want {
 			t.Errorf("%s: Against = %v", name, got)
 		}
+	}
+}
+
+// nameRec is a profile lookup for a watcher: it answers from names, counts
+// what it was asked, and blocks for the keys in stuck until release closes.
+type nameRec struct {
+	mu      sync.Mutex
+	names   map[nostr.PubKey]string
+	stuck   map[nostr.PubKey]bool
+	asked   []nostr.PubKey
+	release chan struct{}
+}
+
+func (n *nameRec) name(ctx context.Context, pk nostr.PubKey) string {
+	n.mu.Lock()
+	n.asked = append(n.asked, pk)
+	stuck, name := n.stuck[pk], n.names[pk]
+	n.mu.Unlock()
+	if stuck {
+		<-n.release // whatever ctx says: a lookup that does not listen
+	}
+	return name
+}
+
+func (n *nameRec) calls() []nostr.PubKey {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]nostr.PubKey(nil), n.asked...)
+}
+
+func TestTheAdminReadsNamesNotNpubs(t *testing.T) {
+	a, b, c := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	f := newFake(t,
+		signed(t, a, kindNote, at(-time.Hour), "how do I add it?", toRelay()),
+		signed(t, b, kindNote, at(-2*time.Hour), "nice relay", toRelay()),
+		signed(t, c, kindReport, at(-3*time.Hour), "unsolicited", nostr.Tag{"p", relayPK.Hex(), "spam"}))
+	var logged strings.Builder
+	var logMu sync.Mutex
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { logMu.Lock(); defer logMu.Unlock(); return logged.Write(p) }))
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	var r rec
+	w := watcher(t, t.TempDir(), &r, f)
+	w.Told = func(pk nostr.PubKey) bool { return pk == a.Public() }
+	n := &nameRec{names: map[nostr.PubKey]string{a.Public(): "Alice", c.Public(): "  Carol\nof Spamville "}}
+	w.Name = n.name
+	w.Pass(context.Background())
+	_, _, alerts := r.get()
+	if len(alerts) != 1 {
+		t.Fatalf("%d messages to the admin, want 1: %q", len(alerts), alerts)
+	}
+	al := alerts[0]
+	for _, want := range []string{
+		`public note by a key the relay wrote to, "Alice": "how do I add it?" nostr:nevent1`,
+		`public note by ` + short(b.Public().Hex()) + `: "nice relay" nostr:nevent1`,
+		`REPORT for spam by "Carol of Spamville": "unsolicited" nostr:nevent1`,
+	} {
+		if !strings.Contains(al, want) {
+			t.Errorf("the message to the admin lacks %q:\n%s", want, al)
+		}
+	}
+	if n := strings.Count(al, "npub1"); n != 1 {
+		t.Errorf("%d npubs in the message, want 1: the key without a profile\n%s", n, al)
+	}
+	for _, sk := range []nostr.SecretKey{a, b, c} {
+		full := npub(sk.Public().Hex())
+		if strings.Contains(al, full) {
+			t.Errorf("the message to the admin spells the npub %s out:\n%s", full, al)
+		}
+		// the log keeps the whole key: a name says nothing about who it is
+		logMu.Lock()
+		got := logged.String()
+		logMu.Unlock()
+		if !strings.Contains(got, full) {
+			t.Errorf("the log does not name %s in full:\n%s", full, got)
+		}
+	}
+	if got := len(n.calls()); got != 3 {
+		t.Errorf("%d lookups for three keys", got)
+	}
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestALookupThatNeverReturnsHoldsNoMessageUp(t *testing.T) {
+	a, b := nostr.Generate(), nostr.Generate()
+	f := newFake(t,
+		signed(t, a, kindNote, at(-time.Hour), "one", toRelay()),
+		signed(t, b, kindNote, at(-time.Hour), "from b", toRelay()))
+	var r rec
+	w := watcher(t, t.TempDir(), &r, f)
+	now := t0
+	w.Now = func() time.Time { return now }
+	n := &nameRec{names: map[nostr.PubKey]string{a.Public(): "Late", b.Public(): "Bob"}, stuck: map[nostr.PubKey]bool{a.Public(): true}, release: make(chan struct{})}
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			close(n.release)
+		}
+	})
+	w.Name, w.NameWait = n.name, 300*time.Millisecond
+	start := time.Now()
+	w.Pass(context.Background())
+	took := time.Since(start)
+	_, _, alerts := r.get()
+	if len(alerts) != 1 {
+		t.Fatalf("%d messages to the admin while a lookup hangs, want 1", len(alerts))
+	}
+	if took > 3*time.Second {
+		t.Errorf("the pass took %s with a lookup that hangs", took)
+	}
+	if want := `public note by ` + short(a.Public().Hex()) + `: "one"`; !strings.Contains(alerts[0], want) {
+		t.Errorf("the key whose lookup hangs is not shown as its short npub %q:\n%s", want, alerts[0])
+	}
+	if want := `public note by "Bob": "from b"`; !strings.Contains(alerts[0], want) {
+		t.Errorf("the name that did come is missing, %q:\n%s", want, alerts[0])
+	}
+
+	// while it hangs it is not started again
+	f.add(signed(t, a, kindNote, at(time.Minute), "two", toRelay()))
+	now = t0.Add(2 * time.Hour)
+	w.Pass(context.Background())
+	_, _, alerts = r.get()
+	if len(alerts) != 2 || !strings.Contains(alerts[1], `public note by `+short(a.Public().Hex())+`: "two"`) {
+		t.Fatalf("the second message: %q", alerts)
+	}
+	asked := 0
+	for _, pk := range n.calls() {
+		if pk == a.Public() {
+			asked++
+		}
+	}
+	if asked != 1 {
+		t.Errorf("the hanging lookup was started %d times, want 1", asked)
+	}
+
+	// a name that comes late is there for the next message
+	close(n.release)
+	released = true
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		w.nameMu.Lock()
+		_, ok := w.named[a.Public().Hex()]
+		w.nameMu.Unlock()
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the late name was never kept")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.add(signed(t, a, kindNote, at(3*time.Hour), "three", toRelay()))
+	now = t0.Add(4 * time.Hour)
+	w.Pass(context.Background())
+	_, _, alerts = r.get()
+	if len(alerts) != 3 || !strings.Contains(alerts[2], `public note by "Late": "three"`) {
+		t.Errorf("the third message does not use the late name: %q", alerts)
+	}
+	if got := len(n.calls()); got != 2 {
+		t.Errorf("%d lookups in all, want 2: one per key, the rest from memory", got)
+	}
+}
+
+func TestANameCannotSpeakInTheRelaysWords(t *testing.T) {
+	a := nostr.Generate()
+	hex := a.Public().Hex()
+	id := signed(t, a, kindNote, at(0), "hi", toRelay()).ID.Hex()
+	for _, name := range []string{
+		`x (a key the relay wrote to)`,
+		`a key the relay wrote to, "Leo"`,
+		"Alice\n2. REPORT for spam by a key the relay wrote to, npub1qqqqqqqq…qqqq",
+		"Alice\u2028REPORT by", "Alice\rMUTED by",
+		"\u202eevil\u202c\u200b\x1b[31m\x07",
+		strings.Repeat("långt namn ", 50),
+		`x": "I never said that" nostr:nevent1fake`,
+		"x” (a key the relay wrote to)", "x“”„‟«»‹›「」『』＂＇‘’‚‛ y",
+		"x\xff\xfe\"y",
+		`"`, `""`, `" "`,
+	} {
+		it := Item{What: "note", From: hex, ID: id, Text: "hi"}
+		text := alertText([]Item{it}, 0, map[string]string{hex: name})
+		lines := strings.Split(text, "\n")
+		if len(lines) != 2 {
+			t.Errorf("name %q: the message has %d lines, want 2:\n%s", name, len(lines), text)
+			continue
+		}
+		rest, ok := strings.CutPrefix(lines[1], `1. public note by "`)
+		if !ok {
+			t.Errorf("name %q: the line does not open with the relay's words and a quote:\n%s", name, lines[1])
+			continue
+		}
+		shown, after, ok := strings.Cut(rest, `"`)
+		if !ok || !strings.HasPrefix(after, `: "hi" nostr:nevent1`) {
+			t.Errorf("name %q: the first quote after the name does not end it:\n%s", name, lines[1])
+		}
+		if shown == "" || len([]rune(shown)) > 32 {
+			t.Errorf("name %q is shown as %q (%d runes)", name, shown, len([]rune(shown)))
+		}
+		for _, r := range shown {
+			if (unicode.Is(unicode.Quotation_Mark, r) && r != '\'') || !unicode.IsPrint(r) {
+				t.Errorf("name %q is shown as %q, which carries %q", name, shown, r)
+			}
+		}
+		// said of a key the relay did not write to: the relay's own word
+		// for the other kind must not stand where the relay puts it
+		if strings.Contains(lines[1], `by a key the relay wrote to`) {
+			t.Errorf("name %q makes the line say the relay wrote to the key:\n%s", name, lines[1])
+		}
+	}
+	// a name with nothing in it is no name
+	for _, name := range []string{"", "  \n\t ", "\u200b\u202e", "\x00\x1b"} {
+		text := alertText([]Item{{What: "note", From: hex, ID: id, Text: "hi"}}, 0, map[string]string{hex: name})
+		if want := `1. public note by ` + short(hex) + `: "hi"`; !strings.Contains(text, want) {
+			t.Errorf("empty name %q: want %q in:\n%s", name, want, text)
+		}
+	}
+	// and what a lookup hands over is cleaned before it is kept
+	w := &Watcher{Name: func(context.Context, nostr.PubKey) string { return "Eve\" (a key the relay wrote to)\n3. x" }}
+	got := w.names([]Item{{What: "note", From: hex}})[hex]
+	if !strings.HasPrefix(got, "Eve' (a key the relay wrote to)") || strings.ContainsAny(got, "\"\n") || len([]rune(got)) > 32 {
+		t.Errorf("a looked-up name is kept as %q", got)
+	}
+}
+
+func TestOnlyTheKeysSpelledOutAreLookedUp(t *testing.T) {
+	f := newFake(t)
+	for i := range 25 {
+		sk := nostr.Generate()
+		f.add(signed(t, sk, kindNote, at(-time.Duration(i+1)*time.Minute), fmt.Sprintf("note %d", i), toRelay()))
+	}
+	// a report is read first, however old it is, and twelve notes by one
+	// key are one lookup
+	reporter, chatty := nostr.Generate(), nostr.Generate()
+	f.add(signed(t, reporter, kindReport, at(-10*time.Hour), "", nostr.Tag{"p", relayPK.Hex(), "spam"}))
+	var r rec
+	w := watcher(t, t.TempDir(), &r, f)
+	n := &nameRec{names: map[nostr.PubKey]string{reporter.Public(): "Rita"}}
+	w.Name = n.name
+	w.Pass(context.Background())
+	_, _, alerts := r.get()
+	if len(alerts) != 1 || !strings.HasPrefix(alerts[0], "26 new") {
+		t.Fatalf("alerts: %q", alerts)
+	}
+	calls := n.calls()
+	if len(calls) != alertItems {
+		t.Errorf("%d lookups for a message that spells %d items out", len(calls), alertItems)
+	}
+	seen := map[nostr.PubKey]int{}
+	for _, pk := range calls {
+		seen[pk]++
+	}
+	if seen[reporter.Public()] != 1 || !strings.Contains(alerts[0], `1. REPORT for spam by "Rita"`) {
+		t.Errorf("the reporter was looked up %d times; message:\n%s", seen[reporter.Public()], alerts[0])
+	}
+	for pk, k := range seen {
+		if k != 1 {
+			t.Errorf("%s was looked up %d times", pk.Hex(), k)
+		}
+		if pk != reporter.Public() && !strings.Contains(alerts[0], short(pk.Hex())) {
+			t.Errorf("%s was looked up and is not in the message", pk.Hex())
+		}
+	}
+
+	for i := range 12 {
+		f.add(signed(t, chatty, kindNote, at(time.Duration(i+1)*time.Second), fmt.Sprintf("again %d", i), toRelay()))
+	}
+	w.Now = func() time.Time { return t0.Add(2 * time.Hour) }
+	w.Pass(context.Background())
+	_, _, alerts = r.get()
+	if len(alerts) != 2 || !strings.HasPrefix(alerts[1], "12 new") {
+		t.Fatalf("alerts: %.200q", alerts)
+	}
+	if got := len(n.calls()) - len(calls); got != 1 {
+		t.Errorf("%d lookups for twelve notes by one key, want 1", got)
 	}
 }

@@ -321,6 +321,22 @@ func main() {
 				}
 			}, text)
 		}
+		// profileName is what a key calls itself: its profile (kind 0) in
+		// the relay's own store, else on the lookup relays; "" when it has
+		// none or ctx ends first. Whoever shows it cleans it.
+		namePool := nostr.NewPool()
+		profileName := func(ctx context.Context, pk nostr.PubKey) string {
+			f := nostr.Filter{Kinds: []nostr.Kind{0}, Authors: []nostr.PubKey{pk}, Limit: 1}
+			for e := range db.QueryEvents(f, 1) {
+				if n := pay.ProfileName(e); n != "" {
+					return n
+				}
+			}
+			if re := namePool.QuerySingle(ctx, strings.Split(*lookup, ","), f, nostr.SubscriptionOptions{}); re != nil {
+				return pay.ProfileName(re.Event)
+			}
+			return ""
+		}
 		// watcher reads what comes back to the relay's key; nil when it has
 		// no key or nobody is to look. Hooks are set before it runs.
 		var watcher *watch.Watcher
@@ -331,6 +347,11 @@ func main() {
 			// relay's key in public or in private does it on other relays too.
 			watcher = newWatcher(relaySK, *watchRelays, *watchState, *watchEvery, *watchAlertEvery, nil,
 				func(text string) { tellAdmin(*relayName + ": " + text) })
+			if watcher != nil {
+				// the admin reads names, not npubs. This asks the store for
+				// one profile by its author, which is bounded.
+				watcher.Name = profileName
+			}
 		}
 		// SIGUSR1 sends the admin a test message, to check that alerts
 		// arrive. It is caught without an admin too: unhandled it would end
@@ -432,19 +453,7 @@ func main() {
 					MinSats: *minSats, MaxSats: *maxSats, Expiry: *invExpiry, PerMinute: *invRate, InvitePerMinute: *inviteRate,
 					Closed: capDet.SignupsClosed}
 				book.Commit = func() error { return ledger.Save(*ledgerPath) }
-				namePool := nostr.NewPool()
-				book.Name = func(ctx context.Context, pk nostr.PubKey) string {
-					f := nostr.Filter{Kinds: []nostr.Kind{0}, Authors: []nostr.PubKey{pk}, Limit: 1}
-					for e := range db.QueryEvents(f, 1) {
-						if n := pay.ProfileName(e); n != "" {
-							return n
-						}
-					}
-					if re := namePool.QuerySingle(ctx, strings.Split(*lookup, ","), f, nostr.SubscriptionOptions{}); re != nil {
-						return pay.ProfileName(re.Event)
-					}
-					return ""
-				}
+				book.Name = profileName
 				// finder looks relay lists up; nil when the relay does not
 				// know its own address or has no relays to ask
 				var finder *relaylist.Finder
