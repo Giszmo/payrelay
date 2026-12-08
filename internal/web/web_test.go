@@ -426,3 +426,58 @@ func TestPublicReadsSetting(t *testing.T) {
 		}
 	}
 }
+
+// with a pool life the account says what of the pool ends and when, and the
+// price sheet says how long a pool share lasts; without one neither is there
+func TestAccountAndSheetShowPoolLife(t *testing.T) {
+	srv, l, _ := newServer(t)
+	sk := nostr.Generate()
+	pk := nostr.GetPublicKey(sk)
+	now := time.Now()
+	l.Now = func() time.Time { return now }
+	l.Credit(pk, 400_000) // 200 sats without end
+	n := 0
+	account := func() map[string]any { // each request signed anew: one event is taken once
+		n++
+		_, m := do(t, signed(t, sk, "GET", srv.URL+"/api/account", nil, func(e *nostr.Event) {
+			e.Tags = append(e.Tags, nostr.Tag{"n", strconv.Itoa(n)})
+		}))
+		return m
+	}
+	getSheet := func() map[string]any {
+		req, _ := http.NewRequest("GET", srv.URL+"/api/prices", nil)
+		_, m := do(t, req)
+		return m
+	}
+	if _, has := getSheet()["sponsor_pool_life_s"]; has {
+		t.Fatal("the sheet names a pool life though there is none")
+	}
+	acct := account()
+	if _, has := acct["pool_parts"]; has || acct["pool_sats"] != 200.0 {
+		t.Fatalf("account without a pool life: %v", acct)
+	}
+	l.PoolLife = 30 * 24 * time.Hour
+	l.Credit(pk, 1_000_000) // 500 sats for 30 days
+	paid := now
+	now = now.Add(24 * time.Hour)
+	l.Credit(pk, 100_000) // 50 sats, a day later
+	if got := getSheet()["sponsor_pool_life_s"]; got != 2592000.0 {
+		t.Fatalf("sheet: sponsor_pool_life_s %v", got)
+	}
+	acct = account()
+	parts, _ := acct["pool_parts"].([]any)
+	if acct["pool_sats"] != 750.0 || len(parts) != 2 {
+		t.Fatalf("account: %v", acct)
+	}
+	first, second := parts[0].(map[string]any), parts[1].(map[string]any)
+	if first["left_sats"] != 500.0 || first["in_sats"] != 500.0 || first["ends"] != float64(paid.Unix()+2592000) ||
+		second["left_sats"] != 50.0 || second["ends"] != float64(paid.Unix()+86400+2592000) {
+		t.Fatalf("parts: %v", parts)
+	}
+	// the first part's life is over: the account counts it for nothing
+	now = paid.Add(30 * 24 * time.Hour)
+	acct = account()
+	if parts, _ = acct["pool_parts"].([]any); acct["pool_sats"] != 250.0 || len(parts) != 1 {
+		t.Fatalf("account after the first part's life: %v", acct)
+	}
+}

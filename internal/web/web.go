@@ -285,7 +285,7 @@ func (s *Server) pool(pk nostr.PubKey, since time.Time) *poolInfo {
 	if s.Pools == nil || s.Ledger.Share <= 0 {
 		return nil
 	}
-	if a, _ := s.Ledger.Account(pk); a.Pool <= 0 {
+	if a, _ := s.Ledger.Account(pk); a.PoolLeft(s.Ledger.Now(), s.Ledger.PoolLife) <= 0 {
 		return nil // nothing in it: the job does not read this key's list
 	}
 	p, checked, ok := s.Pools(pk)
@@ -316,6 +316,31 @@ func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
 	w.Write(code.PNG()) // not Image(): that draws one pixel per module whatever the Scale
 }
 
+// poolPart is one payment's share of the sponsor pool that has an end.
+type poolPart struct {
+	Left float64 `json:"left_sats"`
+	In   float64 `json:"in_sats"`
+	Ends int64   `json:"ends"` // unix seconds: what is left then goes to the relay
+}
+
+// poolParts lists what of a's pool ends and when, the soonest first (the
+// order they were paid in). What
+// of pool_sats is in none of them has no end. Empty when pools have no life.
+func (s *Server) poolParts(a billing.Account) []poolPart {
+	life := s.Ledger.PoolLife
+	if life <= 0 {
+		return nil
+	}
+	now := s.Ledger.Now()
+	var out []poolPart
+	for _, p := range a.Parts {
+		if p.Left > 0 && p.Live(now, life) {
+			out = append(out, poolPart{float64(p.Left) / 1000, float64(p.In) / 1000, time.Unix(p.At, 0).Add(life).Unix()})
+		}
+	}
+	return out
+}
+
 func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	pk, err := s.auth(r, nil)
 	if err != nil {
@@ -332,7 +357,7 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 		"pubkey":        pk.Hex(),
 		"tier":          s.Ledger.Tier(pk).String(),
 		"balance_sats":  float64(a.Balance) / 1000,
-		"pool_sats":     float64(a.Pool) / 1000,
+		"pool_sats":     float64(a.PoolLeft(s.Ledger.Now(), s.Ledger.PoolLife)) / 1000,
 		"spent_30d":     float64(a.Used.Sum(now)) / 1000,
 		"stored_mb":     float64(a.StoredBytes) / 1e6,
 		"days_left":     round(days, 1),
@@ -341,6 +366,9 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	}
 	if p := s.pool(pk, time.Time{}); p != nil {
 		out["pool"] = p
+	}
+	if parts := s.poolParts(a); len(parts) > 0 {
+		out["pool_parts"] = parts
 	}
 	if s.Public != nil {
 		out["public_reads"] = s.publicInfo(pk)

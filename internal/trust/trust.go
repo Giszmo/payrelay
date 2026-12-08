@@ -21,10 +21,13 @@ import (
 )
 
 // Payer is one key's ledger entry, in millisats, as the relay's billing
-// saves it: Balance is its own money, Pool what is left for its follows.
+// saves it: Balance is its own money, Pool what is left for its follows
+// without end, Parts what is left for them of the payments whose pool share
+// ends, as far as it had not ended when the file was written.
 type Payer struct {
 	Balance int64 `json:"balance_msat"`
 	Pool    int64 `json:"pool_msat"`
+	Parts   int64 `json:"pool_parts_left_msat"`
 }
 
 type Ledger map[nostr.PubKey]Payer
@@ -34,7 +37,7 @@ type Ledger map[nostr.PubKey]Payer
 func (l Ledger) Sponsors() []nostr.PubKey {
 	var out []nostr.PubKey
 	for pk, e := range l {
-		if e.Pool > 0 {
+		if e.Pool > 0 || e.Parts > 0 {
 			out = append(out, pk)
 		}
 	}
@@ -135,7 +138,7 @@ func (r Result) SponsorsJSON() ([]byte, error) {
 	return json.MarshalIndent(m, "", " ")
 }
 
-// LoadLedger reads the relay's ledger, {hex pubkey: {"balance_msat": n, "pool_msat": n, ...}}.
+// LoadLedger reads the relay's ledger, {hex pubkey: {"balance_msat": n, "pool_msat": n, "pool_parts_left_msat": n, ...}}.
 func LoadLedger(path string) (Ledger, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
