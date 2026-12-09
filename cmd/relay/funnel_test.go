@@ -30,3 +30,29 @@ func TestAddHintNamesTheAddressAndThePage(t *testing.T) {
 		t.Errorf("a hint without a page links to one: %q", got)
 	}
 }
+
+// The pay page's link for a signer app names this relay first when it
+// carries members' signer messages, and never this relay alone.
+func TestLinkRelays(t *testing.T) {
+	public := []string{"wss://a.example", "wss://b.example"}
+	for name, c := range map[string]struct {
+		own     string
+		carries bool
+		public  []string
+		want    string
+	}{
+		"carries":           {"wss://own.example/", true, public, "wss://own.example,wss://a.example,wss://b.example"},
+		"does not carry":    {"wss://own.example", false, public, "wss://a.example,wss://b.example"},
+		"no address":        {"", true, public, "wss://a.example,wss://b.example"},
+		"never alone":       {"wss://own.example", true, nil, ""},
+		"named already":     {"wss://a.example", true, public, "wss://a.example,wss://b.example"},
+		"one public is one": {"wss://own.example", true, public[:1], "wss://own.example,wss://a.example"},
+	} {
+		if got := strings.Join(linkRelays(c.own, c.carries, c.public), ","); got != c.want {
+			t.Errorf("%s: %s, want %s", name, got, c.want)
+		}
+	}
+	if public[0] != "wss://a.example" || len(public) != 2 {
+		t.Error("the list given was changed")
+	}
+}

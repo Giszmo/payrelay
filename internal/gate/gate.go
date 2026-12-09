@@ -183,6 +183,9 @@ type Gate struct {
 	Payers Payers
 	// Lane, when set, lets strangers post short replies to members.
 	Lane *Lane
+	// Signers, when set, lets a connection that is not signed in deliver
+	// remote signer messages to members' signers (signer.go).
+	Signers *Signers
 	// Public, when set, lets anyone read what publishers pay for (public.go).
 	// It needs the Meter. Set it before Install.
 	Public *Public
@@ -203,6 +206,9 @@ type Gate struct {
 	backlog backlog
 
 	baseLimit int64 // the relay's MaxMessageSize
+	// listeners is who would be sent an event now: the live subscriptions
+	// it matches, each with its connection
+	listeners func(nostr.Event) iter.Seq2[*khatru.WebSocket, nostr.Filter]
 	// stored is the store's own query, unmetered and outside the stranger
 	// budget, for the gate's lookups
 	stored func(context.Context, nostr.Filter) iter.Seq[nostr.Event]
@@ -261,6 +267,7 @@ func New(cfg Config, members Members, load *Load) *Gate {
 // wraps QueryStored.
 func (g *Gate) Install(rl *khatru.Relay) {
 	g.baseLimit = rl.MaxMessageSize
+	g.listeners = rl.Listeners
 	rl.RejectConnection = g.rejectConnection
 	rl.OnConnect = g.onConnect
 	rl.OnDisconnect = g.onDisconnect
@@ -846,7 +853,22 @@ func (g *Gate) onEvent(ctx context.Context, e nostr.Event) (bool, string) {
 		g.Stats.WriteRefused.Add(1)
 		return true, "blocked: this key may not write here"
 	}
-	if g.Lane != nil && g.members.Tier(e.PubKey) == T3 {
+	// a remote signer message that a member's signer is listening for needs
+	// no sign-in (signer.go). Strangers' ways in are the first to close
+	// under strain. One that nobody's signer listens for is no note for the
+	// lane either: it is answered below like any write, so that a member's
+	// signer whose message overtook its AUTH hears auth-required and sends
+	// it again.
+	signerMsg := e.Kind == nostr.KindNostrConnect && g.Signers != nil
+	if signerMsg && !g.load.Strained() && g.strangerLimit.Load() != 0 {
+		if ok, msg := g.Signers.Deliver(e, c.ip, time.Now(), g.signerOf); ok {
+			return false, ""
+		} else if msg != "" {
+			g.Stats.WriteRefused.Add(1)
+			return true, msg
+		}
+	}
+	if g.Lane != nil && !signerMsg && g.members.Tier(e.PubKey) == T3 {
 		if g.load.Strained() || g.strangerLimit.Load() == 0 {
 			g.Lane.Stats.Strained.Add(1) // the lane is the first to close
 		} else if deleted(ctx, g.stored, e) {

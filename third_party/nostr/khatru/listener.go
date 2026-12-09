@@ -304,6 +304,26 @@ func (rl *Relay) GetListeningFilters() []nostr.Filter {
 	return respfilters
 }
 
+// Listeners yields every live subscription that event matches, with its
+// connection: who would be sent the event if it were accepted now.
+func (rl *Relay) Listeners(event nostr.Event) iter.Seq2[*WebSocket, nostr.Filter] {
+	return func(yield func(*WebSocket, nostr.Filter) bool) {
+		// the indexes are written under clientsMutex (addListener,
+		// removeListenerId, removeClientAndListeners)
+		rl.clientsMutex.Lock()
+		var subs []subscription
+		for sub := range rl.dispatcher.candidates(event) {
+			subs = append(subs, sub)
+		}
+		rl.clientsMutex.Unlock()
+		for _, sub := range subs {
+			if !yield(sub.ws, sub.filter) {
+				return
+			}
+		}
+	}
+}
+
 // addListener may be called multiple times for each id and ws -- in which case each filter will
 // be added as an independent listener
 func (rl *Relay) addListener(

@@ -567,10 +567,11 @@ func (s *Server) renderFor(w http.ResponseWriter, name string, v view, cache str
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	// a remote signer is reached through relays its owner chose, wherever
-	// they are: the one page that talks to one may connect to any relay
+	// they are, and a Nostr address (NIP-05) is looked up on its own server:
+	// the one page that does both may connect to any relay and any server
 	connect := ""
 	if v.SignerJS != "" {
-		connect = "; connect-src 'self' wss:"
+		connect = "; connect-src 'self' https: wss:"
 		if slices.ContainsFunc(v.SignerRelays, func(u string) bool { return strings.HasPrefix(u, "ws://") }) {
 			connect += " ws:" // a test setup without TLS
 		}

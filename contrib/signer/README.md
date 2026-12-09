@@ -40,6 +40,12 @@ and run the browser test of the pay page before committing the bundle.
 - `-signer-relays` on the relay: the relays named in the `nostrconnect://`
   link the page makes. They must take kind 24133 from anybody and deliver it
   live. Without them only `bunker://` addresses work.
+- `-signer-messages` (on by default) puts the relay itself first in that
+  link. It carries the conversation for a signer that is signed in to it as
+  a member, which Amber does by itself (`internal/gate/signer.go`); for
+  everybody else the `-signer-relays` do.
 - The pay page's Content-Security-Policy allows connections to any `wss:`
   relay (`renderFor` in `internal/web/site.go`): a signer's address names
-  its own relays, and a signer may move the conversation to others.
+  its own relays, and a signer may move the conversation to others. It
+  allows `https:` too, for the lookup of a Nostr address (NIP-05) on the
+  server it names.

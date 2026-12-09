@@ -148,6 +148,9 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-lane-chars`, `-lane-mentions` | 280, 2 | the shape of a stranger note |
 | `-lane-per-key`, `-lane-per-member`, `-lane-per-ip`, `-lane-total` | 5, 20, 20, 500 | stranger notes per 24 h |
 | `-lane-keep` | 24h | when stranger notes of authors still not members are deleted |
+| `-signer-messages` | true | a connection that is not signed in may deliver remote signer messages (NIP-46, kind 24133) to a signer that is signed in as a member and listens for them: see Clients. With `-relay-url`, and unless `-signer-relays` is empty, the pay page names this relay first in its `nostrconnect://` link, before `-signer-relays` |
+| `-signer-relays` | relay.primal.net, nos.lol | public relays that carry remote signer messages for anybody, named in the pay page's `nostrconnect://` link; `""` offers no link, only the field for a signer's `bunker://` address |
+| `-signer-max-bytes`, `-signer-per-ip`, `-signer-per-member`, `-signer-ip-share` | 64000, 60, 512000, 0.25 | the largest such message; how many one address (an IPv6 /64) may try to deliver in a minute, carried or not; how many bytes of them an hour go to one member's signers, which the member pays for as a download; and the share of that hour one address may use |
 | `-t1-message-size` | 32000000 | largest message from a T1 after AUTH (go-nostr clients read at most 33 MB) |
 | `-member-backlog` | 256 | messages of one member key handled at once, over all its connections, and 16 MB of them at most. Past that the key's connections are not read from until some are done: an upload faster than the store is held to the store's pace by TCP instead of waiting in memory. Nothing is refused; `0` removes the bound |
 | `-write-batch` | 64 | writes that go to the event store in one transaction when that many wait, and 1 MB of events at most (a larger event goes alone). A larger batch stores an upload faster and makes a note sent meanwhile wait longer for the batch in the works; `1` gives every write its own transaction |
@@ -259,6 +262,9 @@ State lives in the working directory (paths are flags):
 - **Logs** worth watching: `billing:` per flush, `public reads:` hourly (connections, queries and events members paid for, and how often a budget, an address's share or the places ran out), `pay: credited`, `pay: no invoice for`, `capacity:`,
   `allotment`, the 5-second `strained=` line with stranger counts, and the
   hourly `lane:` line: stranger notes accepted, refused by reason, and swept.
+  The hourly `signer messages:` line counts the remote signer messages that
+  connections not signed in delivered to members' signers, those that no
+  member's signer listened for, and those refused by each cap.
   The `strained=` line ends with `writes-waiting=<writes>/<keys>-keys`, what
   waits for the store right now, and `peak-write-wait=`, the longest a
   write waited for the batch in the works in those 5 seconds: what a member
@@ -292,6 +298,23 @@ State lives in the working directory (paths are flags):
   an invoice and the pay link. Amethyst shows that as a payable dialog.
   When that key pays, or a payer begins to follow it, the relay closes the
   refused connection, and the client's reconnect is let in.
+- Remote signers (NIP-46). A signer app such as Amber writes and listens
+  with a key of its own for each thing it is connected to, and answers the
+  relay's AUTH with its owner's key. Signed in as a member that way, its
+  messages are a member's writes. The requests to it come from a web page
+  or client that writes with a key of the moment and signs in nowhere:
+  such a kind 24133 event is taken from any connection when a connection
+  signed in as a member has a subscription that names the kind and, in
+  `#p`, the event's one `p` tag. Nothing of it is stored. The member pays
+  for what the signer is sent, bounded by `-signer-per-member`. A signer
+  that does not authenticate, or whose owner is no member, is served
+  nothing this way, and nobody is while the relay is strained or has no
+  room for strangers: a `nostrconnect://` link should name other relays
+  besides this one. A request that no member's signer listens for is
+  answered `auth-required:` to a connection that has not authenticated,
+  so a signer whose message overtook its own AUTH sends it again. Like
+  any event, these messages are handed to every subscription they match,
+  so who talks to which signer key is as public here as on any relay.
 - Gift wraps (kind 1059) are served only to the key a `p` tag names, after
   that key's AUTH on the connection (NIP-17). A refused AUTH counts too, so a
   member whose balance ran out still reads its messages. Before AUTH, a

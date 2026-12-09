@@ -41,16 +41,17 @@ func TestSignerBundleIsServedUnderItsContentName(t *testing.T) {
 	}
 }
 
-// A remote signer is reached through relays its owner chose, so the pay
-// page, and only it, may open connections to relays elsewhere: with TLS,
-// and without only where the operator configured such a relay (tests).
+// A remote signer is reached through relays its owner chose, and a Nostr
+// address is looked up on its own server, so the pay page, and only it, may
+// open connections elsewhere: with TLS, and without only to relays where
+// the operator configured such a relay (tests).
 func TestOnlyThePayPageMayConnectToOtherRelays(t *testing.T) {
 	srv, _, _, s := newSite(t)
 	csp := func(path string) string {
 		resp, _ := get(t, srv.URL+path)
 		return resp.Header.Get("Content-Security-Policy")
 	}
-	if got := csp("/pay"); !strings.Contains(got, "; connect-src 'self' wss:; ") {
+	if got := csp("/pay"); !strings.Contains(got, "; connect-src 'self' https: wss:; ") {
 		t.Errorf("pay: %s", got)
 	}
 	for _, path := range []string{"/", "/terms"} {
@@ -59,7 +60,7 @@ func TestOnlyThePayPageMayConnectToOtherRelays(t *testing.T) {
 		}
 	}
 	s.Site.SignerRelays = []string{"wss://a.example", "ws://127.0.0.1:7000"}
-	if got := csp("/pay"); !strings.Contains(got, "; connect-src 'self' wss: ws:; ") {
+	if got := csp("/pay"); !strings.Contains(got, "; connect-src 'self' https: wss: ws:; ") {
 		t.Errorf("pay with a relay without TLS: %s", got)
 	}
 	if got := csp("/"); strings.Contains(got, "connect-src") {

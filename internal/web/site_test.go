@@ -161,6 +161,38 @@ func TestPayPageIsCanonicalOnThePayHost(t *testing.T) {
 	}
 }
 
+// The pay page has one place to say who one is, before anything that needs
+// to know: the field for an npub or a Nostr address, and next to it the two
+// ways to sign in. Nothing further down asks again.
+func TestPayPageHasOneSignIn(t *testing.T) {
+	srv, _, _, _ := newSite(t)
+	_, body := get(t, srv.URL+"/pay")
+	at := func(what string) int {
+		t.Helper()
+		if n := strings.Count(body, what); n != 1 {
+			t.Fatalf("%q is on the pay page %d times, want once", what, n)
+		}
+		return strings.Index(body, what)
+	}
+	box, prices, topup, acct := at(`<h2 id="who">Sign in</h2>`), at(`<h2>Prices</h2>`), at(`<h2>Top up</h2>`), at(`<h2 id="account">Your account</h2>`)
+	if !(box < prices && prices < topup && topup < acct) {
+		t.Fatalf("sign-in at %d, prices at %d, top up at %d, account at %d", box, prices, topup, acct)
+	}
+	for _, id := range []string{`id="key"`, `id="useExt"`, `id="rsOpen"`, `id="signout"`, `id="rs"`, `id="rsUrl"`} {
+		if i := at(id); i < box || i > prices {
+			t.Errorf("%s is not in the sign-in box", id)
+		}
+	}
+	for _, gone := range []string{`id="usekey"`, `id="rsOff"`, "Use my extension", "Connect a remote signer"} {
+		if strings.Contains(body, gone) {
+			t.Errorf("the pay page still has %q", gone)
+		}
+	}
+	if !strings.Contains(body, `placeholder="npub1… or name@example.com"`) {
+		t.Error("the field does not say that it takes a Nostr address")
+	}
+}
+
 // The terms must let the operator delete freely, say what a top-up is, and
 // be linked from the pages people pay on.
 func TestTermsPage(t *testing.T) {

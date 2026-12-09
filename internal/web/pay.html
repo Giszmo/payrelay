@@ -38,7 +38,12 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
 #rsUri { margin-top: .8rem; }
 #rs h3 { font: 600 1rem/1.3 var(--body); color: var(--ink); margin: 1.25rem 0 0; }
 #rs > h3:first-child { margin-top: 0; }
-#signin, #rsOpen, #rsOff { margin-bottom: .5rem; }
+#useExt, #rsOpen, #signout { margin: .4rem .4rem 0 0; }
+#keyState, #whoState { margin: .8rem 0 0; }
+#keyState, #whoState, #payFor, #acctHint { overflow-wrap: anywhere; }
+#keyState { min-height: 1.5em; margin-top: .4rem; }
+
+#key[readonly] { color: var(--slate); }
 textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; background: var(--snow); border: 1px solid var(--line); border-radius: .5rem; resize: vertical; }
 @media (max-width: 30rem) { .addr { flex-direction: column; } .addr button { border-left: 0; border-top: 1px solid var(--line); padding: .8rem; } }
 </style>
@@ -60,62 +65,15 @@ textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; bac
   {{template "shelf"}}
 </header>
 <main class="wrap"><div class="col">
-  <h2>Prices</h2>
-  <table id="prices">{{if .Sheet.BTCUSD}}
-    <tr><th scope="row">Storage, per MB per month</th><td>{{num .Sheet.MBMonth 3}} sats</td></tr>
-    <tr><th scope="row">Download, per GB</th><td>{{num .Sheet.GB 2}} sats</td></tr>
-    <tr><th scope="row">Query and connection work, per CPU second</th><td>{{num .Sheet.CPUSec 4}} sats</td></tr>
-  {{else}}<tr><td>Prices are unavailable until the relay knows the BTC price.</td><td></td></tr>{{end}}</table>
-  <p id="examples" style="margin-top:1rem">{{if .Median}}We estimate a typical member's use at about {{money .MedianUSD}} a month.{{end}}</p>
-
-  <h2>Top up</h2>
-  <div class="row">
-    <div><label for="key">Your npub</label><input id="key" type="text" placeholder="npub1…" autocomplete="off" spellcheck="false"></div>
-    <button class="plain" id="usekey" type="button" hidden>Use my extension</button>
-  </div>
-  <div id="est" hidden>
-    <button class="plain" id="estBtn" type="button" style="margin-top:.8rem">Estimate my cost</button>
-    <div id="estOut" role="status"></div>
-  </div>
-  <label for="sats">Amount in sats</label>
-  <input id="sats" type="number" min="{{.Sheet.Min}}" step="1" value="{{.Sheet.Default}}">
-  <button class="btn" id="payBtn" type="button">Get invoice</button>
-  <p style="margin-top:.8rem;font-size:.95rem">By paying you accept the <a href="{{.TermsURL}}">terms of service</a>. Top-ups are not refunded.</p>
-  <p class="err" id="payErr" role="alert"></p>
-  <div class="full" id="full" role="alert" hidden>
-    {{if .Icon}}<img src="{{.Icon}}" width="56" height="56" alt="">{{end}}
-    <div><h3>Slow down there</h3><p>We are increasing our capacity. Please come back later.</p></div>
-  </div>
-  <div class="box" id="invoice" hidden>
-    <img class="qr" id="qr" alt="Lightning invoice QR code">
-    <p><a id="walletLink" href="#">Open in wallet</a> or <a href="#" id="copy">copy the invoice</a></p>
-    <p class="bolt" id="bolt"></p>
-    <p id="payState" role="status">Waiting for payment…</p>
-    <p id="poolState" role="status"></p>
-  </div>
-
-  <h2 id="add">Add the relay to your client</h2>
-  <p>A top-up makes you a member, but your client only uses {{.Name}} once the relay is in your relay list. Open the relay settings of your client (often called Relays or Network) and add this address as a relay you write to and read from:</p>
-  <div class="addr"><code id="relayAddr">{{.RelayURL}}</code><button type="button" id="copyRelay">Copy address</button></div>
-  {{if .ListCheck}}<button class="plain" id="listBtn" type="button" style="margin-top:.8rem">Check my relay list</button>
-  <p id="listState" role="status"></p>
-  <div class="box" id="here" hidden>
-    <p>No client at hand? This page can publish your relay list with this one address added, signed by your browser extension or your remote signer. Every entry the list has now stays as it is, and you see the whole list before you sign.</p>
-    <ol id="hereList" hidden></ol>
-    <button class="plain" id="hereBtn" type="button" style="margin-top:.8rem">Show what would be signed</button>
-    <p id="hereState" role="status"></p>
-  </div>{{end}}
-  <div id="tell" hidden>
-    <h2>Tell the people you follow</h2>
-    <p>Your sponsor pool pays for what they publish here, and nothing tells them unless you do. A note you could post from your client:</p>
-    <textarea id="note" rows="5" readonly></textarea>
-    <button class="plain" id="copyNote" type="button" style="margin-top:.8rem">Copy the note</button>
-  </div>
-
-  <h2>Your account</h2>
-  <p id="acctHint">Sign in with a Nostr browser extension (NIP-07) or a remote signer (NIP-46, such as Amber or a bunker) to see your balance and choose how the relay tells you when it runs low.</p>
-  <button id="signin" type="button" class="plain">Sign in</button>
-  <button id="rsOpen" type="button" class="plain">Connect a remote signer</button>
+  <h2 id="who">Sign in</h2>
+  <p>Read-only, your npub or Nostr address is enough to top up, estimate your cost and check your relay list. Signed in with a browser extension (NIP-07) or a signer app (NIP-46, such as Amber or a bunker), you also see your balance and change your settings.</p>
+  <label for="key">Your npub or Nostr address</label>
+  <input id="key" type="text" placeholder="npub1… or name@example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <p id="keyState" role="status"></p>
+  <button class="plain" id="useExt" type="button">Sign in with my extension</button>
+  <button class="plain" id="rsOpen" type="button">Sign in with a signer app</button>
+  <button class="plain" id="signout" type="button" hidden>Sign out</button>
+  <p id="whoState" role="status"></p>
   <div class="box" id="rs" hidden>
     <h3>Your signer gave you an address</h3>
     <label for="rsUrl">Paste the bunker:// address here</label>
@@ -131,9 +89,62 @@ textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; bac
       <p class="bolt" id="rsUri"></p>
     </div>
     <p id="rsState" role="status"></p>
-    <button class="plain" id="rsOff" type="button" hidden>Disconnect</button>
-    <p style="font-size:.95rem">The connection lasts until you close or reload this page. What your signer signs for this page is up to you and its settings; this page never sees your secret key.</p>
+    <p style="font-size:.95rem">The connection lasts until you sign out, close or reload this page. What your signer signs for this page is up to you and its settings; this page never sees your secret key.</p>
   </div>
+
+  <h2>Prices</h2>
+  <table id="prices">{{if .Sheet.BTCUSD}}
+    <tr><th scope="row">Storage, per MB per month</th><td>{{num .Sheet.MBMonth 3}} sats</td></tr>
+    <tr><th scope="row">Download, per GB</th><td>{{num .Sheet.GB 2}} sats</td></tr>
+    <tr><th scope="row">Query and connection work, per CPU second</th><td>{{num .Sheet.CPUSec 4}} sats</td></tr>
+  {{else}}<tr><td>Prices are unavailable until the relay knows the BTC price.</td><td></td></tr>{{end}}</table>
+  <p id="examples" style="margin-top:1rem">{{if .Median}}We estimate a typical member's use at about {{money .MedianUSD}} a month.{{end}}</p>
+
+  <h2>Top up</h2>
+  <p id="payFor" role="status"></p>
+  <div id="est" hidden>
+    <button class="plain" id="estBtn" type="button" style="margin-top:.8rem">Estimate my cost</button>
+    <div id="estOut" role="status"></div>
+  </div>
+  <label for="sats">Amount in sats</label>
+  <input id="sats" type="number" min="{{.Sheet.Min}}" step="1" value="{{.Sheet.Default}}">
+  <button class="btn" id="payBtn" type="button">Get invoice</button>
+  <p style="margin-top:.8rem;font-size:.95rem">By paying you accept the <a href="{{.TermsURL}}">terms of service</a>. Top-ups are not refunded.</p>
+  <p class="err" id="payErr" role="alert"></p>
+  <div class="full" id="full" role="alert" hidden>
+    {{if .Icon}}<img src="{{.Icon}}" width="56" height="56" alt="">{{end}}
+    <div><h3>Slow down there</h3><p>We are increasing our capacity. Please come back later.</p></div>
+  </div>
+  <div class="box" id="invoice" hidden>
+    <img class="qr" id="qr" alt="Lightning invoice QR code">
+    <p id="invFor" style="overflow-wrap:anywhere"></p>
+    <p><a id="walletLink" href="#">Open in wallet</a> or <a href="#" id="copy">copy the invoice</a></p>
+    <p class="bolt" id="bolt"></p>
+    <p id="payState" role="status">Waiting for payment…</p>
+    <p id="poolState" role="status"></p>
+  </div>
+
+  <h2 id="add">Add the relay to your client</h2>
+  <p>A top-up makes you a member, but your client only uses {{.Name}} once the relay is in your relay list. Open the relay settings of your client (often called Relays or Network) and add this address as a relay you write to and read from:</p>
+  <div class="addr"><code id="relayAddr">{{.RelayURL}}</code><button type="button" id="copyRelay">Copy address</button></div>
+  {{if .ListCheck}}<button class="plain" id="listBtn" type="button" style="margin-top:.8rem">Check my relay list</button>
+  <p id="listState" role="status"></p>
+  <div class="box" id="here" hidden>
+    <p>No client at hand? This page can publish your relay list with this one address added, signed by your browser extension or your signer app. Every entry the list has now stays as it is, and you see the whole list before you sign.</p>
+    <ol id="hereList" hidden></ol>
+    <button class="plain" id="hereBtn" type="button" style="margin-top:.8rem">Show what would be signed</button>
+    <p id="hereState" role="status"></p>
+  </div>{{end}}
+  <div id="tell" hidden>
+    <h2>Tell the people you follow</h2>
+    <p>Your sponsor pool pays for what they publish here, and nothing tells them unless you do. A note you could post from your client:</p>
+    <textarea id="note" rows="5" readonly></textarea>
+    <button class="plain" id="copyNote" type="button" style="margin-top:.8rem">Copy the note</button>
+  </div>
+
+  <h2 id="account">Your account</h2>
+  <p id="acctHint"></p>
+  <button id="signin" type="button" class="plain" hidden>Show my account</button>
   <div class="box" id="acct" hidden>
     <table id="acctTable"></table>
     <p id="acctPool" style="margin-top:.8rem" hidden></p>
@@ -168,6 +179,7 @@ const SHARE = {{.Sheet.Share}}; // of a top-up, to the sponsor pool
 const RELAY = {{.RelayURL}}, NAME = {{.Name}}, HOME = {{.HomeURL}};
 const SIGNER_JS = {{.SignerJS}}, SIGNER_RELAYS = {{.SignerRelays}} || []; // the remote signer's code, and relays for the link a signer app answers
 let prices = null, pollTimer = null;
+let invoiceKey = ''; // whose balance the invoice on the page tops up
 
 function fmt(n, d = 2) { return Number(n).toLocaleString(undefined, { maximumFractionDigits: d }); }
 
@@ -197,8 +209,8 @@ async function loadPrices() {
 // months and says what that would cost here.
 async function estimate() {
   const say = (lines, cls) => { $('estOut').innerHTML = ''; lines.forEach((t, i) => { const p = document.createElement('p'); p.textContent = t; if (cls) p.className = cls; if (!cls && i === 0) p.style.color = 'var(--ink)'; $('estOut').append(p); }); };
-  const key = $('key').value.trim();
-  if (!key) { say(['Enter your npub first.'], 'err'); return; }
+  const key = await need((t) => say([t], 'err'));
+  if (!key) return;
   $('estBtn').disabled = true;
   say(['Reading what this npub did in public over the last three months. This takes a few seconds.']);
   try {
@@ -225,8 +237,10 @@ async function estimate() {
 async function getInvoice() {
   $('payErr').textContent = '';
   $('full').hidden = true;
+  const key = await need((t) => { $('payErr').textContent = t; });
+  if (!key) return;
   const r = await fetch('/api/invoice', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pubkey: $('key').value.trim(), sats: parseInt($('sats').value, 10) }) });
+    body: JSON.stringify({ pubkey: key, sats: parseInt($('sats').value, 10) }) });
   const j = await r.json();
   if (!r.ok) {
     // the node cannot take the payment now: no invoice is better than one that fails in the wallet
@@ -234,6 +248,9 @@ async function getInvoice() {
     else $('payErr').textContent = j.error;
     return;
   }
+  if ($('key').value.trim() !== key) return; // the field moved on while the invoice was made
+  invoiceKey = key;
+  $('invFor').textContent = 'This invoice tops up ' + key + '.';
   $('invoice').hidden = false;
   $('qr').src = j.qr;
   $('bolt').textContent = j.bolt11;
@@ -242,15 +259,17 @@ async function getInvoice() {
   $('payState').className = '';
   $('poolState').textContent = '';
   clearInterval(pollTimer);
-  pollTimer = setInterval(async () => {
+  const mine = pollTimer = setInterval(async () => {
     const s = await (await fetch('/api/invoice/' + j.hash)).json();
+    if (pollTimer !== mine) return; // another invoice is on the page by now, or none
     if (s.paid) {
       clearInterval(pollTimer);
       watchPool(j.hash, s.pool);
       const pool = j.sats * SHARE; // the relay rounds to millisats, and evens out an overdrawn balance first
-      $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + ' Next, below: make sure the relay is in your client\'s relay list.' + ' Then sign in to choose how we tell you when the balance runs low.';
+      $('payState').textContent = (pool ? `Paid. About ${fmt(j.sats - pool, 1)} sats went to the balance and ${fmt(pool, 1)} to the sponsor pool.` : `Paid. ${fmt(j.sats, 0)} sats are on the balance.`) + ' Next, below: make sure the relay is in your client\'s relay list.' + (me ? '' : ' Then sign in at the top to choose how we tell you when the balance runs low.');
       $('payState').className = 'ok';
       if ($('listBtn')) checkList(true);
+      if (acctKey) account(true); // the balance shown is from before the payment
     } else if (Date.now() > Date.parse(s.expires)) {
       clearInterval(pollTimer);
       $('payState').textContent = 'This invoice expired. Get a new one.';
@@ -282,6 +301,7 @@ function watchPool(hash, p) {
   const until = Date.now() + 10 * 60 * 1000;
   const t = pollTimer = setInterval(async () => {
     const s = await (await fetch('/api/invoice/' + hash)).json();
+    if (pollTimer !== t) return; // the invoice is off the page by now
     if (show(s.pool) || Date.now() > until) clearInterval(t);
   }, 10000);
 }
@@ -307,8 +327,8 @@ function sayHere(text, cls) { $('hereState').textContent = text; $('hereState').
 // after a payment, which says nothing about an empty field.
 let found = null, draft = null;
 async function checkList(auto) {
-  const key = $('key').value.trim();
-  if (!key) { if (auto !== true) sayList('Enter your npub at the top first.', 'err'); return; }
+  const key = await need((t) => { if (auto !== true) sayList(t, 'err'); });
+  if (!key) return;
   found = draft = null;
   $('here').hidden = true;
   $('listBtn').disabled = true;
@@ -359,14 +379,14 @@ async function addHere() {
     return;
   }
   if (!signer()) {
-    sayHere('To sign, this page needs your browser extension or your remote signer. Connect one below, then press the button again.');
+    sayHere('To sign, this page needs your browser extension or your signer app. Connect a signer app below, then press the button again.');
     openSigner($('here'), false);
     return;
   }
   $('hereBtn').disabled = true;
   try {
-    if (remote) sayHere('Waiting for your signer. It may ask you to approve.');
-    if (await signer().getPublicKey() !== old.pubkey) { sayHere('Your signer holds another key than the npub at the top. Nothing was signed.', 'err'); return; }
+    if (remote) sayHere('Waiting for your signer app. It may ask you to approve.');
+    if (await signer().getPublicKey() !== old.pubkey) { sayHere('Your signer holds another key than the one this relay list belongs to. Nothing was signed.', 'err'); return; }
     const signed = await signer().signEvent(draft);
     // a signer that changes what it signs would publish something nobody looked at
     if (signed.kind !== 10002 || signed.content !== draft.content || signed.created_at !== draft.created_at || JSON.stringify(signed.tags) !== JSON.stringify(draft.tags)) {
@@ -414,8 +434,125 @@ async function sha256hex(text) {
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// signer is what signs for the visitor: a remote signer (NIP-46) connected
-// on this page, else the browser extension (NIP-07), else nothing. Both have
+// The field at the top holds the key this page is about. A Nostr address
+// typed there (NIP-05: name@server, or a server's name alone) is replaced by
+// the npub its server names. me is who signed in with a signer, if anybody:
+// then the field holds that key and cannot be changed until they sign out.
+const ADDRESS = /^(?:([a-z0-9._-]+)@)?((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9])$/i;
+let me = null, looking = null;
+let named = null; // the npub a Nostr address was looked up as, and that address
+
+function sayKey(text, cls) { $('keyState').textContent = text; $('keyState').className = cls || ''; }
+function sayWho(text, cls) { $('whoState').textContent = text; $('whoState').className = cls || ''; }
+
+// lookup asks the server of a Nostr address for the key of name: null if it
+// names none. The browser asks, as the answer is public and made for web
+// pages to fetch. A redirect is not followed: the server named must answer.
+async function lookup(name, domain) {
+  const r = await fetch(`https://${domain}/.well-known/nostr.json?name=${encodeURIComponent(name)}`,
+    { redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(8000) });
+  if (!r.ok) throw new Error('status ' + r.status);
+  const names = (await r.json()).names;
+  const pk = names && typeof names === 'object' && Object.hasOwn(names, name) ? names[name] : null;
+  return typeof pk === 'string' && /^[0-9a-f]{64}$/.test(pk) ? pk : null;
+}
+
+// who is the key in the field as the relay takes it, '' if there is none. A
+// Nostr address is looked up first and the field then holds its npub; when
+// that fails, the reason is under the field and who is ''.
+async function who() {
+  const text = $('key').value.trim();
+  const m = ADDRESS.exec(text);
+  if (!m || me) return text;
+  if (looking && looking.text === text) return looking.key;
+  const name = (m[1] || '_').toLowerCase(), domain = m[2].toLowerCase();
+  const key = (async () => {
+    sayKey(`Asking ${domain} which key ${text} is…`);
+    let pk, failed = false;
+    try { pk = await lookup(name, domain); } catch { failed = true; }
+    if (me || $('key').value.trim() !== text) return ''; // the field moved on meanwhile: nothing of this is about it
+    if (failed) { sayKey(`${domain} could not be asked: it did not answer, or it does not let web pages ask. Enter your npub instead.`, 'err'); return ''; }
+    if (!pk) { sayKey(`${domain} names no key for ${name === '_' ? 'itself' : '"' + name + '"'}. Check the spelling, or enter your npub instead.`, 'err'); return ''; }
+    $('key').value = npub(pk);
+    named = { npub: npub(pk), by: text };
+    sayKey(`${text} is ${npub(pk)}.`);
+    shown();
+    return npub(pk);
+  })();
+  looking = { text, key };
+  try { return await key; } finally { if (looking && looking.key === key) looking = null; }
+}
+
+// need is who() for something the visitor asked for: without a key it says
+// through say what is missing.
+async function need(say) {
+  const key = await who();
+  if (!key) say($('key').value.trim() ? 'The Nostr address at the top could not be looked up. Enter your npub there instead.' : 'Enter your npub at the top first, or sign in there.');
+  return key;
+}
+
+// shown says below the top-up whose balance it goes to: the field is a
+// screen away from there. It is called whenever the page may be about
+// another key than before, so an invoice made for the key before goes too:
+// paid under the new key's name, it would top up the old one.
+function shown() {
+  const text = $('key').value.trim();
+  if (invoiceKey && text !== invoiceKey) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+    invoiceKey = '';
+    $('invoice').hidden = true;
+  }
+  if (!text) { $('payFor').replaceChildren('Enter your npub ', Object.assign(document.createElement('a'), { href: '#who', textContent: 'at the top' }), ' first, or sign in there.'); return; }
+  const from = me ? ', signed in at the top.' : named && named.npub === text ? `, which ${named.by} named at the top.` : ', as entered at the top.';
+  $('payFor').textContent = 'For ' + (text.length > 30 ? text.slice(0, 12) + '…' + text.slice(-6) : text) + from;
+}
+
+const NOT_IN = 'Sign in at the top with a browser extension or a signer app to see your balance and choose how the relay tells you when it runs low. An npub alone does not show them: an account is shown to its owner only.';
+
+// signedIn makes pk, which a signer just gave as its key, who this page is
+// about, and shows its account.
+function signedIn(pk, how) {
+  me = { pk, how };
+  $('key').value = npub(pk);
+  $('key').readOnly = true;
+  sayKey('');
+  $('useExt').hidden = $('rsOpen').hidden = true;
+  $('signout').hidden = false;
+  sayWho(`Signed in as ${npub(pk)} with your ${how === 'ext' ? 'extension' : 'signer app'}.`, 'ok');
+  shown();
+  account();
+}
+
+// signOut lets go of the signer. The npub stays in the field, where it can
+// be changed again: the page goes on reading for it.
+function signOut(text) {
+  if (!me && !remote) return;
+  if (remote) remote.close();
+  if (offering) offering.abort();
+  remote = me = acctKey = null;
+  $('key').readOnly = false;
+  $('acct').hidden = $('signin').hidden = $('rs').hidden = $('signout').hidden = true;
+  $('useExt').hidden = $('rsOpen').hidden = false;
+  sayRS('');
+  sayWho(text || 'Signed out. The npub is still in the field, and this page only reads for it.');
+  $('acctHint').textContent = NOT_IN;
+  shown();
+}
+
+async function signInExt() {
+  if (!window.nostr) { sayWho('No browser extension was found. Install one (Alby, nos2x, Keys.band…) and reload this page, or sign in with a signer app.', 'err'); return; }
+  let pk = '';
+  try { pk = await window.nostr.getPublicKey(); } catch {}
+  if (!/^[0-9a-f]{64}$/.test(pk)) { sayWho('Your extension did not give its key.', 'err'); return; }
+  if (me || remote) return; // a signer app got there first
+  if (offering) offering.abort();
+  $('rs').hidden = true;
+  signedIn(pk, 'ext');
+}
+
+// signer is what signs for the visitor: a signer app (NIP-46) connected on
+// this page, else the browser extension (NIP-07), else nothing. Both have
 // getPublicKey() and signEvent().
 let remote = null;
 const signer = () => remote || window.nostr || null;
@@ -430,14 +567,14 @@ async function authed(method, path, body, must) {
   try { ev = await signer().signEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), tags, content: '' }); }
   catch { return [{ ok: false }, { error: 'Your signer did not sign the request, so nothing was sent.' }]; }
   // the account on the page is one key's: a signer that now holds another one must not change it, nor another account in its place
-  if (must && ev.pubkey !== must) return [{ ok: false }, { error: 'Your signer holds another key than the account shown here, so nothing was sent. Sign in again.' }];
+  if (must && ev.pubkey !== must) return [{ ok: false }, { error: 'Your signer holds another key than the one signed in here, so nothing was sent. Sign out and sign in again.' }];
   const r = await fetch(path, { method, body, headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(ev)), 'Content-Type': 'application/json' } });
   return [r, await r.json()];
 }
 
 function sayRS(text, cls) { $('rsState').textContent = text; $('rsState').className = cls || ''; }
 
-// openSigner shows the box that connects a remote signer, below el, and
+// openSigner shows the box that connects a signer app, below el, and
 // loads what it needs: the code for it is only fetched for those who ask.
 let signerLib = null, offering = null;
 function openSigner(el, link) {
@@ -453,7 +590,7 @@ function openSigner(el, link) {
 // loadSigner fetches the remote signer's code once; null if that failed.
 async function loadSigner() {
   try { return await (signerLib ||= import(SIGNER_JS)); }
-  catch { signerLib = null; sayRS('The code for remote signers could not be loaded. Try again in a moment.', 'err'); return null; }
+  catch { signerLib = null; sayRS('The code for signer apps could not be loaded. Try again in a moment.', 'err'); return null; }
 }
 
 // approve shows where a signer wants its owner to approve a request, when
@@ -474,7 +611,8 @@ async function offer() {
   if (remote || offering) return;
   $('rsShow').hidden = true;
   const stop = offering = new AbortController();
-  const timer = setTimeout(() => stop.abort(), 10 * 60 * 1000);
+  let ranOut = false;
+  const timer = setTimeout(() => { ranOut = true; stop.abort(); }, 10 * 60 * 1000);
   try {
     const lib = await loadSigner();
     if (!lib || !SIGNER_RELAYS.length) return;
@@ -487,7 +625,7 @@ async function offer() {
     await connected(await o.wait());
   } catch {
     if (!remote && !stop.signal.aborted) sayRS('The relays that carry the link could not be reached. Paste a bunker:// address, or ask for the link again in a moment.', 'err');
-    else if (!remote && offering === stop) sayRS('The link was open for ten minutes and has run out. Ask for a new one below.');
+    else if (!remote && ranOut) sayRS('The link was open for ten minutes and has run out. Ask for a new one below.');
     if (!remote) { $('rsOffer').hidden = true; $('rsShow').hidden = !SIGNER_RELAYS.length; }
   } finally {
     clearTimeout(timer);
@@ -499,7 +637,7 @@ async function offer() {
 // Such an address may hold a secret, so the field is emptied afterwards.
 async function connectBunker() {
   const url = $('rsUrl').value.trim();
-  if (remote) { $('rsUrl').value = ''; sayRS('A signer is connected already. Disconnect it first to connect another one.'); return; }
+  if (remote) { $('rsUrl').value = ''; sayRS('A signer app is connected already. Sign out first to connect another one.'); return; }
   if (!url.startsWith('bunker://')) { sayRS('That is not a bunker:// address. Your signer shows one under a name like "bunker" or "connect".', 'err'); return; }
   $('rsGo').disabled = true;
   sayRS('Connecting. Your signer may ask you to approve this page.');
@@ -511,61 +649,39 @@ async function connectBunker() {
   finally { $('rsGo').disabled = false; }
 }
 
-// connected makes s the signer of this page.
+// connected makes s the signer of this page and signs its key in.
 async function connected(s) {
   const pk = await s.getPublicKey();
-  if (remote || !/^[0-9a-f]{64}$/.test(pk)) { s.close(); if (!remote) throw new Error('no key'); return; }
+  // somebody signed in meanwhile, with another signer app or the extension: this one came too late
+  if (remote || me || !/^[0-9a-f]{64}$/.test(pk)) { s.close(); $('rsUrl').value = ''; if (!remote && !me) throw new Error('no key'); return; }
   remote = s;
   if (offering) offering.abort();
   $('rsUrl').value = '';
-  $('rsOffer').hidden = true;
-  $('rsShow').hidden = true;
-  $('rsOpen').hidden = true;
-  $('rsOff').hidden = false;
-  $('usekey').textContent = 'Use my signer';
-  $('usekey').hidden = false;
-  if (!$('key').value) $('key').value = npub(pk);
-  sayRS('Connected to the signer of ' + npub(pk) + '. This page now asks it where it would ask a browser extension.', 'ok');
-  // an account shown from before was signed for by whatever signed then
-  if (acctKey && acctKey !== pk) signOut('The signer changed. Sign in again to see its account.');
-  did('signer-connected');
-}
-
-// signOut takes the account off the page: what signs now is not, or may not
-// be, the key it belongs to.
-let acctKey = null;
-function signOut(text) {
-  acctKey = null;
-  $('acct').hidden = true;
-  $('signin').hidden = false;
-  $('acctHint').textContent = text;
-}
-
-function disconnect() {
-  if (!remote) return;
-  remote.close();
-  remote = null;
-  $('rsOff').hidden = true;
-  $('rsOpen').hidden = false;
-  $('rs').hidden = true;
-  $('usekey').textContent = 'Use my extension';
-  $('usekey').hidden = !window.nostr;
+  $('rsOffer').hidden = $('rsShow').hidden = $('rs').hidden = true;
   sayRS('');
-  // the account shown was the signer's; an extension that is left may hold another key
-  if (acctKey || !window.nostr) signOut('Signed out: the signer is disconnected.' + (window.nostr ? ' Sign in again to use your extension.' : ''));
+  did('signer-connected');
+  signedIn(pk, 'remote');
 }
 
-async function signin() {
-  if (!signer()) {
-    $('acctHint').textContent = 'No signer found. Install a browser extension (Alby, nos2x, Keys.band…) and reload, or connect a remote signer such as Amber below.';
-    openSigner($('rsOpen'), false);
-    return;
+// account shows the account of who is signed in, which their signer has to
+// sign a request for (NIP-98). quiet: asked for by the page, to show what
+// changed; a signer that says no then leaves what is shown.
+let acctKey = null;
+async function account(quiet) {
+  if (!me) return;
+  const say = (t) => { if (quiet !== true) { $('acctHint').textContent = t; $('signin').hidden = false; } };
+  if (quiet !== true) {
+    $('signin').hidden = true;
+    $('acctHint').textContent = `Waiting for your ${me.how === 'ext' ? 'extension' : 'signer app'}. It may ask you to approve.`;
   }
-  if (remote) $('acctHint').textContent = 'Waiting for your signer. It may ask you to approve.';
-  const [r, a] = await authed('GET', '/api/account');
-  if (!r.ok) { $('acctHint').textContent = a.error; return; }
+  const asked = me;
+  let r, a;
+  try { [r, a] = await authed('GET', '/api/account', undefined, asked.pk); }
+  catch { if (me === asked) say('Your account could not be fetched. Try again in a moment.'); return; }
+  if (me !== asked) return; // signed out, or in as somebody else, meanwhile
+  if (!r.ok) { say(a.error); return; }
   acctKey = a.pubkey;
-  $('acctHint').textContent = 'Signed in as ' + npub(a.pubkey) + '.';
+  $('acctHint').textContent = 'The account of ' + npub(a.pubkey) + '.';
   $('acct').hidden = false;
   $('signin').hidden = true;
   const days = a.days_left < 0 ? 'no use this week' : fmt(a.days_left, 1) + ' days at this week’s use';
@@ -582,7 +698,6 @@ async function signin() {
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
   $('email').value = a.notify.email || '';
   $('emailBox').hidden = m !== 'email';
-  if (!$('key').value) $('key').value = npub(a.pubkey);
 }
 
 // showPublic fills the public reads form from the account, if the relay offers them.
@@ -630,7 +745,15 @@ document.querySelectorAll('input[name=m]').forEach(el => el.addEventListener('ch
 }));
 $('payBtn').onclick = getInvoice;
 $('estBtn').onclick = estimate;
-$('signin').onclick = signin;
+$('signin').onclick = account;
+$('useExt').onclick = signInExt;
+$('signout').onclick = () => signOut();
+$('key').oninput = () => { sayKey(''); shown(); };
+// Not at once: the field often loses the focus to a click on a button further
+// down, and a line of text appearing under the field would move that button
+// away from under the pointer before the click is through. The button's own
+// lookup comes first then, and this one finds it done or under way.
+$('key').onchange = () => setTimeout(who, 400);
 $('saveNotify').onclick = saveNotify;
 $('savePublic').onclick = savePublic;
 $('copy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('bolt').textContent); };
@@ -646,15 +769,14 @@ function copier(btn, el, label, what) {
 copier($('copyRelay'), $('relayAddr'), 'Copy address', 'copied-relay');
 copier($('copyNote'), $('note'), 'Copy the note', 'copied-note');
 if ($('listBtn')) { $('listBtn').onclick = checkList; $('hereBtn').onclick = addHere; }
-$('usekey').onclick = async () => { $('key').value = npub(await signer().getPublicKey()); };
-$('rsOpen').onclick = () => openSigner($('rsOpen'), true);
+$('rsOpen').onclick = () => openSigner($('whoState'), true);
 $('rsShow').onclick = offer;
 $('rsGo').onclick = connectBunker;
-$('rsOff').onclick = disconnect;
 $('rsCopy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('rsUri').textContent); };
-setTimeout(() => { if (window.nostr) $('usekey').hidden = false; }, 300);
 const q = new URLSearchParams(location.search).get('npub');
-if (q) $('key').value = q;
+if (q && !ADDRESS.test(q.trim())) $('key').value = q; // a key only: an address in a link would be turned into one by a server the visitor never typed
+$('acctHint').textContent = NOT_IN;
+shown();
 loadPrices();
 </script>
 </body>
