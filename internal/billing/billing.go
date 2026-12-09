@@ -290,8 +290,9 @@ func (a Account) PoolLeft(now time.Time) int64 {
 // share.
 func (a Account) PoolPutIn() int64 { return a.PoolIn + a.PartsIn }
 
-// DaysLeft is how long the balance lasts at the last week's spend; +Inf with
-// no spend.
+// DaysLeft is how long the balance lasts at the last week's spend as it was
+// charged; +Inf with no spend. What a member is told is Ledger.DaysLeft,
+// which knows of a change of prices.
 func (a Account) DaysLeft(now time.Time) float64 {
 	week := a.Used.SumSince(now, 7*24*time.Hour)
 	if week <= 0 {
@@ -347,6 +348,42 @@ func Stretch(days, until, factor float64) float64 {
 		return days
 	}
 	return until + (days-until)/factor
+}
+
+// PlainDays is how long a's balance lasts at its last week's use and the
+// prices of now; +Inf with no use. Use from before a change of prices that
+// has come is counted at the prices since: left as it was charged, the week
+// after a doubling would say twice what is true.
+func (l *Ledger) PlainDays(a Account, now time.Time) float64 {
+	f, stepDay := 1.0, int64(math.MaxInt64)
+	if l.NextMarkup > 0 && !l.NextFrom.IsZero() && !now.Before(l.NextFrom) && l.Base.Markup > 0 {
+		f, stepDay = l.NextMarkup/l.Base.Markup, day(l.NextFrom)
+	}
+	var week float64
+	from := day(now.Add(-7 * 24 * time.Hour))
+	for k, v := range a.Used {
+		switch {
+		case k <= from:
+		case k < stepDay:
+			week += f * float64(v)
+		case k == stepDay:
+			// the change comes at noon: with even use, half of that day
+			// was charged at each price
+			week += 2 * f / (1 + f) * float64(v)
+		default:
+			week += float64(v)
+		}
+	}
+	if week <= 0 {
+		return math.Inf(1)
+	}
+	return float64(a.Balance) / (week / 7)
+}
+
+// DaysLeft is PlainDays with an announced change of prices that is still
+// ahead counted (Lasts): what the pages and the warnings say.
+func (l *Ledger) DaysLeft(a Account, now time.Time) float64 {
+	return l.Lasts(l.PlainDays(a, now), now)
 }
 
 // Sponsors is the trust job's output: for each followed key, the payers
@@ -974,7 +1011,7 @@ func (l *Ledger) warnStateLocked(a *Account, now time.Time) string {
 		return "out"
 	case a.Warned == "out":
 		return "out"
-	case l.Lasts(a.DaysLeft(now), now) < l.LowDays:
+	case l.DaysLeft(*a, now) < l.LowDays:
 		return "low"
 	}
 	return ""

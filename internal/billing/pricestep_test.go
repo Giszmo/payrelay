@@ -151,3 +151,86 @@ func TestLowBalanceWarningCountsTheChange(t *testing.T) {
 		t.Fatalf("six and a half days left with the change: warned %v", got)
 	}
 }
+
+// What a balance lasts does not jump when the change comes: the week's use
+// from before it is counted at the prices since. Steady use of 100 queries
+// an hour, and a balance that lasts 8 days at the new prices. The week is
+// summed in whole UTC days, of which the running one is not over, so the
+// answer is up to a seventh too long, as it always was.
+func TestDaysLeftDoNotJumpAtTheChange(t *testing.T) {
+	l, now := newTestLedger()
+	step := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	l.NextMarkup, l.NextFrom = 2, step
+	pk := key()
+	l.Credit(pk, 100_000_000)
+	hour := func() {
+		l.Use(pk, Usage{Queries: 100})
+		*now = now.Add(time.Hour)
+		l.Flush()
+	}
+	left := func() float64 { a, _ := l.Account(pk); return l.DaysLeft(a, *now) }
+	set := func(days float64) { // a balance that pays for that many days at the new prices: 48,000 a day
+		a, _ := l.Account(pk)
+		l.Credit(pk, int64(days*48_000)-a.Balance)
+	}
+	for now.Before(step.Add(-time.Hour)) {
+		hour()
+	}
+	// an hour before: 1/24 day at 24,000 a day, the rest at 48,000
+	set(8)
+	before := left()
+	if before < 8 || before > 8.8 {
+		t.Fatalf("an hour before the change: %.2f days left, want 8 to 8.8", before)
+	}
+	hour()
+	hour() // an hour after it
+	set(8)
+	if got := left(); got < 8 || got > 8.8 || math.Abs(got-before) > 0.2 {
+		t.Fatalf("an hour after the change: %.2f days left, and %.2f an hour before it: the week before it was charged at half the prices", got, before)
+	}
+	a, _ := l.Account(pk)
+	if plain := a.DaysLeft(*now); plain < 15 {
+		t.Fatalf("the test tests nothing: as charged, the week says %.2f days", plain)
+	}
+	// through the week after it, and beyond: it stays true
+	for d := 1; d <= 9; d++ {
+		for range 24 {
+			hour()
+		}
+		set(8)
+		if got := left(); got < 8 || got > 8.8 {
+			t.Fatalf("%d days after the change: %.2f days left, want 8 to 8.8", d, got)
+		}
+	}
+}
+
+// The same for a balance that ran low in the days after the change: the
+// warning is not late by the days the old prices made the week look cheap.
+func TestLowWarningIsNotLateAfterTheChange(t *testing.T) {
+	l, now := newTestLedger()
+	step := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	l.NextMarkup, l.NextFrom = 2, step
+	l.LowDays = 7
+	pk := key()
+	var at []time.Time
+	l.Warn = func(_ nostr.PubKey, state string, _ Account) {
+		if state == "low" {
+			at = append(at, *now)
+		}
+	}
+	// 24,000 a day before the change and 48,000 after: enough for 9 days after it
+	l.Credit(pk, 6*24_000+9*48_000)
+	for len(at) == 0 && now.Before(step.Add(10*24*time.Hour)) {
+		l.Use(pk, Usage{Queries: 100})
+		*now = now.Add(time.Hour)
+		l.Flush()
+	}
+	if len(at) != 1 {
+		t.Fatal("never warned")
+	}
+	a, _ := l.Account(pk)
+	// 6 to 7: the running day counts as a whole one in the week's sum
+	if left := float64(a.Balance) / 48_000; left < 5.95 || left > 7.05 {
+		t.Fatalf("warned %s after the change with %.2f days left, want 6 to 7", at[0].Sub(step), left)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -134,14 +135,30 @@ func warnSubject(relay, state string) string {
 	return relay + ": your balance is running low"
 }
 
-// warnText words a balance warning. days is how long the balance lasts at
-// the use of the last week, an announced change of prices counted.
-func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Account, days float64) string {
+// warnDays is how long a's balance lasts, for a warning: at the use of the
+// last week, an announced change of prices counted. why names that change
+// where it makes the number of days another one; priceDay is its day as it
+// was announced.
+func warnDays(l *billing.Ledger, a billing.Account, now, priceDay time.Time) (days float64, why string) {
+	plain := l.PlainDays(a, now)
+	days = l.Lasts(plain, now)
+	if _, factor, ok := l.Step(now); ok && math.Round(days) != math.Round(plain) {
+		than := "higher"
+		if factor < 1 {
+			than = "lower"
+		}
+		why = ", counting the " + than + " prices from " + priceDay.Format("2 January 2006")
+	}
+	return days, why
+}
+
+// warnText words a balance warning. days and why are warnDays'.
+func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Account, days float64, why string) string {
 	var s string
 	if state == "out" {
 		s = fmt.Sprintf("Your prepaid balance on %s ran out, so the relay now treats you as a guest: reading only, and only while it is not busy. If a member who follows you has room for you in their sponsor pool, you can publish on that for now.", relay)
 	} else {
-		s = fmt.Sprintf("Your prepaid balance on %s is %s, which lasts about %.0f more days at your use this week.", relay, web.Dollars(billing.USD(a.Balance)), days)
+		s = fmt.Sprintf("Your prepaid balance on %s is %s, which lasts about %.0f more days at your use this week%s.", relay, web.Dollars(billing.USD(a.Balance)), days, why)
 	}
 	if joinURL != "" {
 		s += "\nTop up: " + joinURL + "?npub=" + nip19.EncodeNpub(pk)

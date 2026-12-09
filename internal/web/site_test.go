@@ -832,9 +832,12 @@ func TestAccountDaysCountAChangeOfPrices(t *testing.T) {
 	sk := nostr.Generate()
 	pk := nostr.GetPublicKey(sk)
 	l.Share = 0
+	// the week's use was three days ago
+	l.Now = func() time.Time { return time.Now().Add(-72 * time.Hour) }
 	l.Credit(pk, 1_300_000_000)
 	l.Served(pk, 1_000_000_000) // a GB: 5.5 cents this week, of $1.30
 	l.Flush()
+	l.Now = time.Now
 	a, _ := l.Account(pk)
 	plain := a.DaysLeft(time.Now())
 	if plain < 150 || plain > 170 {
@@ -851,5 +854,15 @@ func TestAccountDaysCountAChangeOfPrices(t *testing.T) {
 	l.NextMarkup, l.NextFrom = 2*l.Base.Markup, time.Now().Add(10*24*time.Hour)
 	if got, want := days(), 10+(plain-10)/2; math.Abs(got-want) > 0.2 {
 		t.Fatalf("with prices doubling in ten days: %v days, want %v", got, want)
+	}
+	// once the change came, the week's use from before it counts at the new
+	// prices
+	l.NextFrom = time.Now().Add(24 * time.Hour)
+	if got, want := days(), 1+(plain-1)/2; math.Abs(got-want) > 0.2 {
+		t.Fatalf("with prices doubling tomorrow: %v days, want %v", got, want)
+	}
+	l.NextFrom = time.Now().Add(-48 * time.Hour)
+	if got, want := days(), plain/2; math.Abs(got-want) > 0.2 {
+		t.Fatalf("with prices doubled two days ago: %v days, want %v", got, want)
 	}
 }

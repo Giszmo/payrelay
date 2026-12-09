@@ -290,7 +290,7 @@ func TestReportBrake(t *testing.T) {
 func TestWarnTextSaysDollars(t *testing.T) {
 	pk := nostr.GetPublicKey(nostr.Generate())
 	a := billing.Account{Balance: 150_000_000}
-	got := warnText("Mammut", "https://mammut.example/member", pk, "low", a, 4.4)
+	got := warnText("Mammut", "https://mammut.example/member", pk, "low", a, 4.4, "")
 	for _, want := range []string{"Your prepaid balance on Mammut is $0.15, which lasts about 4 more days at your use this week.", "\nTop up: https://mammut.example/member?npub=npub1"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the warning lacks %q: %s", want, got)
@@ -299,7 +299,7 @@ func TestWarnTextSaysDollars(t *testing.T) {
 	if strings.Contains(got, "sats") || strings.Contains(got, "Bitcoin") {
 		t.Errorf("the warning says sats or names the Bitcoin price: %s", got)
 	}
-	if got := warnText("Mammut", "", pk, "out", a, 0); !strings.Contains(got, "ran out") {
+	if got := warnText("Mammut", "", pk, "out", a, 0, ""); !strings.Contains(got, "ran out") {
 		t.Errorf("out: %s", got)
 	}
 }

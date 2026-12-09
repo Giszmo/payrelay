@@ -483,7 +483,8 @@ func main() {
 				log.Fatalf("notify prefs: %v", err)
 			}
 			ledger.Warn = func(pk nostr.PubKey, state string, a billing.Account) {
-				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a, ledger.Lasts(a.DaysLeft(time.Now()), time.Now())))
+				days, why := warnDays(ledger, a, time.Now(), priceDay)
+				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a, days, why))
 			}
 
 			var backend pay.Backend
