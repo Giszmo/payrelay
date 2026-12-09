@@ -117,6 +117,7 @@ func main() {
 		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool (with -sponsor-pool-life: of the pool share of each payment)")
 		poolLife    = flag.Duration("sponsor-pool-life", 0, "how long the pool share of a payment can be drawn on, counted from the payment, and one follow may draw -sponsor-max-draw of each such share; what is left of it then starts over or goes to the relay (-sponsor-pool-renews); it holds for the payments made while it is set, and each of them keeps the end it got then (0: no end)")
 		poolRenews  = flag.Bool("sponsor-pool-renews", true, "with -sponsor-pool-life: what is left of the pool share of a payment when its life is over stays in the pool and starts over for as long again, every follow drawing its share of what is left anew; pools from before -sponsor-pool-life are taken over and do the same. false: it goes to the relay, for the payments made from then on; pools from before stay without end")
+		offerEnds   = flag.String("sponsor-offer-ends", "", "with -sponsor-pool-life and -sponsor-pool-renews: the day, as 2027-02-01, on which that introductory offer ends. The pool share of a payment made from then on goes to the relay at its end, as with -sponsor-pool-renews=false; what was paid before keeps starting over. The pages name the day. A payment is from before the day until 12:00 UTC of it, when the day has begun everywhere")
 		evenSplit   = flag.Bool("sponsor-even-split", true, "a member that follows fewer keys than 1/-sponsor-max-draw lets each of them draw an even share of its pool instead of -sponsor-max-draw")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
 		prices      = billing.DefaultPrices()
@@ -225,6 +226,16 @@ func main() {
 	// funnelLine, when set, is the log line that counts how many get how
 	// far from a page or an invitation to using the relay.
 	var funnelLine func(ctx context.Context) string
+	// -sponsor-offer-ends: the day as the pages name it, and the moment the
+	// ledger ends the offer. Read whatever else is set, so that a mistyped
+	// day never goes unnoticed.
+	offerDay, offerUntil, err := offerEnd(*offerEnds)
+	if err != nil {
+		log.Fatalf("-sponsor-offer-ends: %v", err)
+	}
+	if !offerDay.IsZero() && (*noGate || !*billingOn) {
+		log.Fatalf("-sponsor-offer-ends needs billing: without it there are no sponsor pools")
+	}
 	if !*noGate {
 		file := &gate.FileMembers{Path: *allowFile}
 		var members gate.Members = file
@@ -249,6 +260,12 @@ func main() {
 				log.Fatalf("-sponsor-pool-life must be 0 or a second at least")
 			}
 			ledger.PoolLife, ledger.PoolRenews, ledger.EvenSplit = *poolLife, *poolRenews, *evenSplit
+			if !offerDay.IsZero() && (*poolLife == 0 || !*poolRenews) {
+				log.Fatalf("-sponsor-offer-ends needs -sponsor-pool-life and -sponsor-pool-renews: without them there is no offer to end")
+			}
+			if ledger.RenewsUntil = offerUntil; !offerDay.IsZero() {
+				log.Print(offerLine(offerUntil, time.Now()))
+			}
 			if err := ledger.Load(*ledgerPath); err != nil {
 				log.Fatalf("ledger: %v", err) // never start over an unreadable ledger: it would be overwritten
 			}
@@ -896,7 +913,7 @@ func main() {
 				relay.Info.PostingPolicy = "http" + strings.TrimPrefix(u, "ws") + "/terms"
 			}
 			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage, Contact: *contact,
-				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off", Views: cfg.Views}
+				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off", Views: cfg.Views, OfferDay: offerDay}
 			for _, u := range strings.Split(*signerRelays, ",") {
 				if u = strings.TrimSpace(u); u == "" {
 					continue
@@ -973,6 +990,32 @@ func selfSigned() tls.Certificate {
 	}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// offerEnd reads -sponsor-offer-ends, a day as 2027-02-01: the day as the
+// pages name it, and the moment the offer ends for the ledger. That is 12:00
+// UTC of the day, when it has begun everywhere on earth: "paid before 1
+// February" then holds for a member in any time zone. Empty: no end.
+func offerEnd(s string) (day, until time.Time, err error) {
+	if s == "" {
+		return
+	}
+	if day, err = time.Parse("2006-01-02", s); err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("%q is not a day like 2027-02-01", s)
+	}
+	return day, day.Add(12 * time.Hour), nil
+}
+
+// offerLine is what the log says at the start about -sponsor-offer-ends: a
+// wrong year would otherwise show 30 days after the first payment it took
+// the offer from.
+func offerLine(until, now time.Time) string {
+	when := until.UTC().Format("2 January 2006 15:04 UTC")
+	days := until.Sub(now).Hours() / 24
+	if days > 0 {
+		return fmt.Sprintf("sponsor pools: the introductory offer ends on %s, in %.0f days; pool shares paid from then on go to the relay at their end", when, days)
+	}
+	return fmt.Sprintf("sponsor pools: the introductory offer ended on %s, %.0f days ago; pool shares paid since go to the relay at their end, those paid before stay in their pools", when, -days)
 }
 
 // linkRelays are the relays the member page names in its nostrconnect:// link:

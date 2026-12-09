@@ -366,6 +366,10 @@ type Ledger struct {
 	// taken over into such parts at the next flush (adoptLocked), so that
 	// they start over like the rest. They still never end.
 	PoolRenews bool
+	// RenewsUntil, when set, ends PoolRenews for the payments credited from
+	// then on: the pool share of such a payment goes to the relay at its
+	// end, as without PoolRenews. What was paid before keeps starting over.
+	RenewsUntil time.Time
 	// Lapse, when set, is called after a flush for each part whose life
 	// ended with something left in it that went to the relay. It runs
 	// without the lock. Without it the flush logs them.
@@ -555,6 +559,13 @@ func (l *Ledger) Credit(pk nostr.PubKey, n int64) {
 	l.creditLocked(pk, l.accountLocked(pk), n)
 }
 
+// Renews says whether the pool share of a payment credited at now starts
+// over at its end instead of going to the relay: PoolRenews, and before
+// RenewsUntil.
+func (l *Ledger) Renews(now time.Time) bool {
+	return l.PoolRenews && (l.RenewsUntil.IsZero() || now.Before(l.RenewsUntil))
+}
+
 // creditLocked splits a payment between the balance and the sponsor pool.
 // An overdrawn balance is evened out first and the rest is split, so any
 // payment larger than the debt makes its key T1 again. The pool's part is
@@ -584,7 +595,7 @@ func (l *Ledger) creditLocked(pk nostr.PubKey, a *Account, amt int64) {
 	case l.PoolLife <= 0:
 		a.Pool += pool
 		a.PoolIn += pool
-	case !l.PoolRenews:
+	case !l.Renews(now):
 		at := now.Unix()
 		a.Parts = append(a.Parts, PoolPart{At: at, Ends: time.Unix(at, 0).Add(l.PoolLife).Unix(), In: pool, Left: pool, ToRelay: true})
 		sortParts(a.Parts)

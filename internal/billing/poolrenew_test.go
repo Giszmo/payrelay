@@ -880,3 +880,97 @@ func TestAPartThatSaysNothingStartsOver(t *testing.T) {
 		t.Fatalf("%+v, told %+v", a, *lapsed)
 	}
 }
+
+// The introductory offer has a last day (RenewsUntil): nobody changes a
+// setting on it. What was paid before it keeps starting over for good, and
+// the pool share of a payment made from then on goes to the relay at its
+// end, also for a payer whose earlier pool starts over.
+func TestTheOfferEndsOnItsDay(t *testing.T) {
+	l, now, lapsed := renewLedger()
+	end := now.Add(10 * 24 * time.Hour)
+	l.RenewsUntil = end
+	if !l.Renews(end.Add(-time.Second)) || l.Renews(end) || l.Renews(end.Add(time.Hour)) {
+		t.Fatal("the offer does not end at its end")
+	}
+	alice, bob, carol := key(), key(), key()
+	l.Credit(alice, 1_000_000) // long before the end
+	*now = end.Add(-time.Second)
+	l.Credit(bob, 1_000_000) // in the last second
+	for name, pk := range map[string]nostr.PubKey{"alice": alice, "bob": bob} {
+		if a, _ := l.Account(pk); len(a.Parts) != 1 || a.Parts[0].ToRelay || a.Parts[0].Left != 500_000 {
+			t.Fatalf("%s paid before the end: %+v", name, a.Parts)
+		}
+	}
+	f := followers(l, alice, 20)[0]
+	queries(l, f, 50_000) // a follow uses up its tenth of alice's pool
+	l.Flush()
+
+	*now = end
+	l.Credit(carol, 1_000_000) // the first payment after the offer
+	l.Credit(alice, 1_000_000) // and one of a payer with a pool from before
+	c, _ := l.Account(carol)
+	if len(c.Parts) != 1 || !c.Parts[0].ToRelay || c.Parts[0].Ends != end.Add(month).Unix() {
+		t.Fatalf("carol paid after the end: %+v", c.Parts)
+	}
+	a, _ := l.Account(alice)
+	if len(a.Parts) != 2 {
+		t.Fatalf("alice paid before and after: %+v", a.Parts)
+	}
+	old, late := a.Parts[0], a.Parts[1]
+	if old.ToRelay {
+		old, late = late, old
+	}
+	// the earlier pool is what it was: not merged, not started over by the
+	// payment, and what the follow drew of it stays drawn
+	if old.ToRelay || old.In != 500_000 || old.Left != 450_000 || old.By[f.Hex()] != 50_000 || old.Ends != now.Add(-10*24*time.Hour).Add(month).Unix() {
+		t.Fatalf("alice's pool from before the end: %+v", old)
+	}
+	if !late.ToRelay || late.In != 500_000 || late.Left != 500_000 {
+		t.Fatalf("alice's pool share from after the end: %+v", late)
+	}
+
+	// a month and a day on: what was paid after the end and not used went
+	// to the relay, and nothing of what was paid before did
+	*lapsed = nil
+	*now = end.Add(month + 24*time.Hour)
+	l.Flush()
+	a, _ = l.Account(alice)
+	b, _ := l.Account(bob)
+	c, _ = l.Account(carol)
+	if len(a.Parts) != 1 || a.Parts[0].ToRelay || a.Parts[0].Left != 450_000 || len(a.Parts[0].By) != 0 || a.Lapsed != 500_000 {
+		t.Fatalf("alice a month on: %+v", a)
+	}
+	if len(b.Parts) != 1 || b.Parts[0].ToRelay || b.Parts[0].Left != 500_000 || b.Lapsed != 0 {
+		t.Fatalf("bob a month on: %+v", b)
+	}
+	if len(c.Parts) != 0 || c.Lapsed != 500_000 {
+		t.Fatalf("carol a month on: %+v", c)
+	}
+	var kept, gone int
+	for _, x := range *lapsed {
+		if x.renewed {
+			kept++
+		} else {
+			gone++
+		}
+	}
+	if kept != 2 || gone != 2 {
+		t.Fatalf("told %+v", *lapsed)
+	}
+	// and a year on the pools from before the end are still there
+	*now = end.Add(12 * month)
+	l.Flush()
+	if a, _ = l.Account(alice); len(a.Parts) != 1 || a.Parts[0].Left != 450_000 || a.Lapsed != 500_000 {
+		t.Fatalf("alice a year on: %+v", a)
+	}
+
+	// without an end the offer runs on, and without the offer an end is nothing
+	l.RenewsUntil = time.Time{}
+	if !l.Renews(*now) {
+		t.Fatal("an offer without an end has ended")
+	}
+	l.PoolRenews, l.RenewsUntil = false, now.Add(month)
+	if l.Renews(*now) {
+		t.Fatal("an end made an offer")
+	}
+}

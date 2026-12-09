@@ -201,6 +201,11 @@ the pool as it is: anybody can pay into any key, and a follow must not buy
 itself a new share for the smallest payment. With
 `-sponsor-pool-renews=false` what is left goes to the relay instead, for the
 payments made from then on; each payment keeps what it was paid with.
+`-sponsor-offer-ends 2027-02-01` does that switch by itself on its day, and
+the pages name the day while the offer runs: the pool share of a payment
+credited before 12:00 UTC of that day (when the day has begun everywhere)
+keeps starting over, and that of a later payment goes to the relay at its
+end.
 `-sponsor-even-split` (on): a payer that follows fewer keys than
 1/`-sponsor-max-draw` lets each of them draw an even share. The trust job
 (`./trust -h`) only finds out who follows whom.

@@ -84,6 +84,11 @@ type Site struct {
 	// no such link, and a signer's bunker:// address still works, since it
 	// names its own relays.
 	SignerRelays []string
+	// OfferDay is the day the introductory offer on sponsor pools ends, as
+	// the pages name it: the relay keeps nothing of the pool share of a
+	// top-up paid before it. The ledger's RenewsUntil is what ends it.
+	// Zero: the offer has no end yet.
+	OfferDay time.Time
 }
 
 // TermsDate is when terms.html last changed.
@@ -180,7 +185,7 @@ func (s *Server) sheet() sheet {
 		Share:      s.Ledger.Share,
 		MaxDraw:    s.Ledger.MaxDraw,
 		PoolLife:   s.Ledger.PoolLife, PoolLifeS: int64(s.Ledger.PoolLife / time.Second),
-		PoolRenews: s.Ledger.PoolLife > 0 && s.Ledger.PoolRenews, EvenSplit: s.Ledger.EvenSplit,
+		PoolRenews: s.Ledger.PoolLife > 0 && s.Ledger.Renews(s.Ledger.Now()), EvenSplit: s.Ledger.EvenSplit,
 		Estimate: s.Estimates != nil,
 	}
 }
@@ -392,10 +397,18 @@ func poolExample(v view) string {
 // over" was read as "the pool is emptied".
 func poolLasts(v view) string {
 	if v.PoolFor != "" && v.Sheet.PoolRenews {
-		return "Until the people you follow have used it up, also when your own balance is empty. What they have not used after " + v.PoolFor + " stays in the pool. Then each person's limit counts from zero again, measured on what the pool holds at that time. A top-up begins a new " + v.PoolFor + " at once, unless it is small: a pool share below one person's share of what the pool still holds is just added to the pool. That nothing leaves the pool is an introductory offer. Once it ends, we may keep what is left of a new top-up's pool share after " + v.PoolFor + ", as the terms say (" + v.TermsURL + "). Your balance is never part of that."
+		offer := "That nothing leaves the pool is an introductory offer. Once it ends, we may keep what is left of a new top-up's pool share after " + v.PoolFor + ", as the terms say (" + v.TermsURL + ")."
+		if v.OfferEnds != "" {
+			offer = "That nothing leaves the pool is an introductory offer for every top-up paid before " + v.OfferEnds + ". Of a top-up paid from that day on, we keep what is left of its pool share after " + v.PoolFor + ", as the terms say (" + v.TermsURL + ")."
+		}
+		return "Until the people you follow have used it up, also when your own balance is empty. What they have not used after " + v.PoolFor + " stays in the pool. Then each person's limit counts from zero again, measured on what the pool holds at that time. A top-up begins a new " + v.PoolFor + " at once, unless it is small: a pool share below one person's share of what the pool still holds is just added to the pool. " + offer + " Your balance is never part of that."
 	}
 	if v.PoolFor != "" {
-		return "The pool share of a top-up can be used for " + v.PoolFor + " after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay. Pools from top-ups made before this limit have no end. Your balance is not part of this: it does not expire."
+		before := "Pools from top-ups made before this limit have no end."
+		if v.OfferEnded != "" {
+			before = "What was paid into a pool before " + v.OfferEnded + " stays in it until it is used."
+		}
+		return "The pool share of a top-up can be used for " + v.PoolFor + " after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay. " + before + " Your balance is not part of this: it does not expire."
 	}
 	return "It has no time limit, and it keeps working when your own balance is empty. That is an introductory offer. Once it ends, we may limit how long the pool share of a new top-up can be used, as the terms say (" + v.TermsURL + "). What the people you follow never use stays with the relay."
 }
@@ -422,7 +435,10 @@ type view struct {
 	Lasts                    string  // how long the suggested top-up's balance lasts that member
 	LaneFor                  string  // how long a stranger's reply is kept
 	PoolFor                  string  // how long the pool share of a top-up can be drawn on; "": without end
-	Few                      int     // fewer follows than this share a pool evenly; 0: never
+	// OfferEnds is the day the introductory offer ends, while it runs and
+	// has an end; OfferEnded the same day once the offer is over.
+	OfferEnds, OfferEnded string
+	Few                   int // fewer follows than this share a pool evenly; 0: never
 	// PoolLimit is how much of a pool one follow can use, said about "the
 	// member"; PoolLimitYou the same said to the member.
 	PoolLimit, PoolLimitYou string
@@ -483,6 +499,16 @@ func (s *Server) view(r *http.Request) view {
 	v.Own1 = 1 - v.Sheet.Share
 	if v.Sheet.PoolLife > 0 {
 		v.PoolFor = Span(v.Sheet.PoolLife)
+	}
+	// the day is only named where there is an offer to end: pools with a
+	// life whose remainder stays in them by setting. Then the sheet says
+	// whether a top-up made now still gets it.
+	if day := s.Site.OfferDay; !day.IsZero() && v.PoolFor != "" && s.Ledger.PoolRenews {
+		if v.Sheet.PoolRenews {
+			v.OfferEnds = day.Format("2 January 2006")
+		} else {
+			v.OfferEnded = day.Format("2 January 2006")
+		}
 	}
 	v.Few = few(v.Sheet)
 	v.PoolLimit, v.PoolLimitYou = poolLimit(v, false), poolLimit(v, true)

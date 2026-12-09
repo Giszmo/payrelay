@@ -631,3 +631,91 @@ func TestPricesShowWithoutBTCPrice(t *testing.T) {
 		t.Error("the home page names no smallest top-up")
 	}
 }
+
+// Leo set a day for the end of the introductory offer on sponsor pools.
+// While it runs the pages name the day; from the day on they say what holds
+// for a new top-up and that what was paid before stays in its pool; and a
+// day without the offer is said nowhere.
+func TestPagesNameTheDayTheOfferEnds(t *testing.T) {
+	srv, l, _, s := newSite(t)
+	day := time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)
+	until := day.Add(12 * time.Hour)
+	now := time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)
+	l.Now = func() time.Time { return now }
+	l.PoolLife, l.PoolRenews, l.EvenSplit, l.RenewsUntil = 30*24*time.Hour, true, true, until
+	s.Site.OfferDay = day
+	pages := func() map[string]string {
+		m := map[string]string{}
+		for name, path := range map[string]string{"home": "/", "member": "/member", "terms": "/terms"} {
+			_, m[name] = get(t, srv.URL+path)
+		}
+		return m
+	}
+	check := func(when string, p map[string]string, want, not map[string][]string) {
+		t.Helper()
+		for name, ws := range want {
+			for _, w := range ws {
+				if !strings.Contains(p[name], w) {
+					t.Errorf("%s: %s lacks %q", when, name, w)
+				}
+			}
+		}
+		for name, page := range p {
+			for _, n := range append(not[name], not["all"]...) {
+				if strings.Contains(page, n) {
+					t.Errorf("%s: %s says %q", when, name, n)
+				}
+			}
+		}
+	}
+	running := map[string][]string{
+		"home": {
+			"<b>Introductory offer for every top-up paid before 1 February 2027:</b> what nobody uses stays in the pool. Of a top-up paid from that day on, the relay keeps what is left of its pool share after 30 days.</p>",
+			"That nothing leaves the pool is an introductory offer for every top-up paid before 1 February 2027. Of a top-up paid from that day on, we keep what is left of its pool share after 30 days, as the terms say (",
+		},
+		"member": {"What nobody uses stays in the pool. That holds for every top-up paid before 1 February 2027: of a later one, the relay keeps what is left of its pool share after 30 days. <a href="},
+		"terms":  {"<p>Nothing of the pool share of a top-up paid before 1 February 2027 goes to us, then or later. That is an introductory offer. Of a top-up paid from that day on, we keep what is left of its pool share 30 days after the payment.</p>"},
+	}
+	vague := map[string][]string{"all": {"Once the offer ends", "Once it ends", "For now nothing", "For later top-ups", "may keep", "stays with the relay", "stays with us"}}
+	check("eight weeks before", pages(), running, vague)
+	// the day has not begun everywhere until 12:00 UTC: until then a
+	// top-up is "before 1 February", and the ledger books it so
+	now = until.Add(-time.Second)
+	check("in the last second", pages(), running, vague)
+	if !l.Renews(now) {
+		t.Error("the pages name an offer the ledger has ended")
+	}
+
+	now = until
+	check("from the day on", pages(), map[string][]string{
+		"home": {
+			"One person can use at most 10% of the pool share of each top-up, for 30 days after the payment. If the member follows fewer than 10 people, each of them can use an even share instead. What nobody uses in that time stays with the relay. What was paid into a pool before 1 February 2027 stays in it.</p>",
+			"What the people you follow have not used by then stays with the relay. What was paid into a pool before 1 February 2027 stays in it until it is used. Your balance is not part of this",
+		},
+		"member": {"What nobody uses in that time stays with the relay. What you paid into your pool before 1 February 2027 stays in it. <a href=",
+			// said by the page's script to a member whose follow list was not found
+			"It starts working when a list shows up. What you paid into the pool before 1 February 2027 stays in it meanwhile; for a top-up from that day on, the 30 days it can be used count from the payment."},
+		"terms": {"What is left of it then stays with us. Nothing of the pool share of a top-up paid before 1 February 2027 goes to us: what is left of it stays in the pool, and every 30 days each of those people can draw up to their share of what it holds then.</p>"},
+	}, map[string][]string{"all": {"ntroductory offer", "Pools from top-ups made before", "have no end", "starts over", "start over", "and the 30 days it can be used count from the payment"}})
+	if l.Renews(now) {
+		t.Error("the pages say the offer is over and the ledger goes on with it")
+	}
+
+	// a day alone is no offer: with the pools' remainder going to the relay
+	// by setting, or pools without a life, no page names it
+	now = time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)
+	l.PoolRenews = false
+	check("no offer", pages(), nil, map[string][]string{"all": {"February 2027"}})
+	// nor after the day: what was paid then may have been paid to end
+	now = until.Add(time.Hour)
+	check("no offer, after the day", pages(), nil, map[string][]string{"all": {"February 2027"}})
+	now = time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)
+	l.PoolLife, l.PoolRenews = 0, true
+	check("no life", pages(), nil, map[string][]string{"all": {"February 2027"}})
+	// and without a day the offer is said as before
+	l.PoolLife, s.Site.OfferDay, l.RenewsUntil = 30*24*time.Hour, time.Time{}, time.Time{}
+	check("no day", pages(), map[string][]string{
+		"home":  {"<b>Introductory offer:</b> what nobody uses stays in the pool. Once the offer ends, the relay may keep what is left of a new top-up's pool share after 30 days."},
+		"terms": {"For now nothing of a sponsor pool goes to us."},
+	}, map[string][]string{"all": {"February 2027"}})
+}
