@@ -158,7 +158,7 @@ func viewInfo(r *http.Request, info nip11.RelayInformationDocument) nip11.RelayI
 	}
 	who := map[Tier]string{
 		T1: "its paying members",
-		T2: "the people its paying members follow and sponsor",
+		T2: "the people its paying members sponsor",
 	}[*t]
 	info.Description = "A read-only view of " + info.Name + ": only events written by " + who + "."
 	info.Name += " " + strings.ToUpper(t.String())

@@ -707,7 +707,7 @@ function signOut(text) {
   if (offering) offering.abort();
   remote = me = acctKey = null;
   $('key').readOnly = false;
-  if ($('own')) { $('own').hidden = true; $('ownKeys').value = ''; ownOn = false; amountChanged(); }
+  if ($('own')) { $('own').hidden = true; $('ownKeys').value = ''; delete $('ownKeys').dataset.shown; ownOn = false; amountChanged(); }
   $('acct').hidden = $('signin').hidden = $('rs').hidden = $('signout').hidden = $('notify').hidden = $('public').hidden = true;
   $('ways').hidden = $('lede').hidden = false;
   $('keyLabel').textContent = LABEL;
@@ -894,7 +894,8 @@ async function account(quiet) {
 
 // showOwn fills the form for the member's own list of sponsored keys, if
 // the relay offers one and the key paid into a pool. saved: it comes from
-// a change made here just now.
+// a change made here just now. What the member typed and did not save is
+// left alone when the account is merely fetched again, as after a payment.
 function showOwn(o, saved) {
   if (!$('own')) return;
   const on = !!o && o.allowed;
@@ -902,12 +903,16 @@ function showOwn(o, saved) {
   ownOn = on && o.own;
   amountChanged();
   if (!on) return;
-  $('ownKeys').value = o.keys.map(k => k.npub + (k.note ? ' ' + k.note : '')).join('\n');
+  const f = $('ownKeys'), text = o.keys.map(k => k.npub + (k.note ? ' ' + k.note : '')).join('\n');
+  const typed = !saved && f.dataset.shown !== undefined && f.value !== f.dataset.shown;
+  if (!typed) f.value = text;
+  f.dataset.shown = text;
   $('dropOwn').hidden = !o.own;
+  if (typed) return;
   const n = o.keys.length;
   $('ownState').textContent = (saved ? 'Saved. ' : '')
     + (!o.own ? 'You have no list of your own: your pool is open to everyone you follow.'
-      : n === 0 ? 'Your list is empty, so your pool sponsors nobody.'
+      : n === 0 ? 'Your list is empty, so your pool sponsors nobody.{{if and .PoolFor (not .Sheet.PoolRenews)}} What nobody uses of a top-up’s pool share in {{.PoolFor}} stays with the relay.{{end}}'
       : 'Your own list counts, with ' + (n === 1 ? 'one key' : fmt(n, 0) + ' keys') + ': your pool sponsors nobody else.')
     + (saved ? ' Lists are read every few minutes, so the change takes that long to count.' : '');
   $('ownState').className = saved ? 'ok' : '';
@@ -915,6 +920,9 @@ function showOwn(o, saved) {
     $('acctPool').textContent = poolText({ checked: false, own: o.own });
     const label = document.querySelector('#acctTable .pool dt');
     if (label) label.textContent = 'Sponsor pool, for ' + (o.own ? 'the keys on your list' : 'the people you follow');
+    // and so is the note to pass on: it comes back when the relay has read the change
+    $('tell').hidden = true;
+    $('note').value = '';
   }
 }
 
@@ -925,9 +933,11 @@ async function saveOwn(drop) {
   let r, j;
   if (drop) [r, j] = await authed('DELETE', '/api/sponsored', undefined, acctKey);
   else {
-    const keys = $('ownKeys').value.split('\n').map(x => x.trim()).filter(x => x).map(x => { const m = x.match(/^(\S+)\s*(.*)$/); return { key: m[1], note: m[2] }; });
-    // a secret key is not sent anywhere, also not here
-    if (keys.some(k => /^(nostr:)?nsec1/i.test(k.key))) return say('One line holds a secret key (nsec). Remove it: the list holds public keys (npub), and a secret key belongs nowhere but in your signer.');
+    const text = $('ownKeys').value;
+    // a secret key is not sent anywhere, also not here, wherever in a line it stands
+    if (/(^|[\s:])nsec1[0-9a-z]{20,}/i.test(text)) return say('The list holds a secret key (nsec). Remove it: a list holds public keys (npub), and a secret key belongs nowhere but in your signer.');
+    const keys = text.split(/[\n\r\u2028\u2029]+/).map(x => x.trim()).filter(x => x).map(x => { const i = x.search(/\s/); return i < 0 ? { key: x, note: '' } : { key: x.slice(0, i), note: x.slice(i).trim() }; });
+    if (!keys.length && !confirm('Save an empty list? Your pool then sponsors nobody, also not the people you follow.')) return;
     [r, j] = await authed('PUT', '/api/sponsored', JSON.stringify({ keys }), acctKey);
   }
   if (r.ok) return showOwn(j, true);

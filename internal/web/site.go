@@ -398,6 +398,10 @@ func poolLimit(v view, you bool) string {
 	if you {
 		of, put, follows = "the pool", "you", "you follow"
 	}
+	if v.OwnLists {
+		// the keys of a member's own list share the pool like follows do
+		follows += ", or " + map[bool]string{true: "name", false: "names"}[you] + ","
+	}
 	s := "One person can use at most " + pct(v.Sheet.MaxDraw) + " of "
 	switch {
 	case v.PoolFor != "" && v.Sheet.PoolRenews:
@@ -421,6 +425,9 @@ func poolExample(v view) string {
 	many := ""
 	if v.Few > 1 {
 		many = " if you follow " + num(float64(v.Few), 0) + " or more"
+		if v.OwnLists {
+			many = " if you follow, or name, " + num(float64(v.Few), 0) + " or more"
+		}
 	}
 	top, pool, most := dollars(v.TopUSD), dollars(v.PoolUSD), dollars(v.Sheet.MaxDraw*v.PoolUSD)
 	if v.PoolFor != "" && v.Sheet.PoolRenews {
@@ -603,7 +610,11 @@ func (v view) faq() []qa {
 	n := v.Name
 	who := []string{"a paying member"}
 	if v.Sheet.Share > 0 {
-		who = append(who, "someone members sponsor by following them")
+		if v.OwnLists {
+			who = append(who, "someone members sponsor by following or naming them")
+		} else {
+			who = append(who, "someone members sponsor by following them")
+		}
 	}
 	if v.Strangers && v.LaneChars > 0 {
 		who = append(who, "a visitor sending a short reply to a member")
@@ -626,7 +637,7 @@ func (v view) faq() []qa {
 		left = "you can still read, but you can't publish or delete"
 	}
 	if v.Sheet.Share > 0 {
-		left += " until you top up, unless a member who follows you has room for you in their sponsor pool"
+		left += " until you top up, unless a member who sponsors you has room for you in their sponsor pool"
 	} else {
 		left += " until you top up"
 	}

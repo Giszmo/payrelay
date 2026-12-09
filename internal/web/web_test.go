@@ -663,7 +663,7 @@ func TestAccountAndSheetShowPoolLife(t *testing.T) {
 // A member names the keys its sponsor pool is open to, changes the list and
 // drops it again; the account shows the list and what the job made of it.
 func TestMemberNamesTheKeysItsPoolSponsors(t *testing.T) {
-	srv, l, _, s := newSite(t)
+	srv, l, b, s := newSite(t)
 	path := filepath.Join(t.TempDir(), "sponsored.json")
 	own, err := trust.OpenOwn(path)
 	if err != nil {
@@ -710,11 +710,12 @@ func TestMemberNamesTheKeysItsPoolSponsors(t *testing.T) {
 		return string(j)
 	}
 	// unsigned, and signed by a key that never paid
-	req, _ := http.NewRequest("PUT", srv.URL+"/api/sponsored", strings.NewReader(list(a1.Hex())))
+	n1, n2 := nip19.EncodeNpub(a1), nip19.EncodeNpub(a2)
+	req, _ := http.NewRequest("PUT", srv.URL+"/api/sponsored", strings.NewReader(list(n1)))
 	if code, _ := do(t, req); code != 401 {
 		t.Fatalf("unsigned: %d", code)
 	}
-	if code, e := call(sk, "PUT", list(a1.Hex())); code != 402 || !strings.Contains(e["error"].(string), "top up first") {
+	if code, e := call(sk, "PUT", list(n1)); code != 402 || !strings.Contains(e["error"].(string), "top up first") {
 		t.Fatalf("without a pool: %d %v", code, e)
 	}
 	_, a := call(sk, "GET", "")
@@ -725,8 +726,8 @@ func TestMemberNamesTheKeysItsPoolSponsors(t *testing.T) {
 		t.Fatal("a key that never paid stored something")
 	}
 	l.Credit(pk, 1_000_000_000)
-	// an npub with a note and a hex key
-	code, got := call(sk, "PUT", list(nip19.EncodeNpub(a1)+" Alice of the garden", "nostr:"+a2.Hex()))
+	// an npub with a note, and one as a nostr: link
+	code, got := call(sk, "PUT", list(n1+" Alice of the garden", "nostr:"+n2))
 	if code != 200 || got["own"] != true || got["allowed"] != true {
 		t.Fatalf("save: %d %v", code, got)
 	}
@@ -743,14 +744,17 @@ func TestMemberNamesTheKeysItsPoolSponsors(t *testing.T) {
 	}
 	// what is no list is refused and changes nothing; a secret key is not echoed
 	nsec := nip19.EncodeNsec(nostr.Generate())
+	// a hex key that is a point on the curve, as half of all secret keys are
 	for body, says := range map[string]string{
-		list(a1.Hex(), nsec):                           "entry 2 is a secret key",
-		list("nostr:" + nsec):                          "entry 1 is a secret key",
-		list(a1.Hex(), "npub1qqqq"):                    "entry 2 is not a public key",
-		list(pk.Hex()):                                 "entry 1 is your own key",
-		list(a1.Hex() + " " + strings.Repeat("x", 61)): "longer than 60 characters",
-		`{"keys": "all"}`:                              "expected {keys",
-		`{}`:                                           "expected {keys",
+		list(n1, nsec):                           "entry 2 holds a secret key",
+		list("nostr:" + nsec):                    "entry 1 holds a secret key",
+		list(n1 + " mine is " + nsec):            "entry 1 holds a secret key",
+		list(n1, "npub1qqqq"):                    "entry 2 is not an npub",
+		list(n1, a2.Hex()):                       "entry 2 is not an npub",
+		list(nip19.EncodeNpub(pk)):               "entry 1 is your own key",
+		list(n1 + " " + strings.Repeat("x", 61)): "longer than 60 characters",
+		`{"keys": "all"}`:                        "expected {keys",
+		`{}`:                                     "expected {keys",
 		`{"keys":[` + strings.Repeat(`{"key":"`+strings.Repeat("a", 600)+`"},`, 500) + `{}]}`: "500 keys at most",
 	} {
 		code, e := call(sk, "PUT", body)
@@ -761,6 +765,19 @@ func TestMemberNamesTheKeysItsPoolSponsors(t *testing.T) {
 	}
 	if job, _ := trust.LoadOwn(path); len(job[pk]) != 2 {
 		t.Fatalf("a refused list changed the saved one: %v", job[pk])
+	}
+	// a disk that fails is the relay's fault, said as that, and nothing changed
+	good := own.Path
+	own.Path = filepath.Join(t.TempDir(), "no-such-dir", "sponsored.json")
+	if code, e := call(sk, "PUT", list(n1)); code != 500 || !strings.Contains(e["error"].(string), "could not be saved; nothing changed") || strings.Contains(e["error"].(string), "no-such-dir") {
+		t.Fatalf("a failed save: %d %v", code, e)
+	}
+	if code, e := call(sk, "DELETE", ""); code != 500 {
+		t.Fatalf("a failed drop: %d %v", code, e)
+	}
+	own.Path = good
+	if got, _ := own.Get(pk); len(got.Keys) != 2 {
+		t.Fatalf("a failed save changed the list held: %v", got)
 	}
 	// another member's request changes nothing of this one's
 	other := nostr.Generate()
@@ -800,6 +817,27 @@ func TestMemberNamesTheKeysItsPoolSponsors(t *testing.T) {
 	if p := pool(); p["checked"] != true || p["own"] != true || p["sponsored"] != float64(2) || p["entries"] != float64(2) || p["list"] != false {
 		t.Fatalf("after the job read the list: %v", p)
 	}
+	// anyone can pay the member's invoice and ask for its state: that answer
+	// says nothing of a pool with a list of its own
+	body, _ := json.Marshal(map[string]any{"pubkey": pk.Hex(), "sats": 2000})
+	req, _ = http.NewRequest("POST", srv.URL+"/api/invoice", bytes.NewReader(body))
+	_, inv := do(t, req)
+	hash := inv["hash"].(string)
+	if !s.Fake.Settle(hash) {
+		t.Fatal("settle")
+	}
+	if paid, err := b.Settle(t.Context(), hash); !paid || err != nil {
+		t.Fatalf("settle: %v %v", paid, err)
+	}
+	status := func() map[string]any {
+		req, _ := http.NewRequest("GET", srv.URL+"/api/invoice/"+hash, nil)
+		_, st := do(t, req)
+		return st
+	}
+	checked = time.Now().Add(time.Hour) // the job ran after the payment
+	if st := status(); st["paid"] != true || st["pool"] != nil {
+		t.Fatalf("the invoice answer tells of the list: %v", st)
+	}
 	// an empty list is a list: it sponsors nobody
 	if code, got := call(sk, "PUT", list()); code != 200 || got["own"] != true || len(got["keys"].([]any)) != 0 {
 		t.Fatalf("the empty list: %d %v", code, got)
@@ -821,6 +859,10 @@ func TestMemberNamesTheKeysItsPoolSponsors(t *testing.T) {
 	found = trust.Pool{List: true, Sponsored: 40}
 	if p := pool(); p["checked"] != true || p["own"] != false || p["sponsored"] != float64(40) {
 		t.Fatalf("after the drop and a run: %v", p)
+	}
+	// and without a list the invoice answer says what it always said
+	if p, _ := status()["pool"].(map[string]any); p == nil || p["checked"] != true || p["sponsored"] != float64(40) {
+		t.Fatalf("the invoice answer without a list: %v", status())
 	}
 	// without sponsoring there is no pool to direct
 	l.Share = 0

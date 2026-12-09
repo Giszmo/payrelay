@@ -108,14 +108,21 @@ func SaveLists(path string, lists map[nostr.PubKey]nostr.Event) error {
 	return WriteAtomic(path, b)
 }
 
-// WriteAtomic writes via a temp file and a rename, so a reader (the relay's
-// member reload) never sees half a file.
+// WriteAtomic writes via a synced temp file and a rename, so a reader (the
+// relay's member reload) never sees half a file.
 func WriteAtomic(path string, b []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
 	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	// synced: a member's list, or who sponsors whom, cut off by a power
+	// loss would stop the next start or the next run
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		os.Remove(tmp.Name())
 		return err

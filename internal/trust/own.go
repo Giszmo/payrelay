@@ -29,6 +29,10 @@ type OwnList struct {
 	At   int64      `json:"at"` // when it was saved, in unix seconds
 }
 
+// ErrNotSaved is Set's and Remove's error for a list that was fine and
+// could not be written.
+var ErrNotSaved = errors.New("the list could not be saved")
+
 const (
 	// MaxOwn is the most keys a list holds, MaxOwnNote the most characters
 	// of the note next to one.
@@ -136,7 +140,7 @@ func (f *OwnFile) change(hex string, l *OwnList) error {
 		return err
 	}
 	if err := WriteAtomic(f.Path, b); err != nil {
-		return errors.New("the list could not be saved")
+		return fmt.Errorf("%w: %v", ErrNotSaved, err)
 	}
 	f.lists = next
 	return nil

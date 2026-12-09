@@ -436,7 +436,7 @@ func TestInviterKnowsAKeySponsoredByParts(t *testing.T) {
 	l.Flush()
 	l.SetSponsors(Sponsors{}) // the trust job no longer reads alice's list
 	iv := &Inviter{Ledger: l, Relay: "relay.example"}
-	if text := iv.Text(f); !strings.Contains(text, "sponsor on relay.example is used up") {
+	if text := iv.Text(f); !strings.Contains(text, "The access that members sponsor for nostr:npub1") || !strings.Contains(text, " on relay.example is used up") {
 		t.Fatalf("invitation: %s", text)
 	}
 	// and alice, with nothing but a lapsed part to her name, is a payer

@@ -684,11 +684,14 @@ func main() {
 					site.Pools = (&trust.PoolsFile{Path: *poolsPath}).Get
 				}
 				if *ownPath != "" && ledger.Share > 0 {
-					own, err := trust.OpenOwn(*ownPath)
-					if err != nil {
-						log.Fatalf("sponsored lists: %v", err)
+					// a file that cannot be read does not keep the relay down: the
+					// page offers no lists until it is repaired, and the trust job
+					// stops at the same file, so nobody's sponsoring changes meanwhile
+					if own, err := trust.OpenOwn(*ownPath); err != nil {
+						log.Printf("SPONSORED LISTS OFF: %v. Members cannot see or change their lists, and the trust job writes nothing new, until the file is repaired or moved away", err)
+					} else {
+						site.Own = own
 					}
-					site.Own = own
 				}
 				site.Public = g.Public
 				if *estRelays != "" {
@@ -922,7 +925,7 @@ func main() {
 		}
 		relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH.", cfg.T1MessageSize/1_000_000)
 		if ledger != nil && ledger.Share > 0 {
-			relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH, sponsored follows up to %d kB.", cfg.T1MessageSize/1_000_000, relay.MaxMessageSize/1000)
+			relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH, the keys they sponsor up to %d kB.", cfg.T1MessageSize/1_000_000, relay.MaxMessageSize/1000)
 		}
 		if g.Lane != nil {
 			relay.Info.Description += fmt.Sprintf(" Non-members may post short replies to members: kind 1, at most %d characters, no links, mentioning a member; they are deleted after %s.", laneCfg.MaxChars, web.Span(laneCfg.Keep))

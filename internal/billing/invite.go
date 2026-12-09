@@ -55,14 +55,14 @@ func (iv *Inviter) Text(pk nostr.PubKey) string {
 		lines = append(lines, fmt.Sprintf("The prepaid balance of %s on %s has run out, so this relay now treats it as a guest: reading only, and only while the relay is not busy.", who, iv.Relay),
 			"Top up to keep publishing here.")
 	case sponsored:
-		lines = append(lines, fmt.Sprintf("The access that members following %s sponsor on %s is used up, so this relay now treats it as a guest: reading only, and only while the relay is not busy.", who, iv.Relay),
+		lines = append(lines, fmt.Sprintf("The access that members sponsor for %s on %s is used up, so this relay now treats it as a guest: reading only, and only while the relay is not busy.", who, iv.Relay),
 			"Pay for your own access to keep publishing here.")
 	default:
 		if closed, until := iv.closed(now); closed {
 			return fmt.Sprintf("%s is full and takes no new members until %s UTC. You can still read here while it is not busy.",
 				iv.Relay, until.UTC().Format("2006-01-02 15:04"))
 		}
-		what := "members pay for what they use, and the people they follow get sponsored access"
+		what := "members pay for what they use, and the people they sponsor get access too"
 		if iv.Ledger.Share <= 0 {
 			what = "members pay for what they use"
 		}

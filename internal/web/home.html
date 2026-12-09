@@ -105,7 +105,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
 <main>
 <section id="access" class="wrap sec">
   <h2>Who can do what</h2>
-  <p class="intro">{{if .Strangers}}Everyone can read. {{end}}Writing is for people who pay{{if .Sheet.Share}} and the people they vouch for by following them{{end}}, which is what keeps spam out.</p>
+  <p class="intro">{{if .Strangers}}Everyone can read. {{end}}Writing is for people who pay{{if .Sheet.Share}} and the people they vouch for by following {{if .OwnLists}}or naming {{end}}them{{end}}, which is what keeps spam out.</p>
   <div class="tiers">
     <div class="tier">
       <h3>Members</h3>

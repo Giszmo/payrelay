@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -305,7 +306,10 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"paid": paid, "expires": inv.Expires}
 	if paid {
 		if pk, at, ok := s.Book.Credit(hash); ok {
-			if p := s.pool(pk, at); p != nil {
+			// anyone can pay any key's invoice and ask this: that a key
+			// made a list of its own, and of how many, is the key's to
+			// know (its account says it), so nothing is said of its pool
+			if p := s.pool(pk, at); p != nil && !p.Own {
 				out["pool"] = p
 			}
 		}
@@ -455,8 +459,10 @@ func (s *Server) ownInfo(pk nostr.PubKey) map[string]any {
 }
 
 // setOwn stores the keys the signer's sponsor pool is open to, in place of
-// the keys the signer follows. Each is an npub or a hex key, with
-// a note of the signer's own. No keys is a list too: it sponsors nobody.
+// the keys the signer follows. Each is an npub, with a note of the signer's
+// own. A hex key is not taken: half of all secret keys read as a public
+// one, and a secret key pasted here would be stored and sponsored. No keys
+// is a list too: it sponsors nobody.
 func (s *Server) setOwn(w http.ResponseWriter, r *http.Request) {
 	const most = 256 << 10 // MaxOwn keys with full notes are well below
 	body, err := io.ReadAll(io.LimitReader(r.Body, most+1))
@@ -487,23 +493,35 @@ func (s *Server) setOwn(w http.ResponseWriter, r *http.Request) {
 	}
 	keys := make([]trust.OwnEntry, len(req.Keys))
 	for i, e := range req.Keys {
-		k, err := parseKey(e.Key)
+		word := strings.TrimPrefix(strings.TrimSpace(e.Key), "nostr:")
+		k, err := parseKey(word)
 		switch {
-		case strings.HasPrefix(strings.TrimPrefix(strings.TrimSpace(e.Key), "nostr:"), "nsec1"):
+		case strings.HasPrefix(strings.ToLower(word), "nsec1") || strings.Contains(strings.ToLower(e.Note), "nsec1"):
 			// never echoed back
-			fail(w, http.StatusBadRequest, fmt.Errorf("entry %d is a secret key (nsec). Remove it: a list holds public keys (npub), and a secret key belongs nowhere but in your signer", i+1))
+			fail(w, http.StatusBadRequest, fmt.Errorf("entry %d holds a secret key (nsec). Remove it: a list holds public keys (npub), and a secret key belongs nowhere but in your signer", i+1))
 			return
-		case err != nil:
-			fail(w, http.StatusBadRequest, fmt.Errorf("entry %d is not a public key (npub)", i+1))
+		case err != nil || !strings.HasPrefix(word, "npub1"):
+			fail(w, http.StatusBadRequest, fmt.Errorf("entry %d is not an npub: a list holds public keys in that form, one per line", i+1))
 			return
 		}
 		keys[i] = trust.OwnEntry{Key: k.Hex(), Note: e.Note}
 	}
 	if err := s.Own.Set(pk, keys, time.Now()); err != nil {
-		fail(w, http.StatusBadRequest, err)
+		s.failOwn(w, err)
 		return
 	}
 	writeJSON(w, s.ownInfo(pk))
+}
+
+// failOwn answers a list that was not stored: what is wrong with it to the
+// member, and a disk that failed to the log.
+func (s *Server) failOwn(w http.ResponseWriter, err error) {
+	if errors.Is(err, trust.ErrNotSaved) {
+		log.Printf("sponsored lists: %v", err)
+		fail(w, http.StatusInternalServerError, errors.New("the list could not be saved; nothing changed. Try again later"))
+		return
+	}
+	fail(w, http.StatusBadRequest, err)
 }
 
 // dropOwn removes the signer's own list: its pool is open to the keys it
@@ -515,7 +533,7 @@ func (s *Server) dropOwn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Own.Remove(pk); err != nil {
-		fail(w, http.StatusInternalServerError, err)
+		s.failOwn(w, err)
 		return
 	}
 	writeJSON(w, s.ownInfo(pk))

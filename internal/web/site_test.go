@@ -874,7 +874,8 @@ func TestAccountDaysCountAChangeOfPrices(t *testing.T) {
 // where the relay offers it, and then on every page that tells whom a pool
 // is open to.
 func TestPagesOfferTheOwnListOnlyWhereItIsKept(t *testing.T) {
-	srv, _, _, s := newSite(t)
+	srv, l, _, s := newSite(t)
+	l.EvenSplit = true
 	pages := func() map[string]string {
 		m := map[string]string{}
 		for name, path := range map[string]string{"home": "/", "member": "/member", "terms": "/terms"} {
@@ -888,6 +889,10 @@ func TestPagesOfferTheOwnListOnlyWhereItIsKept(t *testing.T) {
 			" A member can also name the keys to sponsor instead, on the member page.",
 			"<b>Who pays</b> The sponsor pools of the members who follow or named them.",
 			"If you would rather pick whom you sponsor, name the keys on the member page after signing in: your pool then pays for those and not for the people you follow.",
+			"If the member follows, or names, fewer than 10 people, each of them can use an even share instead.",
+			"If you follow, or name, fewer than 10 people, each of them can use an even share instead.",
+			"Writing is for people who pay and the people they vouch for by following or naming them, which is what keeps spam out.",
+			"someone members sponsor by following or naming them",
 		},
 		"member": {
 			`<section class="row" id="own" hidden>`,
@@ -895,6 +900,7 @@ func TestPagesOfferTheOwnListOnlyWhereItIsKept(t *testing.T) {
 			"With a list of your own, only the keys on it are sponsored, and whom you follow no longer counts.",
 			`<button class="plain" id="dropOwn" type="button" hidden>Sponsor everyone I follow again</button>`,
 			"or the keys you name instead once you have paid",
+			"If you follow, or name, fewer than 10 people, each of them can use an even share instead.",
 		},
 		"terms": {
 			"A key that paid into a sponsor pool can name the keys the pool is open to, on the member page.",
@@ -908,8 +914,15 @@ func TestPagesOfferTheOwnListOnlyWhereItIsKept(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(before["home"], "<b>Who pays</b> The sponsor pools of the members who follow them.") {
-		t.Error("without the lists the home page does not say who pays for the sponsored")
+	for _, w := range []string{
+		"<b>Who pays</b> The sponsor pools of the members who follow them.",
+		"If the member follows fewer than 10 people, each of them can use an even share instead.",
+		"If you follow fewer than 10 people, each of them can use an even share instead.",
+		"the people they vouch for by following them, which is what keeps spam out.",
+	} {
+		if !strings.Contains(before["home"], w) {
+			t.Errorf("without the lists the home page lacks %q", w)
+		}
 	}
 	own, err := trust.OpenOwn(filepath.Join(t.TempDir(), "sponsored.json"))
 	if err != nil {
