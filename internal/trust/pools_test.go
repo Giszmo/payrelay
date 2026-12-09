@@ -53,7 +53,7 @@ func TestReportSaysWhatAFollowListIsWorth(t *testing.T) {
 	}
 	r := Compute(l, follows, Params{Banned: func(pk nostr.PubKey) bool { return pk == banned }})
 	at := time.Unix(1_800_000_000, 999)
-	got := Report(at, l.Sponsors(), lists, r)
+	got := Report(at, l.Sponsors(), lists, nil, r)
 	if got.Checked != 1_800_000_000 {
 		t.Errorf("checked %d", got.Checked)
 	}

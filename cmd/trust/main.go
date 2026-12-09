@@ -28,6 +28,7 @@ func main() {
 		sponsors   = flag.String("sponsors", "sponsors.json", "who sponsors whom, to write")
 		poolsPath  = flag.String("pools", "pools.json", "what was found for each payer's sponsor pool, to write: the member page tells the payer ('' to skip)")
 		listsPath  = flag.String("lists", "follow-lists.json", "follow lists kept between runs")
+		ownPath    = flag.String("sponsored-lists", "sponsored.json", "the lists members made for their sponsor pools on the member page (the relay's, read only): a payer with one sponsors the keys on it and not the keys it follows ('' to skip)")
 		blackPath  = flag.String("blacklist", "blacklist.txt", "keys that neither sponsor nor get sponsored (the relay's blacklist, read only)")
 		every      = flag.Duration("every", 0, "run again after this long (0: once)")
 		p          trust.Params
@@ -54,7 +55,7 @@ func main() {
 		if _, err := black.Reload(); err != nil {
 			log.Printf("trust: %s: %v (keeping %d)", black.Path, err, black.Len())
 		}
-		if err := run(src, p, *ledgerPath, *listsPath, *allowPath, *sponsors, *poolsPath); err != nil {
+		if err := run(src, p, *ledgerPath, *listsPath, *ownPath, *allowPath, *sponsors, *poolsPath); err != nil {
 			log.Printf("trust: %v", err)
 			if *every == 0 {
 				os.Exit(1)
@@ -67,7 +68,7 @@ func main() {
 	}
 }
 
-func run(src trust.Source, p trust.Params, ledgerPath, listsPath, allowPath, sponsorsPath, poolsPath string) error {
+func run(src trust.Source, p trust.Params, ledgerPath, listsPath, ownPath, allowPath, sponsorsPath, poolsPath string) error {
 	t0 := time.Now()
 	ledger, err := trust.LoadLedger(ledgerPath)
 	if err != nil {
@@ -80,11 +81,16 @@ func run(src trust.Source, p trust.Params, ledgerPath, listsPath, allowPath, spo
 	}
 	payers := ledger.Sponsors()
 	lists := src.Fetch(context.Background(), payers, known)
-	follows := make(map[nostr.PubKey][]nostr.PubKey, len(lists))
-	for pk, e := range lists {
-		follows[pk] = trust.Follows(e)
+	// after the ledger: a list saved before t0 is in this run
+	var own map[nostr.PubKey][]nostr.PubKey
+	if ownPath != "" {
+		// a file that cannot be read ends the run, and what the last run
+		// wrote stays: see LoadOwn
+		if own, err = trust.LoadOwn(ownPath); err != nil {
+			return err
+		}
 	}
-	r := trust.Compute(ledger, follows, p)
+	r := trust.Compute(ledger, trust.Open(lists, own), p)
 
 	// keep lists for keys no longer paying too: they may top up again
 	maps.Copy(known, lists)
@@ -104,7 +110,7 @@ func run(src trust.Source, p trust.Params, ledgerPath, listsPath, allowPath, spo
 	if poolsPath != "" {
 		// after the sponsors: the page should not announce keys the relay
 		// cannot have heard of yet
-		pj, err := trust.Report(t0, payers, lists, r).JSON()
+		pj, err := trust.Report(t0, payers, lists, own, r).JSON()
 		if err != nil {
 			return err
 		}

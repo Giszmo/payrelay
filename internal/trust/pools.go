@@ -13,6 +13,9 @@ import (
 // member page to tell the payer: a follow list with secret keys in it, or none
 // at all, sponsors nobody, and nothing else would say so.
 type Pool struct {
+	// Own: the payer made a list of its own, which counts instead of its
+	// follow list. Entries are then the keys on it, and List says nothing.
+	Own       bool `json:"own,omitempty"`
 	List      bool `json:"list"`              // a follow list was found
 	Entries   int  `json:"entries,omitempty"` // the p tags in it
 	Invalid   int  `json:"invalid,omitempty"` // those of them that are no public key
@@ -40,12 +43,15 @@ func Count(e nostr.Event) (entries, invalid int) {
 	return entries, invalid
 }
 
-// Report puts together what the page says about each payer's pool.
-func Report(checked time.Time, payers []nostr.PubKey, lists map[nostr.PubKey]nostr.Event, r Result) Pools {
+// Report puts together what the page says about each payer's pool. own
+// are the payers' own lists as the run read them.
+func Report(checked time.Time, payers []nostr.PubKey, lists map[nostr.PubKey]nostr.Event, own map[nostr.PubKey][]nostr.PubKey, r Result) Pools {
 	out := Pools{Checked: checked.Unix(), Payers: make(map[string]Pool, len(payers))}
 	for _, pk := range payers {
 		p := Pool{Sponsored: r.Sponsored[pk]}
-		if e, ok := lists[pk]; ok {
+		if keys, ok := own[pk]; ok {
+			p.Own, p.Entries = true, len(keys)
+		} else if e, ok := lists[pk]; ok {
 			p.List = true
 			p.Entries, p.Invalid = Count(e)
 		}

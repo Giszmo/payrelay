@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
 
 	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/gate"
@@ -655,5 +657,174 @@ func TestAccountAndSheetShowPoolLife(t *testing.T) {
 	}
 	if m := getSheet(); renews != 1 || m["sponsor_pool_renews"] != true || m["sponsor_even_split"] != true {
 		t.Fatalf("parts %v, sheet %v", parts, m)
+	}
+}
+
+// A member names the keys its sponsor pool is open to, changes the list and
+// drops it again; the account shows the list and what the job made of it.
+func TestMemberNamesTheKeysItsPoolSponsors(t *testing.T) {
+	srv, l, _, s := newSite(t)
+	path := filepath.Join(t.TempDir(), "sponsored.json")
+	own, err := trust.OpenOwn(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Own = own
+	// routes are registered when the server is built: a second one with the list
+	mux := http.NewServeMux()
+	s.Register(mux)
+	srv2 := httptest.NewServer(mux)
+	t.Cleanup(srv2.Close)
+	if code, _ := do(t, signed(t, nostr.Generate(), "PUT", srv.URL+"/api/sponsored", []byte(`{"keys":[]}`), nil)); code != 404 && code != 405 {
+		t.Fatalf("a relay without the lists answers %d", code)
+	}
+	srv = srv2
+	sk := nostr.Generate()
+	pk := nostr.GetPublicKey(sk)
+	a1, a2 := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	asked := 0
+	call := func(sk nostr.SecretKey, method string, body string) (int, map[string]any) {
+		t.Helper()
+		asked++ // a signed request is taken once, so no two may be the same
+		path := "/api/sponsored"
+		if method == "GET" {
+			path = "/api/account"
+		}
+		var b []byte
+		if body != "" {
+			b = []byte(body)
+		}
+		return do(t, signed(t, sk, method, srv.URL+path, b, func(e *nostr.Event) {
+			e.Tags = append(e.Tags, nostr.Tag{"nonce", strconv.Itoa(asked)})
+		}))
+	}
+	list := func(keys ...string) string {
+		j, _ := json.Marshal(map[string]any{"keys": func() []map[string]string {
+			out := []map[string]string{}
+			for _, k := range keys {
+				key, note, _ := strings.Cut(k, " ")
+				out = append(out, map[string]string{"key": key, "note": note})
+			}
+			return out
+		}()})
+		return string(j)
+	}
+	// unsigned, and signed by a key that never paid
+	req, _ := http.NewRequest("PUT", srv.URL+"/api/sponsored", strings.NewReader(list(a1.Hex())))
+	if code, _ := do(t, req); code != 401 {
+		t.Fatalf("unsigned: %d", code)
+	}
+	if code, e := call(sk, "PUT", list(a1.Hex())); code != 402 || !strings.Contains(e["error"].(string), "top up first") {
+		t.Fatalf("without a pool: %d %v", code, e)
+	}
+	_, a := call(sk, "GET", "")
+	if sp := a["sponsored"].(map[string]any); sp["own"] != false || sp["allowed"] != false || len(sp["keys"].([]any)) != 0 || sp["max"] != float64(trust.MaxOwn) {
+		t.Fatalf("the account of a key that never paid: %v", sp)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("a key that never paid stored something")
+	}
+	l.Credit(pk, 1_000_000_000)
+	// an npub with a note and a hex key
+	code, got := call(sk, "PUT", list(nip19.EncodeNpub(a1)+" Alice of the garden", "nostr:"+a2.Hex()))
+	if code != 200 || got["own"] != true || got["allowed"] != true {
+		t.Fatalf("save: %d %v", code, got)
+	}
+	keys := got["keys"].([]any)
+	if len(keys) != 2 || keys[0].(map[string]any)["npub"] != nip19.EncodeNpub(a1) || keys[0].(map[string]any)["note"] != "Alice of the garden" || keys[1].(map[string]any)["npub"] != nip19.EncodeNpub(a2) {
+		t.Fatalf("saved keys: %v", keys)
+	}
+	if job, err := trust.LoadOwn(path); err != nil || len(job[pk]) != 2 || job[pk][0] != a1 || job[pk][1] != a2 {
+		t.Fatalf("the job reads %v %v", job, err)
+	}
+	_, a = call(sk, "GET", "")
+	if sp := a["sponsored"].(map[string]any); sp["own"] != true || len(sp["keys"].([]any)) != 2 {
+		t.Fatalf("the account after the save: %v", sp)
+	}
+	// what is no list is refused and changes nothing; a secret key is not echoed
+	nsec := nip19.EncodeNsec(nostr.Generate())
+	for body, says := range map[string]string{
+		list(a1.Hex(), nsec):                           "entry 2 is a secret key",
+		list("nostr:" + nsec):                          "entry 1 is a secret key",
+		list(a1.Hex(), "npub1qqqq"):                    "entry 2 is not a public key",
+		list(pk.Hex()):                                 "entry 1 is your own key",
+		list(a1.Hex() + " " + strings.Repeat("x", 61)): "longer than 60 characters",
+		`{"keys": "all"}`:                              "expected {keys",
+		`{}`:                                           "expected {keys",
+		`{"keys":[` + strings.Repeat(`{"key":"`+strings.Repeat("a", 600)+`"},`, 500) + `{}]}`: "500 keys at most",
+	} {
+		code, e := call(sk, "PUT", body)
+		msg, _ := e["error"].(string)
+		if code != 400 || !strings.Contains(msg, says) || strings.Contains(msg, nsec) || strings.Contains(msg, "nsec1") {
+			t.Errorf("%.60s: %d %q, want %q", body, code, msg, says)
+		}
+	}
+	if job, _ := trust.LoadOwn(path); len(job[pk]) != 2 {
+		t.Fatalf("a refused list changed the saved one: %v", job[pk])
+	}
+	// another member's request changes nothing of this one's
+	other := nostr.Generate()
+	l.Credit(nostr.GetPublicKey(other), 1_000_000_000)
+	if code, _ := call(other, "DELETE", ""); code != 200 {
+		t.Fatalf("drop without a list: %d", code)
+	}
+	if job, _ := trust.LoadOwn(path); len(job[pk]) != 2 || len(job) != 1 {
+		t.Fatalf("another member's drop: %v", job)
+	}
+
+	// what the account says of the pool: the job's word counts once it read this list
+	var found trust.Pool
+	var checked time.Time
+	s.Pools = func(k nostr.PubKey) (trust.Pool, time.Time, bool) { return found, checked, k == pk }
+	pool := func() map[string]any {
+		t.Helper()
+		_, a := call(sk, "GET", "")
+		p, _ := a["pool"].(map[string]any)
+		if p == nil {
+			t.Fatalf("no pool in %v", a)
+		}
+		return p
+	}
+	saved, _ := own.Get(pk)
+	// the run before the list was made saw the follow list
+	found, checked = trust.Pool{List: true, Sponsored: 40}, time.Unix(saved.At-60, 0)
+	if p := pool(); p["checked"] != false || p["own"] != true || p["sponsored"] != float64(0) {
+		t.Fatalf("before the job read the list: %v", p)
+	}
+	// a run that began in the second the list was saved may have missed it
+	found, checked = trust.Pool{Own: true, Entries: 2, Sponsored: 2}, time.Unix(saved.At, 0)
+	if p := pool(); p["checked"] != false || p["own"] != true {
+		t.Fatalf("a run in the second of the save: %v", p)
+	}
+	found, checked = trust.Pool{Own: true, Entries: 2, Sponsored: 2}, time.Unix(saved.At+1, 0)
+	if p := pool(); p["checked"] != true || p["own"] != true || p["sponsored"] != float64(2) || p["entries"] != float64(2) || p["list"] != false {
+		t.Fatalf("after the job read the list: %v", p)
+	}
+	// an empty list is a list: it sponsors nobody
+	if code, got := call(sk, "PUT", list()); code != 200 || got["own"] != true || len(got["keys"].([]any)) != 0 {
+		t.Fatalf("the empty list: %d %v", code, got)
+	}
+	if job, _ := trust.LoadOwn(path); job[pk] == nil || len(job[pk]) != 0 {
+		t.Fatalf("the job reads the empty list as %v", job[pk])
+	}
+	// dropped: the follow list counts again, and the job's word from before the drop does not
+	if code, got := call(sk, "DELETE", ""); code != 200 || got["own"] != false {
+		t.Fatalf("drop: %d %v", code, got)
+	}
+	if job, _ := trust.LoadOwn(path); len(job) != 0 {
+		t.Fatalf("after the drop the job reads %v", job)
+	}
+	found, checked = trust.Pool{Own: true, Entries: 2, Sponsored: 2}, time.Now().Add(time.Hour)
+	if p := pool(); p["checked"] != false || p["own"] != false {
+		t.Fatalf("after the drop, before the job ran: %v", p)
+	}
+	found = trust.Pool{List: true, Sponsored: 40}
+	if p := pool(); p["checked"] != true || p["own"] != false || p["sponsored"] != float64(40) {
+		t.Fatalf("after the drop and a run: %v", p)
+	}
+	// without sponsoring there is no pool to direct
+	l.Share = 0
+	if _, a := call(sk, "GET", ""); a["sponsored"] != nil {
+		t.Fatalf("no sponsor share: %v", a["sponsored"])
 	}
 }

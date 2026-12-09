@@ -113,6 +113,7 @@ func main() {
 		whiteFile   = flag.String("whitelist", "whitelist.txt", "hex pubkeys that are always members and never billed; the trust job never writes it; reloaded with the member file")
 		blackFile   = flag.String("blacklist", "blacklist.txt", "hex pubkeys that are never members and may not write, whatever they paid; reloaded with the member file")
 		sponsorPath = flag.String("sponsors", "sponsors.json", "who sponsors whom, from the trust job, reloaded with the member file")
+		ownPath     = flag.String("sponsored-lists", "sponsored.json", "the lists members make for their sponsor pools on the member page, owned by this process and read by the trust job: a member with one sponsors the keys on it and not the keys it follows (\"\": the page offers none)")
 		poolsPath   = flag.String("pools", "pools.json", "what the trust job found for each payer's sponsor pool, which the member page tells the payer (\"\": it says nothing)")
 		poolShare   = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
 		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool (with -sponsor-pool-life: of the pool share of each payment)")
@@ -681,6 +682,13 @@ func main() {
 				}
 				if *poolsPath != "" {
 					site.Pools = (&trust.PoolsFile{Path: *poolsPath}).Get
+				}
+				if *ownPath != "" && ledger.Share > 0 {
+					own, err := trust.OpenOwn(*ownPath)
+					if err != nil {
+						log.Fatalf("sponsored lists: %v", err)
+					}
+					site.Own = own
 				}
 				site.Public = g.Public
 				if *estRelays != "" {

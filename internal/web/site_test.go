@@ -5,12 +5,15 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"fiatjaf.com/nostr"
+
+	"github.com/Giszmo/payrelay/internal/trust"
 )
 
 func get(t *testing.T, u string) (*http.Response, string) {
@@ -864,5 +867,68 @@ func TestAccountDaysCountAChangeOfPrices(t *testing.T) {
 	l.NextFrom = time.Now().Add(-48 * time.Hour)
 	if got, want := days(), plain/2; math.Abs(got-want) > 0.2 {
 		t.Fatalf("with prices doubled two days ago: %v days, want %v", got, want)
+	}
+}
+
+// The pages say that a member can name the keys its pool sponsors only
+// where the relay offers it, and then on every page that tells whom a pool
+// is open to.
+func TestPagesOfferTheOwnListOnlyWhereItIsKept(t *testing.T) {
+	srv, _, _, s := newSite(t)
+	pages := func() map[string]string {
+		m := map[string]string{}
+		for name, path := range map[string]string{"home": "/", "member": "/member", "terms": "/terms"} {
+			_, m[name] = get(t, srv.URL+path)
+		}
+		return m
+	}
+	with := map[string][]string{
+		"home": {
+			"Everyone a member follows can publish events up to",
+			" A member can also name the keys to sponsor instead, on the member page.",
+			"<b>Who pays</b> The sponsor pools of the members who follow or named them.",
+			"If you would rather pick whom you sponsor, name the keys on the member page after signing in: your pool then pays for those and not for the people you follow.",
+		},
+		"member": {
+			`<section class="row" id="own" hidden>`,
+			`<h2>Whom your pool sponsors</h2>`,
+			"With a list of your own, only the keys on it are sponsored, and whom you follow no longer counts.",
+			`<button class="plain" id="dropOwn" type="button" hidden>Sponsor everyone I follow again</button>`,
+			"or the keys you name instead once you have paid",
+		},
+		"terms": {
+			"A key that paid into a sponsor pool can name the keys the pool is open to, on the member page.",
+		},
+	}
+	before := pages()
+	for name, ws := range with {
+		for _, w := range ws[min(1, len(ws)-1):] { // the first of home is there either way
+			if strings.Contains(before[name], w) {
+				t.Errorf("without the lists %s says %q", name, w)
+			}
+		}
+	}
+	if !strings.Contains(before["home"], "<b>Who pays</b> The sponsor pools of the members who follow them.") {
+		t.Error("without the lists the home page does not say who pays for the sponsored")
+	}
+	own, err := trust.OpenOwn(filepath.Join(t.TempDir(), "sponsored.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Own = own
+	after := pages()
+	for name, ws := range with {
+		for _, w := range ws {
+			if !strings.Contains(after[name], w) {
+				t.Errorf("with the lists %s lacks %q", name, w)
+			}
+		}
+	}
+	// no sponsor share, no pool to direct
+	s.Ledger.Share = 0
+	for name, page := range pages() {
+		if strings.Contains(page, `id="own"`) || strings.Contains(page, "name the keys") {
+			t.Errorf("without a sponsor share %s offers a list", name)
+		}
 	}
 }

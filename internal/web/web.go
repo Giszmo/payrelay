@@ -52,6 +52,9 @@ type Server struct {
 	// Pools, when set, gives what the trust job found for a payer's sponsor
 	// pool and when it last looked; ok is false for a key it did not cover.
 	Pools func(pk nostr.PubKey) (p trust.Pool, checked time.Time, ok bool)
+	// Own, when set, holds the lists members make for their sponsor pools:
+	// a member with one sponsors the keys on it and not the keys it follows.
+	Own *trust.OwnFile
 	// Public, when set, holds the members' public-read settings.
 	Public *gate.Public
 	// Estimates, when set, answers what a key's public activity would cost.
@@ -145,6 +148,10 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/notify", s.setNotify)
 	if s.Public != nil {
 		mux.HandleFunc("PUT /api/public-reads", s.setPublic)
+	}
+	if s.Own != nil {
+		mux.HandleFunc("PUT /api/sponsored", s.setOwn)
+		mux.HandleFunc("DELETE /api/sponsored", s.dropOwn)
 	}
 	if s.Estimates != nil {
 		mux.HandleFunc("GET /api/estimate/{key}", s.estimate)
@@ -310,8 +317,13 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 type poolInfo struct {
 	// Checked: the trust job has looked at the key's follow list since. The
 	// rest means nothing before that.
-	Checked   bool `json:"checked"`
+	Checked bool `json:"checked"`
+	// Own: the key made a list of its own, which counts instead of its
+	// follow list. This is as the relay holds it now, also when the job
+	// has not read it yet.
+	Own       bool `json:"own"`
 	List      bool `json:"list"`      // it found a follow list
+	Entries   int  `json:"entries"`   // the keys of the own list, or the p tags of the follow list
 	Sponsored int  `json:"sponsored"` // keys the pool is open to
 	Invalid   int  `json:"invalid"`   // entries of the list that are no public key
 	// Ago is how many seconds ago the job looked: a list changed since
@@ -329,11 +341,18 @@ func (s *Server) pool(pk nostr.PubKey, since time.Time) *poolInfo {
 	if a, _ := s.Ledger.Account(pk); a.PoolLeft(s.Ledger.Now()) <= 0 {
 		return nil // nothing in it: the job does not read this key's list
 	}
-	p, checked, ok := s.Pools(pk)
-	if !ok || checked.Before(since) {
-		return &poolInfo{}
+	var own trust.OwnList
+	isOwn := false
+	if s.Own != nil {
+		own, isOwn = s.Own.Get(pk)
 	}
-	return &poolInfo{Checked: true, List: p.List, Sponsored: p.Sponsored, Invalid: p.Invalid,
+	p, checked, ok := s.Pools(pk)
+	// a list made, changed or dropped since the job's last run is not in
+	// what it found: the job reads the lists after the moment it reports
+	if !ok || checked.Before(since) || p.Own != isOwn || (isOwn && own.At >= checked.Unix()) {
+		return &poolInfo{Own: isOwn}
+	}
+	return &poolInfo{Checked: true, Own: isOwn, List: p.List, Entries: p.Entries, Sponsored: p.Sponsored, Invalid: p.Invalid,
 		Ago: max(int64(time.Since(checked).Seconds()), 0)}
 }
 
@@ -410,10 +429,96 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	if parts := s.poolParts(a); len(parts) > 0 {
 		out["pool_parts"] = parts
 	}
+	if s.Own != nil && s.Ledger.Share > 0 {
+		out["sponsored"] = s.ownInfo(pk)
+	}
 	if s.Public != nil {
 		out["public_reads"] = s.publicInfo(pk)
 	}
 	writeJSON(w, out)
+}
+
+// ownInfo is the list a member made for its sponsor pool, as the member
+// page shows and edits it. own false: there is none, and the follow list
+// counts.
+func (s *Server) ownInfo(pk nostr.PubKey) map[string]any {
+	l, ok := s.Own.Get(pk)
+	keys := make([]map[string]string, 0, len(l.Keys))
+	for _, e := range l.Keys {
+		if k, err := nostr.PubKeyFromHex(e.Key); err == nil {
+			keys = append(keys, map[string]string{"npub": nip19.EncodeNpub(k), "note": e.Note})
+		}
+	}
+	a, _ := s.Ledger.Account(pk)
+	// allowed: the key paid into a pool, so it has one to direct
+	return map[string]any{"own": ok, "keys": keys, "allowed": a.PoolPutIn() > 0, "max": trust.MaxOwn, "max_note": trust.MaxOwnNote}
+}
+
+// setOwn stores the keys the signer's sponsor pool is open to, in place of
+// the keys the signer follows. Each is an npub or a hex key, with
+// a note of the signer's own. No keys is a list too: it sponsors nobody.
+func (s *Server) setOwn(w http.ResponseWriter, r *http.Request) {
+	const most = 256 << 10 // MaxOwn keys with full notes are well below
+	body, err := io.ReadAll(io.LimitReader(r.Body, most+1))
+	if err != nil || len(body) > most {
+		fail(w, http.StatusBadRequest, fmt.Errorf("a list holds %d keys at most", trust.MaxOwn))
+		return
+	}
+	pk, err := s.auth(r, body)
+	if err != nil {
+		fail(w, http.StatusUnauthorized, err)
+		return
+	}
+	var req struct {
+		Keys []struct {
+			Key  string `json:"key"`
+			Note string `json:"note"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || req.Keys == nil {
+		fail(w, http.StatusBadRequest, errors.New("expected {keys: [{key, note}]}"))
+		return
+	}
+	// the list is for a sponsor pool, and only who paid into one has one:
+	// nobody else gets to store anything here
+	if a, _ := s.Ledger.Account(pk); a.PoolPutIn() <= 0 {
+		fail(w, http.StatusPaymentRequired, errors.New("the list is for your sponsor pool: top up first"))
+		return
+	}
+	keys := make([]trust.OwnEntry, len(req.Keys))
+	for i, e := range req.Keys {
+		k, err := parseKey(e.Key)
+		switch {
+		case strings.HasPrefix(strings.TrimPrefix(strings.TrimSpace(e.Key), "nostr:"), "nsec1"):
+			// never echoed back
+			fail(w, http.StatusBadRequest, fmt.Errorf("entry %d is a secret key (nsec). Remove it: a list holds public keys (npub), and a secret key belongs nowhere but in your signer", i+1))
+			return
+		case err != nil:
+			fail(w, http.StatusBadRequest, fmt.Errorf("entry %d is not a public key (npub)", i+1))
+			return
+		}
+		keys[i] = trust.OwnEntry{Key: k.Hex(), Note: e.Note}
+	}
+	if err := s.Own.Set(pk, keys, time.Now()); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, s.ownInfo(pk))
+}
+
+// dropOwn removes the signer's own list: its pool is open to the keys it
+// follows again.
+func (s *Server) dropOwn(w http.ResponseWriter, r *http.Request) {
+	pk, err := s.auth(r, nil)
+	if err != nil {
+		fail(w, http.StatusUnauthorized, err)
+		return
+	}
+	if err := s.Own.Remove(pk); err != nil {
+		fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, s.ownInfo(pk))
 }
 
 // publicInfo is a member's public-read setting and what it cost, in dollars.

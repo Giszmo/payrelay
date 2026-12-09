@@ -132,7 +132,7 @@ func (t *Tiers) build(ctx context.Context, now time.Time) *board {
 	b := &board{At: now, PerTier: tierNotes, PerAuthor: tierPerAuthor}
 	cols := []tierColumn{
 		{ID: "t1", Path: "/tier1", Title: "Paying members", Who: "Keys with a prepaid balance. They pay for what they store."},
-		{ID: "t2", Path: "/tier2", Title: "Sponsored", Who: "Keys a paying member follows. They write on that member's sponsor pool."},
+		{ID: "t2", Path: "/tier2", Title: "Sponsored", Who: "Keys a paying member follows, or named to sponsor instead. They write on that member's sponsor pool."},
 		{ID: "t3", Title: "Everyone else", Who: "Keys nobody pays for. Their notes get in as a short reply to a member, or when a member uploads them."},
 	}
 	type picked struct {

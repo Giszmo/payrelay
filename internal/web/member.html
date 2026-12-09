@@ -217,7 +217,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
       </div>
       {{if .Sheet.Share}}<details class="more" id="poolRules">
         <summary>How the sponsor pool works</summary>
-        <p>Of every top-up, {{pct .Own1}} is your balance and {{pct .Sheet.Share}} goes into your sponsor pool, which pays for what the people you follow use here. {{.PoolLimitYou}} {{if and .PoolFor .Sheet.PoolRenews}}What nobody uses stays in the pool.{{if .OfferEnds}} That holds for every top-up paid before {{.OfferEnds}}: of a later one, the relay keeps what is left of its pool share after {{.PoolFor}}.{{end}}{{else if .PoolFor}}What nobody uses in that time stays with the relay.{{if .OfferEnded}} What you paid into your pool before {{.OfferEnded}} stays in it.{{end}}{{else}}The pool has no time limit. What nobody ever uses stays with the relay.{{end}} <a href="{{.HomeURL}}/#questions">More in the questions</a>.</p>
+        <p>Of every top-up, {{pct .Own1}} is your balance and {{pct .Sheet.Share}} goes into your sponsor pool, which pays for what the people you follow use here{{if .OwnLists}}, or the keys you name instead once you have paid: <b>Whom your pool sponsors</b> on this page, after you signed in{{end}}. {{.PoolLimitYou}} {{if and .PoolFor .Sheet.PoolRenews}}What nobody uses stays in the pool.{{if .OfferEnds}} That holds for every top-up paid before {{.OfferEnds}}: of a later one, the relay keeps what is left of its pool share after {{.PoolFor}}.{{end}}{{else if .PoolFor}}What nobody uses in that time stays with the relay.{{if .OfferEnded}} What you paid into your pool before {{.OfferEnded}} stays in it.{{end}}{{else}}The pool has no time limit. What nobody ever uses stays with the relay.{{end}} <a href="{{.HomeURL}}/#questions">More in the questions</a>.</p>
       </details>{{end}}
     </div>
   </section>
@@ -259,7 +259,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
         <p id="hereState" role="status"></p>
       </div>{{end}}
       <div id="tell" hidden>
-        <h3>Tell the people you follow</h3>
+        <h3 id="tellHead">Tell the people you follow</h3>
         <p>Your sponsor pool pays for what they use here, and nothing tells them unless you do. A note you could post from your client:</p>
         <textarea id="note" rows="5" readonly aria-label="A note about your sponsor pool"></textarea>
         <button class="plain" id="copyNote" type="button">Copy the note</button>
@@ -283,6 +283,17 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
     </div>
   </section>
 
+  {{if .OwnLists}}<section class="row" id="own" hidden>
+    <h2>Whom your pool sponsors</h2>
+    <div class="body">
+      <p>Your sponsor pool is open to everyone you follow, unless you name the keys here. With a list of your own, only the keys on it are sponsored, and whom you follow no longer counts. The list is kept on this relay and is not published; the relay may tell a key on it that you sponsor it.</p>
+      <label for="ownKeys">Keys your pool sponsors, one npub per line. What you write after an npub is a note to yourself, like a name.</label>
+      <textarea id="ownKeys" rows="8" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="npub1… Alice"></textarea>
+      <button class="btn" id="saveOwn" type="button">Save my list</button>
+      <button class="plain" id="dropOwn" type="button" hidden>Sponsor everyone I follow again</button>
+      <p id="ownState" role="status"></p>
+    </div>
+  </section>{{end}}
   <section class="row" id="public" hidden>
     <h2>Public reads</h2>
     <div class="body">
@@ -309,6 +320,7 @@ const RELAY = {{.RelayURL}}, NAME = {{.Name}}, HOME = {{.HomeURL}};
 const SIGNER_JS = {{.SignerJS}}, SIGNER_RELAYS = {{.SignerRelays}} || []; // the remote signer's code, and relays for the link a signer app answers
 const P = {{.Sheet}}; // prices, limits and what the relay offers, as of when the page was made
 let pollTimer = null;
+let ownOn = false; // the key signed in has a list of its own for its sponsor pool
 let invoiceKey = ''; // whose balance the invoice on the page tops up
 
 // one way to write numbers, whatever the browser's language: amounts stand
@@ -353,7 +365,7 @@ function amountChanged() {
   if (!a) { $('split').textContent = ''; return; }
   // in whole cents, the pool's rounded down, so that the two add up to the amount
   const cents = Math.round(a.usd * 100), pool = Math.floor(cents * SHARE) / 100;
-  $('split').textContent = (SHARE ? `${dollars(a.usd - pool)} goes on your balance and ${dollars(pool)} into your sponsor pool, which pays for the people you follow. ` : '')
+  $('split').textContent = (SHARE ? `${dollars(a.usd - pool)} goes on your balance and ${dollars(pool)} into your sponsor pool, which pays for ${ownOn ? 'the keys on your list' : 'the people you follow'}. ` : '')
     + (P.btc_usd > 0 ? `You pay about ${fmt(Math.ceil(a.usd / P.btc_usd * 1e8 - 1e-9), 0)} sats over Lightning.` : '');
 }
 
@@ -439,9 +451,11 @@ async function getInvoice() {
 // secret keys, or none, sponsors nobody, and only this line says so.
 function poolText(p) {
   if (!p) return '';
-  if (!p.checked) return 'Follow lists are read every few minutes. This line will then say whom the sponsor pool is open to.';
+  if (!p.checked) return (p.own ? 'This npub made a list of the keys it sponsors. Lists' : 'Follow lists') + ' are read every few minutes. This line will then say whom the sponsor pool is open to.';
   const mins = Math.round(p.checked_ago_s / 60);
-  const when = ' Follow lists were last read ' + (mins < 1 ? 'less than a minute' : mins === 1 ? 'a minute' : fmt(mins, 0) + ' minutes') + ' ago.';
+  const when = (p.own ? ' Lists' : ' Follow lists') + ' were last read ' + (mins < 1 ? 'less than a minute' : mins === 1 ? 'a minute' : fmt(mins, 0) + ' minutes') + ' ago.';
+  if (p.own) return (p.sponsored ? 'The sponsor pool is open to ' + (p.entries > p.sponsored ? fmt(p.sponsored, 0) + ' of the ' + fmt(p.entries, 0) + ' keys' : p.sponsored === 1 ? 'the one key' : 'the ' + fmt(p.sponsored, 0) + ' keys') + ' on the list this npub made, and not to the keys it follows.'
+    : 'The list this npub made names nobody the sponsor pool could be open to, so it sponsors nobody.') + when;
   if (!p.list) return 'No follow list (kind 3) was found for this npub, here or on the public relays we ask, so the sponsor pool sponsors nobody yet. {{if and .PoolFor .Sheet.PoolRenews}}Nothing of it is lost meanwhile, and it starts working when a list shows up.{{else if .OfferEnded}}It starts working when a list shows up. What you paid into the pool before {{.OfferEnded}} stays in it meanwhile; for a top-up from that day on, the {{.PoolFor}} it can be used count from the payment.{{else if .PoolFor}}It starts working when a list shows up, and the {{.PoolFor}} it can be used count from the payment.{{else}}It has no time limit, and it starts working when a list shows up.{{end}} To be sure yours is seen, publish it to this relay.' + when;
   const bad = !p.invalid ? '' : ' ' + (p.invalid === 1 ? 'One entry in the follow list is not a valid public key and sponsors' : fmt(p.invalid, 0) + ' entries in the follow list are not valid public keys and sponsor') + ' nobody. A follow list holds public keys (npub), never secret ones.';
   if (!p.sponsored) return 'The follow list names nobody the sponsor pool could be open to.' + bad + when;
@@ -453,7 +467,7 @@ function poolText(p) {
 // it found one, for ten minutes at most: a new member may publish its list
 // only now.
 function watchPool(hash, p) {
-  const show = (p) => { $('poolState').textContent = poolText(p); showTell(p); return !p || (p.checked && p.list); };
+  const show = (p) => { $('poolState').textContent = poolText(p); showTell(p); return !p || (p.checked && (p.list || p.own)); };
   if (show(p)) return;
   const until = Date.now() + 10 * 60 * 1000;
   const t = pollTimer = setInterval(async () => {
@@ -470,8 +484,10 @@ function did(what) { fetch('/api/did/' + what, { method: 'POST', keepalive: true
 // showTell offers a note about the sponsor pool once the relay knows that
 // the pool is open to somebody.
 function showTell(p) {
-  if (!p || !p.checked || !p.sponsored || !$('tell').hidden) return;
-  $('note').value = `I pay for my Nostr relay by use, on ${NAME}. Part of every top-up is a sponsor pool for the people I follow: if I follow you, you can publish there for free while it lasts. Add ${RELAY} to your relays. ${HOME}`;
+  if (!p || !p.checked || !p.sponsored) return;
+  $('tellHead').textContent = p.own ? 'Tell the people you sponsor' : 'Tell the people you follow';
+  $('note').value = `I pay for my Nostr relay by use, on ${NAME}. Part of every top-up is a sponsor pool ` + (p.own ? 'for people I choose: if I put you on my list' : 'for the people I follow: if I follow you') + `, you can publish there for free while it lasts. Add ${RELAY} to your relays. ${HOME}`;
+  if (!$('tell').hidden) return;
   $('tell').hidden = false;
   did('note-shown');
 }
@@ -691,6 +707,7 @@ function signOut(text) {
   if (offering) offering.abort();
   remote = me = acctKey = null;
   $('key').readOnly = false;
+  if ($('own')) { $('own').hidden = true; $('ownKeys').value = ''; ownOn = false; amountChanged(); }
   $('acct').hidden = $('signin').hidden = $('rs').hidden = $('signout').hidden = $('notify').hidden = $('public').hidden = true;
   $('ways').hidden = $('lede').hidden = false;
   $('keyLabel').textContent = LABEL;
@@ -850,7 +867,7 @@ async function account(quiet) {
     : ['Lasts, at this week’s use' + (P.next_prices && a.days_left > daysUntil(P.next_prices) ? ' and the prices from ' + P.next_prices.day : ''), a.days_left >= 2 ? span(a.days_left) : fmt(a.days_left, 1) + (fmt(a.days_left, 1) === '1' ? ' day' : ' days')];
   const stats = [
     ['Balance', a.balance_usd <= -0.005 ? '-' + dollars(-a.balance_usd) : dollars(Math.max(a.balance_usd, 0)), 'main'], lasts,
-    ['Sponsor pool, for the people you follow', dollars(a.pool_usd), 'pool'],
+    ['Sponsor pool, for ' + (a.sponsored && a.sponsored.own ? 'the keys on your list' : 'the people you follow'), dollars(a.pool_usd), 'pool'],
     ['Spent in the last 30 days', a.spent_30d_usd > 0 ? money(a.spent_30d_usd, fmt) : '$0.00'], ['Stored', fmt(a.stored_mb, 2) + ' MB'],
   ].filter(x => x && (x[2] !== 'pool' || a.pool_usd > 0 || SHARE > 0));
   $('acctTable').replaceChildren(...stats.map(([k, v, c]) => {
@@ -862,16 +879,59 @@ async function account(quiet) {
     return d;
   }));
   $('tier').textContent = a.tier === 't1' ? 'You are a member: what you use is charged to your balance.'
-    : a.tier === 't2' ? 'Members who follow you sponsor your use here. With a balance of your own you publish larger events and do not depend on their pools.'
+    : a.tier === 't2' ? 'Other members sponsor your use here. With a balance of your own you publish larger events and do not depend on their pools.'
     : 'You have no balance, so you are a visitor here. A top-up makes you a member.';
   $('acctPool').textContent = poolText(a.pool);
   $('acctPool').hidden = !a.pool;
   showTell(a.pool);
+  showOwn(a.sponsored);
   showPublic(a.public_reads);
   const m = a.notify.method || 'none';
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
   $('email').value = a.notify.email || '';
   $('emailBox').hidden = m !== 'email';
+}
+
+// showOwn fills the form for the member's own list of sponsored keys, if
+// the relay offers one and the key paid into a pool. saved: it comes from
+// a change made here just now.
+function showOwn(o, saved) {
+  if (!$('own')) return;
+  const on = !!o && o.allowed;
+  $('own').hidden = !on;
+  ownOn = on && o.own;
+  amountChanged();
+  if (!on) return;
+  $('ownKeys').value = o.keys.map(k => k.npub + (k.note ? ' ' + k.note : '')).join('\n');
+  $('dropOwn').hidden = !o.own;
+  const n = o.keys.length;
+  $('ownState').textContent = (saved ? 'Saved. ' : '')
+    + (!o.own ? 'You have no list of your own: your pool is open to everyone you follow.'
+      : n === 0 ? 'Your list is empty, so your pool sponsors nobody.'
+      : 'Your own list counts, with ' + (n === 1 ? 'one key' : fmt(n, 0) + ' keys') + ': your pool sponsors nobody else.')
+    + (saved ? ' Lists are read every few minutes, so the change takes that long to count.' : '');
+  $('ownState').className = saved ? 'ok' : '';
+  if (saved) { // what the account says about the pool is from before the change
+    $('acctPool').textContent = poolText({ checked: false, own: o.own });
+    const label = document.querySelector('#acctTable .pool dt');
+    if (label) label.textContent = 'Sponsor pool, for ' + (o.own ? 'the keys on your list' : 'the people you follow');
+  }
+}
+
+// saveOwn sends the lines of the form as the member's own list: the first
+// word of a line is the key, the rest the note. drop: no list any more.
+async function saveOwn(drop) {
+  const say = (text) => { $('ownState').textContent = text; $('ownState').className = 'err'; };
+  let r, j;
+  if (drop) [r, j] = await authed('DELETE', '/api/sponsored', undefined, acctKey);
+  else {
+    const keys = $('ownKeys').value.split('\n').map(x => x.trim()).filter(x => x).map(x => { const m = x.match(/^(\S+)\s*(.*)$/); return { key: m[1], note: m[2] }; });
+    // a secret key is not sent anywhere, also not here
+    if (keys.some(k => /^(nostr:)?nsec1/i.test(k.key))) return say('One line holds a secret key (nsec). Remove it: the list holds public keys (npub), and a secret key belongs nowhere but in your signer.');
+    [r, j] = await authed('PUT', '/api/sponsored', JSON.stringify({ keys }), acctKey);
+  }
+  if (r.ok) return showOwn(j, true);
+  say(j.error);
 }
 
 // showPublic fills the public reads form from the account, if the relay offers them.
@@ -936,6 +996,7 @@ $('key').oninput = () => { sayKey(''); shown(); };
 $('key').onchange = () => setTimeout(who, 400);
 $('saveNotify').onclick = saveNotify;
 $('savePublic').onclick = savePublic;
+if ($('own')) { $('saveOwn').onclick = () => saveOwn(false); $('dropOwn').onclick = () => saveOwn(true); }
 $('copy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('bolt').textContent); };
 // copies what el holds and says so on the button for a moment
 function copier(btn, el, label, what) {

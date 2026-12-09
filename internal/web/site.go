@@ -498,6 +498,9 @@ type view struct {
 	NoIndex bool // search engines are asked to leave the page out
 	// ListCheck: the member page can look a key's relay list up.
 	ListCheck bool
+	// OwnLists: a member can name the keys its sponsor pool is open to,
+	// in place of the keys it follows.
+	OwnLists bool
 	// QueriesPerCent is how many queries a cent pays for at most: what a
 	// CPU hour's price means for the smallest thing it is charged for. 0:
 	// unknown.
@@ -531,6 +534,7 @@ func (s *Server) view(r *http.Request) view {
 		LaneFor:   span(s.Site.LaneKeep.Hours() / 24),
 
 		ListCheck: s.Lists != nil,
+		OwnLists:  s.Own != nil && s.Ledger.Share > 0,
 	}
 	if s.PublicURL != "" {
 		v.MemberURL = strings.TrimSuffix(s.PublicURL, "/") + "/member"
@@ -649,9 +653,13 @@ func (v view) faq() []qa {
 		{"I pay in sats. Why is my balance in dollars?", "The server is paid for in dollars, so prices are set in dollars and do not move with the Bitcoin price. A Lightning payment is in sats: the invoice asks for the sats your dollar amount costs at that moment, and the dollars go on your balance when it is paid. From then on the Bitcoin price does not change what your balance buys."},
 	}
 	if sh := v.Sheet.Share; sh > 0 {
+		ownQA := ""
+		if v.OwnLists {
+			ownQA = " If you would rather pick whom you sponsor, name the keys on the member page after signing in: your pool then pays for those and not for the people you follow."
+		}
 		// one rule to an answer: all of them in one was 219 words
 		out = slices.Insert(out, 5,
-			qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. Follow lists are read again every few minutes, so a first top-up or a new follow takes that long to count."},
+			qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. Follow lists are read again every few minutes, so a first top-up or a new follow takes that long to count." + ownQA},
 			qa{"How much of my sponsor pool can one person use?", poolLimit(v, true) + " " + poolExample(v)},
 			qa{"How long does my sponsor pool last?", poolLasts(v)})
 	}
