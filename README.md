@@ -161,6 +161,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-invoices-per-minute`, `-invite-invoices-per-minute` | 30, 10 | separate caps for the member page and for NOTIFY invitations, which any key can trigger |
 | `-cost-*`, `-markup` | Hetzner costs, 50 | prices, see PRICING.md |
 | `-btc-usd` / `-price-feed` | mempool.space | fixed BTC price, or a feed answering `{"USD": price}` every 10 min |
+| `-price-file` | `btc-price.json` | keeps the last price the feed gave, for a restart while the feed does not answer; `""` starts without a price |
 | `-low-days` | 7 | warn members whose balance lasts less than this at last week's use |
 | `-smtp-addr`, `-smtp-user`, `-smtp-password-file`, `-smtp-from` | | offer email notifications |
 | `-stranger-max`, `-strangers` | 20000, `auto` | how many non-members may read, `on`/`off` to force |
@@ -223,6 +224,7 @@ State lives in the working directory (paths are flags):
 | `payers/` | relay | LMDB: which key pays for each stored event, so the same key stops paying when it goes, and members' reads of old events over the last 7 days |
 | `notify.json` | relay | how each member wants to be told (contains email addresses) |
 | `capacity.json` | relay | closed-signups state |
+| `btc-price.json` | relay | the last BTC price the feed gave and when (`-price-file`). Safe to delete: the relay then waits for the feed |
 | `told.json` | relay | with `-tell-sponsored-every`: what each sponsored key was told and when it was last written to: per sponsor the pool the sponsor had then (a larger one later is a top-up, which the key hears of), the reminders since the last news, and whether the key asked for no more notes. The relay does not start without this file being readable and writable: without it every sponsored key would be written to again |
 | `watch.json` | relay | with `-watch-every` (on by default when the relay has a key): which events sent to the relay's key were handled (private messages, public replies, reports, mute lists) and their counts, so that the admin hears of each once |
 | `lane.json` | relay | stranger notes of the last day (`-lane-keep`): who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
@@ -296,10 +298,11 @@ State lives in the working directory (paths are flags):
 - **Storage format**: events with more than 64 KB of content are stored with
   a flag in the record's first byte. Relay builds from before 2026-11-29
   misread them, so rolling back past that needs those records deleted first.
-- **No BTC price**: until the feed answers no invoice is made, on the member
-  page or in an invitation; a price older than 6 h is dropped. Billing goes
-  on, as it is in dollars. Use `-btc-usd` if the relay cannot reach the
-  feed.
+- **No BTC price**: without one no invoice is made, on the member page or in
+  an invitation. While the feed does not answer, the last price it gave is
+  used until it is 6 h old, across restarts too (`-price-file`); a relay
+  that never had one waits for the feed. Billing goes on, as it is in
+  dollars. Use `-btc-usd` if the relay cannot reach the feed.
 
 ## Clients
 

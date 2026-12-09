@@ -48,6 +48,10 @@ import (
 	"github.com/Giszmo/payrelay/internal/web"
 )
 
+// priceStale is how old a BTC price may get, with the feed not answering,
+// before no invoice is made at it any more.
+const priceStale = 6 * time.Hour
+
 func main() {
 	def := gate.DefaultConfig()
 	var (
@@ -134,6 +138,7 @@ func main() {
 	var (
 		btcFixed     = flag.Float64("btc-usd", 0, "fixed BTC price in USD (0: fetch from -price-feed)")
 		priceFeed    = flag.String("price-feed", "https://mempool.space/api/v1/prices", "BTC price feed answering {\"USD\": price}")
+		priceFile    = flag.String("price-file", "btc-price.json", "keeps the last BTC price the feed gave, so that a restart while the feed does not answer goes on with it until it is 6 hours old (\"\": start without a price)")
 		lightning    = flag.String("lightning", "none", "none | fake | phoenixd: where invoices come from (fake: unpayable invoices, settled with POST /api/fake/settle/<hash>)")
 		phoenixURL   = flag.String("phoenixd-url", "http://127.0.0.1:9740", "phoenixd HTTP API")
 		phoenixPass  = flag.String("phoenixd-password-file", "", "file holding phoenixd's http-password-limited-access")
@@ -224,9 +229,15 @@ func main() {
 		file := &gate.FileMembers{Path: *allowFile}
 		var members gate.Members = file
 		var ledger *billing.Ledger
-		rate := &billing.Rate{Fixed: *btcFixed, URL: *priceFeed}
+		rate := &billing.Rate{Fixed: *btcFixed, URL: *priceFeed, Path: *priceFile}
 		if *billingOn {
-			go rate.Run(context.Background(), 10*time.Minute, 6*time.Hour)
+			// before anything asks for a price: the first fetch takes a moment
+			if err := rate.Load(priceStale); err != nil {
+				log.Printf("btc price: starting without the kept one: %v", err)
+			} else if p := rate.USD(); p > 0 && *btcFixed == 0 {
+				log.Printf("btc price: $%.0f kept from before the restart, until the feed answers", p)
+			}
+			go rate.Run(context.Background(), 10*time.Minute, priceStale)
 			ledger = billing.NewLedger(prices)
 			ledger.LowDays = *lowDays
 			// written so that NaN fails too
