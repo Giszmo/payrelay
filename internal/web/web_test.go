@@ -106,6 +106,16 @@ func TestPayFlowCreditsAndAccountShowsIt(t *testing.T) {
 	if code != 200 || acct["balance_sats"] != 1000.0 || acct["pool_sats"] != 1000.0 || acct["tier"] != "t1" {
 		t.Fatalf("account: %d %v", code, acct)
 	}
+	// the page says dollars: 1,000 sats at $60,000, and the invoice's 2,000
+	if acct["balance_usd"] != 0.6 || acct["pool_usd"] != 0.6 || acct["spent_30d_usd"] != 0.0 || acct["btc_usd"] != 60000.0 || inv["usd"] != 1.2 {
+		t.Fatalf("dollars: account %v, invoice %v", acct, inv["usd"])
+	}
+	// each figure is its own: a correction comes off the balance alone and leaves the pool's
+	l.Credit(pk, -500_000)
+	_, acct = do(t, signed(t, sk, "GET", srv.URL+"/api/account", nil, func(e *nostr.Event) { e.Tags = append(e.Tags, nostr.Tag{"nonce", "2"}) }))
+	if acct["balance_usd"] != 0.3 || acct["pool_usd"] != 0.6 {
+		t.Fatalf("after a credit: balance %v, pool %v", acct["balance_usd"], acct["pool_usd"])
+	}
 	resp, _ := http.Get(srv.URL + inv["qr"].(string))
 	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "image/png" {
 		t.Fatalf("qr: %v", resp.Status)
@@ -116,6 +126,62 @@ func TestPayFlowCreditsAndAccountShowsIt(t *testing.T) {
 		if resp, _ := http.Get(srv.URL + u); resp.StatusCode != 404 {
 			t.Fatalf("%s: %v", u, resp.Status)
 		}
+	}
+}
+
+// The member page asks for an invoice in dollars: it is made for the sats
+// they are worth now, within the limits said in dollars. Sats still work,
+// and are all that works while the BTC price is unknown.
+func TestInvoiceForADollarAmount(t *testing.T) {
+	srv, _, b, s := newSite(t)
+	pk := nostr.GetPublicKey(nostr.Generate()).Hex()
+	ask := func(amount string) (int, map[string]any) {
+		req, _ := http.NewRequest("POST", srv.URL+"/api/invoice", strings.NewReader(`{"pubkey":"`+pk+`",`+amount+`}`))
+		return do(t, req)
+	}
+	// $1 at $60,000 is 1,666.67 sats: the invoice is for whole sats and says what they are worth
+	if code, m := ask(`"usd":1`); code != 200 || m["sats"] != 1667.0 || m["usd"] != 1.0002 || m["bolt11"] == nil {
+		t.Fatalf("$1: %d %v", code, m)
+	}
+	// the limits are 10 and 1,000,000 sats: 1 cent and $600 in whole cents
+	if code, m := ask(`"usd":0.01`); code != 200 || m["sats"] != 17.0 {
+		t.Errorf("the smallest: %d %v", code, m)
+	}
+	if code, m := ask(`"usd":600`); code != 200 || m["sats"] != 1e6 {
+		t.Errorf("the largest: %d %v", code, m)
+	}
+	for _, amount := range []string{`"usd":0.004`, `"usd":600.01`, `"usd":-1`, `"usd":1e300`, `"usd":0`} {
+		if code, m := ask(amount); code != 400 || m["error"] != "a top-up is from $0.01 to $600.00" {
+			t.Errorf("%s: %d %v", amount, code, m)
+		}
+	}
+	if code, m := ask(`"sats":1000`); code != 200 || m["sats"] != 1000.0 || m["usd"] != 0.6 {
+		t.Errorf("sats: %d %v", code, m)
+	}
+	// sats win when both are named: an invoice is made for sats
+	if code, m := ask(`"sats":1000,"usd":5`); code != 200 || m["sats"] != 1000.0 {
+		t.Errorf("both: %d %v", code, m)
+	}
+	// a page made a moment ago, at a slightly other BTC price, named 6 cents as the smallest: 99.98 sats are 100
+	b.MinSats = 100
+	s.BTCUSD = func() float64 { return 60_010 }
+	if code, m := ask(`"usd":0.06`); code != 200 || m["sats"] != 100.0 {
+		t.Errorf("the smallest of a moment ago: %d %v", code, m)
+	}
+	// no largest top-up
+	b.MaxSats = 0
+	if code, m := ask(`"usd":50000`); code != 200 || m["sats"] != 83319447.0 {
+		t.Errorf("without a largest: %d %v", code, m)
+	}
+	if code, m := ask(`"usd":0.01`); code != 400 || m["error"] != "a top-up is from $0.07" {
+		t.Errorf("too little without a largest: %d %v", code, m)
+	}
+	s.BTCUSD = func() float64 { return 0 }
+	if code, m := ask(`"usd":1`); code != http.StatusServiceUnavailable || !strings.Contains(m["error"].(string), "does not know the Bitcoin price") {
+		t.Errorf("without a BTC price: %d %v", code, m)
+	}
+	if code, m := ask(`"sats":1000`); code != 200 || m["usd"] != 0.0 {
+		t.Errorf("sats without a BTC price: %d %v", code, m)
 	}
 }
 
@@ -212,7 +278,7 @@ func TestNIP98ReplayAndHost(t *testing.T) {
 	if err == nil {
 		t.Fatalf("token for %s accepted as relay.example's (%v)", srv.URL, pk)
 	}
-	// the pay page is served on the pay host and on the relay's own: a token
+	// the member page is served on the pay host and on the relay's own: a token
 	// for either is this service's, one for a third host is not
 	for host, want := range map[string]bool{"pay.example": true, "relay.example": true, "RELAY.example": true, "other.example": false, "pay.example.other.example": false} {
 		req = signed(t, sk, "GET", "https://"+host+"/api/account", nil, nil)
@@ -267,7 +333,7 @@ func TestQRFillsItsImage(t *testing.T) {
 	}
 }
 
-// The pay page tells a payer whom the sponsor pool is open to, once the
+// The member page tells a payer whom the sponsor pool is open to, once the
 // trust job has read the payer's follow list after the payment.
 func TestPaidInvoiceAndAccountSayWhomThePoolSponsors(t *testing.T) {
 	srv, l, b, s := newSite(t)
@@ -411,6 +477,37 @@ func TestPublicReadsSetting(t *testing.T) {
 	}
 	if f := pub.Get(pk); f.DayMsat != 50_000 {
 		t.Fatalf("a refused setting changed the stored one: %+v", f)
+	}
+	// the page sets the budget in dollars: kept as the sats it is worth now, $0.06 = 100 sats at $60,000
+	if code, m := put(`{"kinds":[1],"day_usd":0.06}`); code != 200 || m["day_sats"] != 100.0 || m["day_usd"] != 0.06 || m["max_day_usd"] != 60.0 || m["btc_usd"] != 60000.0 {
+		t.Fatalf("set in dollars: %d %v", code, m)
+	}
+	for name, want := range map[string]string{
+		`{"kinds":[1],"day_usd":0.0001}`: "the daily budget is at least 0.06 cents",
+		`{"kinds":[1],"day_usd":60.01}`:  "the daily budget is from $0.00 to $60.00",
+		`{"kinds":[1],"day_usd":-1}`:     "the daily budget is from $0.00 to $60.00",
+	} {
+		if code, m := put(name); code != 400 || (want != "" && m["error"] != want) {
+			t.Errorf("%s: %d %v", name, code, m)
+		}
+	}
+	if f := pub.Get(pk); f.DayMsat != 100_000 {
+		t.Fatalf("a refused dollar setting changed the stored one: %+v", f)
+	}
+	// without a BTC price a budget in dollars cannot be kept; one in sats can, and 0 turns it off either way
+	s.BTCUSD = func() float64 { return 0 }
+	if code, m := put(`{"kinds":[1],"day_usd":0.06}`); code != http.StatusServiceUnavailable {
+		t.Fatalf("dollars without a price: %d %v", code, m)
+	}
+	if f := pub.Get(pk); f.DayMsat != 100_000 {
+		t.Fatalf("a refused dollar setting changed the stored one: %+v", f)
+	}
+	if code, m := put(`{"kinds":[1],"day_sats":70}`); code != 200 || m["day_sats"] != 70.0 || m["day_usd"] != 0.0 || m["btc_usd"] != 0.0 {
+		t.Fatalf("sats without a price: %d %v", code, m)
+	}
+	s.BTCUSD = func() float64 { return 60_000 }
+	if code, m := put(`{"kinds":[30023,1],"day_sats":50}`); code != 200 || m["day_sats"] != 50.0 || m["day_usd"] != 0.03 {
+		t.Fatalf("set back in sats: %d %v", code, m)
 	}
 	n++
 	_, acct := do(t, signed(t, sk, "GET", srv2.URL+"/api/account", nil, func(e *nostr.Event) {

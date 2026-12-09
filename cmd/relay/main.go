@@ -89,7 +89,7 @@ func main() {
 	flag.IntVar(&laneCfg.Total, "lane-total", laneCfg.Total, "stranger notes from all strangers in 24 hours")
 	flag.DurationVar(&laneCfg.Keep, "lane-keep", laneCfg.Keep, "stranger notes are deleted after this unless their author became a member; the caps count 24 hours whatever this is")
 	signerCfg := gate.DefaultSignerConfig()
-	signerMsgs := flag.Bool("signer-messages", true, "let a connection that is not signed in deliver remote signer messages (NIP-46, kind 24133) to a signer that is signed in as a member and listens for them, so members can use this relay with a signer app such as Amber; with -relay-url the pay page then names this relay first in its nostrconnect:// link")
+	signerMsgs := flag.Bool("signer-messages", true, "let a connection that is not signed in deliver remote signer messages (NIP-46, kind 24133) to a signer that is signed in as a member and listens for them, so members can use this relay with a signer app such as Amber; with -relay-url the member page then names this relay first in its nostrconnect:// link")
 	flag.IntVar(&signerCfg.MaxBytes, "signer-max-bytes", signerCfg.MaxBytes, "largest remote signer message taken from a connection that is not signed in")
 	flag.IntVar(&signerCfg.PerIP, "signer-per-ip", signerCfg.PerIP, "remote signer messages one address (an IPv6 /64) may try to deliver in a minute without signing in")
 	flag.IntVar(&signerCfg.PerMember, "signer-per-member", signerCfg.PerMember, "bytes of remote signer messages an hour that connections not signed in may deliver to one member's signers, which the member pays for as a download")
@@ -108,7 +108,7 @@ func main() {
 		whiteFile   = flag.String("whitelist", "whitelist.txt", "hex pubkeys that are always members and never billed; the trust job never writes it; reloaded with the member file")
 		blackFile   = flag.String("blacklist", "blacklist.txt", "hex pubkeys that are never members and may not write, whatever they paid; reloaded with the member file")
 		sponsorPath = flag.String("sponsors", "sponsors.json", "who sponsors whom, from the trust job, reloaded with the member file")
-		poolsPath   = flag.String("pools", "pools.json", "what the trust job found for each payer's sponsor pool, which the pay page tells the payer (\"\": it says nothing)")
+		poolsPath   = flag.String("pools", "pools.json", "what the trust job found for each payer's sponsor pool, which the member page tells the payer (\"\": it says nothing)")
 		poolShare   = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
 		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool (with -sponsor-pool-life: of the pool share of each payment)")
 		poolLife    = flag.Duration("sponsor-pool-life", 0, "how long the pool share of a payment can be drawn on, counted from the payment, and one follow may draw -sponsor-max-draw of each such share; what is left of it then starts over or goes to the relay (-sponsor-pool-renews); it holds for the payments made while it is set, and each of them keeps the end it got then (0: no end)")
@@ -142,17 +142,18 @@ func main() {
 		maxMiningFee = flag.Int64("phoenixd-max-mining-fee", 0, "phoenixd's --max-mining-fee in sats (0: its default, 1% of the auto-liquidity)")
 		fullEvery    = flag.Duration("full-alert-every", time.Hour, "the admin hears at most this often that invoices are refused because the lightning node cannot receive")
 		invoices     = flag.String("invoices", "invoices.json", "open and recently paid invoices")
-		topup        = flag.Int64("topup-sats", 1000, "invoice amount in the NOTIFY invitation, and the pay page's suggestion")
+		topup        = flag.Int64("topup-sats", 1000, "invoice amount in the NOTIFY invitation")
+		topupUSD     = flag.Float64("topup-usd", 1, "the top-up the pages suggest, in dollars")
 		minSats      = flag.Int64("min-sats", 100, "smallest top-up")
 		maxSats      = flag.Int64("max-sats", 1_000_000, "largest top-up")
 		invExpiry    = flag.Duration("invoice-expiry", time.Hour, "invoice lifetime")
-		invRate      = flag.Int("invoices-per-minute", 30, "cap on invoices the pay page issues per minute")
+		invRate      = flag.Int("invoices-per-minute", 30, "cap on invoices the member page issues per minute")
 		inviteRate   = flag.Int("invite-invoices-per-minute", 10, "cap on invoices in NOTIFY invitations per minute (they go to any key that AUTHs); past it the invitation carries only the pay link")
 		relayIcon    = flag.String("icon", "", "URL of the relay's icon in NIP-11 and on its pages (empty: none)")
 		relayURL     = flag.String("relay-url", "", "wss URL clients connect to, shown on the home page, e.g. wss://relay.example (empty: the host of each request)")
 		contact      = flag.String("contact", "", "how to reach the operator, shown on the terms page and in NIP-11: an email address, an https URL or other text")
 		socialImage  = flag.String("social-image", "", "URL of a 1200x630 image for link previews of the pages (empty: the icon)")
-		publicURL    = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/pay")
+		publicURL    = flag.String("public-url", "", "https URL of this relay's web side, e.g. https://relay.example; sets -join-url to <url>/member")
 		payersPath   = flag.String("payers", "payers", "lmdb directory remembering which key pays for each stored event")
 		freeReads    = flag.Int("free-reads", 0, "members' reads in 7 days that make an old event free for its payer (0: as many as cover a week of its storage at -cost-stored and -cost-served; -1: never)")
 		prefsPath    = flag.String("notify-prefs", "notify.json", "how each member wants to be notified")
@@ -167,8 +168,8 @@ func main() {
 	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
 	estRelays := flag.String("estimate-relays", "wss://relay.primal.net,wss://nos.lol,wss://relay.damus.io", "public relays the pages' cost estimate reads a key's activity from, the first that answers; an aggregator first (\"\": no estimate is offered)")
 	estPerMinute := flag.Int("estimates-per-minute", 10, "cost estimates looked up per minute; each is some thirty queries to -estimate-relays. Answers are kept for six hours")
-	signerRelays := flag.String("signer-relays", "wss://relay.primal.net,wss://nos.lol", "public relays that carry remote signer messages (NIP-46, kind 24133) for anybody: the pay page names them in the nostrconnect:// link it makes for a signer app, after this relay if -signer-messages is on (\"\": no such link, only a signer's bunker:// address)")
-	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the pay page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
+	signerRelays := flag.String("signer-relays", "wss://relay.primal.net,wss://nos.lol", "public relays that carry remote signer messages (NIP-46, kind 24133) for anybody: the member page names them in the nostrconnect:// link it makes for a signer app, after this relay if -signer-messages is on (\"\": no such link, only a signer's bunker:// address)")
+	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the member page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
 	listPrivate := flag.Bool("list-relays-private", false, "for tests on one machine only: relays that somebody's relay list names may be at ws:// and at addresses of this machine and of private networks")
 	tellEvery := flag.Duration("tell-sponsored-every", 0, "tell a key that members sponsor, when it signs in, who sponsors it and how to add the relay: about each new sponsor and each top-up of a sponsor, and one message per key in this time at most, as a NIP-17 DM from the relay's key; not to keys that paid here or whose relay list names the relay; needs -relay-url and -list-relays (0: nobody is told)")
 	tellPerHour := flag.Int("tell-sponsored-per-hour", 60, "how many sponsored keys an hour are looked up for -tell-sponsored-every")
@@ -189,7 +190,7 @@ func main() {
 		log.Fatalf("-relay-url must start with wss:// or ws://")
 	}
 	if *publicURL != "" && cfg.JoinURL == "" {
-		cfg.JoinURL = strings.TrimSuffix(*publicURL, "/") + "/pay"
+		cfg.JoinURL = strings.TrimSuffix(*publicURL, "/") + "/member"
 	}
 	if *proxies != "" {
 		cfg.TrustedProxies = strings.Split(*proxies, ",")
@@ -215,7 +216,7 @@ func main() {
 	relay.UseEventstore(db, cfg.PageSize)
 
 	handler := http.Handler(relay)
-	var site *web.Server // the home and pay pages; nil without lightning
+	var site *web.Server // the home and member pages; nil without lightning
 	// funnelLine, when set, is the log line that counts how many get how
 	// far from a page or an invitation to using the relay.
 	var funnelLine func(ctx context.Context) string
@@ -436,7 +437,7 @@ func main() {
 				log.Fatalf("notify prefs: %v", err)
 			}
 			ledger.Warn = func(pk nostr.PubKey, state string, a billing.Account) {
-				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a))
+				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a, ledger.BTCUSD()))
 			}
 
 			var backend pay.Backend
@@ -481,7 +482,7 @@ func main() {
 					}
 					note := &sponsorNote{Relay: *relayName, Address: finder.Relay, Every: *tellEvery,
 						Home: "http" + strings.TrimPrefix(strings.TrimSuffix(nostr.NormalizeURL(*relayURL), "/"), "ws"),
-						Find: finder.Find, Tell: nt.Tell,
+						Find: finder.Find, Tell: nt.Tell, BTCUSD: ledger.BTCUSD,
 						Room: func(pk nostr.PubKey) int64 { _, room := ledger.SponsorsOf(pk); return room }}
 					teller = &notify.Teller{Path: *toldPath, Every: *tellEvery, PerHour: *tellPerHour,
 						Remind: *tellRemind, Reminders: *tellReminders,
@@ -540,7 +541,7 @@ func main() {
 						firstPayments.Add(1)
 					}
 					go func() { // the lookup takes seconds, and whoever settled the invoice does not wait for it
-						subject, text := *relayName+": payment received", fmt.Sprintf("%s received your payment of %d sats. Thank you.", *relayName, sats)
+						subject, text := *relayName+": payment received", receiptText(*relayName, sats, ledger.BTCUSD())
 						hint := false
 						if finder != nil {
 							ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -599,7 +600,7 @@ func main() {
 					return inv.Bolt11, err
 				}
 				site = &web.Server{Book: book, Ledger: ledger, Notifier: nt, BTCUSD: rate.USD, Name: *relayName,
-					Default: *topup, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL,
+					Default: *topup, DefaultUSD: *topupUSD, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL,
 					ClientIP: func(r *http.Request) string { return gate.AddrKey(g.ClientIP(r)) }}
 				if finder != nil {
 					site.Lists = &web.Lists{Finder: finder}
@@ -880,7 +881,7 @@ func main() {
 				if u = strings.TrimSpace(u); u == "" {
 					continue
 				}
-				// they end up in a link on the pay page
+				// they end up in a link on the member page
 				if p, err := url.Parse(u); err != nil || (p.Scheme != "wss" && p.Scheme != "ws") || p.Host == "" {
 					log.Fatalf("-signer-relays: %q is not a ws:// or wss:// address", u)
 				}
@@ -954,7 +955,7 @@ func selfSigned() tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-// linkRelays are the relays the pay page names in its nostrconnect:// link:
+// linkRelays are the relays the member page names in its nostrconnect:// link:
 // the public ones, and before them this relay if it carries members'
 // signer messages. Never this relay alone: it carries nothing for a visitor
 // who is no member yet, and the others do.

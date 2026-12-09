@@ -66,12 +66,12 @@ type entry struct {
 	// At is when the credit was saved. Invoices credited before this field
 	// existed have none.
 	At time.Time `json:"credited_at,omitzero"`
-	// Invite: made for a pay invitation, and never asked for on the pay page.
+	// Invite: made for a pay invitation, and never asked for on the member page.
 	Invite bool `json:"invite,omitempty"`
 }
 
 // Stats count, since the process started, the invoices handed out and the
-// payments credited, by where the invoice was asked for: [0] the pay page,
+// payments credited, by where the invoice was asked for: [0] the member page,
 // [1] a pay invitation.
 type Stats struct {
 	Asked, Paid, PaidSats [2]atomic.Int64
@@ -89,7 +89,7 @@ type Book struct {
 	MinSats int64
 	MaxSats int64
 	Expiry  time.Duration
-	// PerMinute caps the invoices the pay page gets per minute, and
+	// PerMinute caps the invoices the member page gets per minute, and
 	// InvitePerMinute those for NOTIFY invitations, which go to any key that
 	// AUTHs: separate budgets, so a flood of throwaway keys cannot take the
 	// invoices real payers ask for.
@@ -194,7 +194,7 @@ func (b *Book) compactLocked() error {
 	return billing.WriteAtomic(b.Path, buf.Bytes())
 }
 
-// Invoice returns an invoice for sats to credit pk, for the pay page. An
+// Invoice returns an invoice for sats to credit pk, for the member page. An
 // open invoice for the same key and amount with at least half its time left
 // is handed out again. A backend that is a Receiver is asked first whether
 // the payment would arrive; if not, the answer is ErrCapacity.
@@ -248,7 +248,7 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 	}
 	if open != nil {
 		b.mu.Lock()
-		// an invitation's invoice asked for again on the pay page is the
+		// an invitation's invoice asked for again on the member page is the
 		// page's from here on: that is where its payer went
 		if open.Invite && budget == 0 && !open.Credited {
 			open.Invite = false

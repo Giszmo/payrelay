@@ -19,7 +19,7 @@ type Funnel struct {
 	CopiedRelay, Added, AddRefused       atomic.Int64
 	// The note that tells a member's follows about its sponsor pool.
 	NoteShown, CopiedNote atomic.Int64
-	// A remote signer (NIP-46) was connected on the pay page.
+	// A remote signer (NIP-46) was connected on the member page.
 	SignerConnected atomic.Int64
 
 	mu    sync.Mutex

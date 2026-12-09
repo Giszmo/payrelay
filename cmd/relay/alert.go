@@ -94,11 +94,11 @@ func dmAdmin(sk nostr.SecretKey, admin nostr.PubKey, lookup, fallback []string, 
 	return true
 }
 
-// fullText tells the admin that the pay page turned someone away because
+// fullText tells the admin that the member page turned someone away because
 // the lightning node could not receive; more counts the invoices refused
 // since the last alert, which were not reported.
 func fullText(relay string, sats int64, why string, more int, every time.Duration) string {
-	s := fmt.Sprintf("%s made no invoice for %d sats: %s.\nThe pay page asks people to come back later, and pay invitations carry no invoice.", relay, sats, why)
+	s := fmt.Sprintf("%s made no invoice for %d sats: %s.\nThe member page asks people to come back later, and pay invitations carry no invoice.", relay, sats, why)
 	if more > 0 {
 		s += fmt.Sprintf(" %d more invoices were refused since the last alert.", more)
 	}
@@ -121,6 +121,15 @@ func addHint(relay, joinURL string) string {
 	return s
 }
 
+// receiptText thanks for a payment. It names the dollars the payment was
+// worth, as prices are in dollars, next to the sats that were paid.
+func receiptText(relay string, sats int64, btcUSD float64) string {
+	if btcUSD > 0 {
+		return fmt.Sprintf("%s received your payment of %s (%d sats). Thank you.", relay, web.Dollars(float64(sats)/1e8*btcUSD), sats)
+	}
+	return fmt.Sprintf("%s received your payment of %d sats. Thank you.", relay, sats)
+}
+
 func warnSubject(relay, state string) string {
 	if state == "out" {
 		return relay + ": your balance ran out"
@@ -128,12 +137,18 @@ func warnSubject(relay, state string) string {
 	return relay + ": your balance is running low"
 }
 
-func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Account) string {
+// warnText words a balance warning. The balance is said in dollars, as
+// prices are, at btcUSD; in sats while that is unknown.
+func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Account, btcUSD float64) string {
 	var s string
 	if state == "out" {
 		s = fmt.Sprintf("Your prepaid balance on %s ran out, so the relay now treats you as a guest: reading only, and only while it is not busy. If a member who follows you has room for you in their sponsor pool, you can publish on that for now.", relay)
 	} else {
-		s = fmt.Sprintf("Your prepaid balance on %s is %d sats, which lasts about %.0f more days at your use this week.", relay, a.Balance/1000, a.DaysLeft(time.Now()))
+		worth := fmt.Sprintf("%d sats", a.Balance/1000)
+		if usd := float64(a.Balance) / billing.MsatPerBTC * btcUSD; btcUSD > 0 {
+			worth = "worth " + web.Dollars(usd) + " at today's Bitcoin price"
+		}
+		s = fmt.Sprintf("Your prepaid balance on %s is %s, which lasts about %.0f more days at your use this week.", relay, worth, a.DaysLeft(time.Now()))
 	}
 	if joinURL != "" {
 		s += "\nTop up: " + joinURL + "?npub=" + nip19.EncodeNpub(pk)
@@ -158,7 +173,9 @@ const mostNames = 3
 // it is; roomMsat is what the key may still draw from all its sponsors;
 // every is the least time between two such messages to one key; stop says
 // whether an answer "stop" is read.
-func sponsoredText(relay, address, home string, what int, names []string, total int, roomMsat int64, every time.Duration, stop bool) (subject, text string) {
+// btcUSD is the BTC price the room is said in dollars at, as prices are; 0:
+// unknown, and it is said in sats.
+func sponsoredText(relay, address, home string, what int, names []string, total int, roomMsat int64, every time.Duration, stop bool, btcUSD float64) (subject, text string) {
 	names = names[:min(len(names), mostNames)]
 	total = max(total, len(names))
 	who, one := names[0], total == 1
@@ -188,7 +205,9 @@ func sponsoredText(relay, address, home string, what int, names []string, total 
 		}
 	}
 	text = fmt.Sprintf("%s %s your use of the %s Nostr relay.", who, verb, relay)
-	if sats := roomMsat / 1000; sats >= 1 {
+	if sats := roomMsat / 1000; sats >= 1 && btcUSD > 0 {
+		text += fmt.Sprintf(" You can publish on %s without paying, for up to %s of use.", relay, web.Money(float64(roomMsat)/billing.MsatPerBTC*btcUSD))
+	} else if sats >= 1 {
 		text += fmt.Sprintf(" You can publish on %s without paying, for up to %d sats of use.", relay, sats)
 	} else {
 		text += fmt.Sprintf(" You can publish on %s without paying.", relay)
@@ -282,8 +301,11 @@ type sponsorNote struct {
 	// Stop: answers to the relay's key are read, so the note may say that
 	// "stop" ends it.
 	Stop bool
-	Find func(ctx context.Context, pk nostr.PubKey) relaylist.Found
-	Room func(pk nostr.PubKey) int64 // millisats pk may still draw from its sponsors
+	// BTCUSD, when set, is the BTC price the note says in dollars at what
+	// the key may still draw.
+	BTCUSD func() float64
+	Find   func(ctx context.Context, pk nostr.PubKey) relaylist.Found
+	Room   func(pk nostr.PubKey) int64 // millisats pk may still draw from its sponsors
 	// Tell sends the note (notify.Notifier.Tell).
 	Tell func(ctx context.Context, pk nostr.PubKey, inbox []string, text string, ready func() error) (took, unsure int, err error)
 }
@@ -321,7 +343,11 @@ func (s *sponsorNote) send(n notify.Note, commit func() error) notify.Outcome {
 		// this message carries the relay's word
 		names = append(names, "nostr:"+nip19.EncodeNpub(sp))
 	}
-	_, text := sponsoredText(s.Relay, s.Address, s.Home, what, names, len(about), room, s.Every, s.Stop)
+	btc := 0.0
+	if s.BTCUSD != nil {
+		btc = s.BTCUSD()
+	}
+	_, text := sponsoredText(s.Relay, s.Address, s.Home, what, names, len(about), room, s.Every, s.Stop, btc)
 	var inbox []string
 	if f.List != nil {
 		inbox = relaylist.Reads(*f.List)

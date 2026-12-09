@@ -241,7 +241,7 @@ func TestCommitFailureLeavesItOpen(t *testing.T) {
 }
 
 // review fix: throwaway keys getting NOTIFY invoices used up the budget the
-// pay page draws on
+// member page draws on
 func TestInviteFloodDoesNotStarveThePayPage(t *testing.T) {
 	b, _, _ := newBook(t)
 	b.PerMinute, b.InvitePerMinute = 5, 3
@@ -250,11 +250,11 @@ func TestInviteFloodDoesNotStarveThePayPage(t *testing.T) {
 		b.InviteInvoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100)
 	}
 	if _, err := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100); err != nil {
-		t.Fatalf("pay page after an invite flood: %v", err)
+		t.Fatalf("member page after an invite flood: %v", err)
 	}
 }
 
-// The pay page asks when a credit was saved, to tell whether the trust job
+// The member page asks when a credit was saved, to tell whether the trust job
 // has seen the payer since. A restart must not forget it.
 func TestCreditRemembersWhoAndWhen(t *testing.T) {
 	b, f, _ := newBook(t)
@@ -287,7 +287,7 @@ func TestCreditRemembersWhoAndWhen(t *testing.T) {
 	}
 }
 
-// The stats say where a paid invoice was asked for: on the pay page or in a
+// The stats say where a paid invoice was asked for: on the member page or in a
 // pay invitation. An invitation's invoice that its key then asks for on the
 // page counts for the page.
 func TestStatsSayWhereAPaidInvoiceWasAskedFor(t *testing.T) {

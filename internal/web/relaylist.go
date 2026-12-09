@@ -14,7 +14,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/relaylist"
 )
 
-// Lists answers what the pay page asks about a key's relay list (kind
+// Lists answers what the member page asks about a key's relay list (kind
 // 10002): whether it names this relay, and, for a member without a client
 // at hand, publishing the list with this relay added. Each lookup asks a
 // handful of public relays on anybody's request, so answers are kept for a

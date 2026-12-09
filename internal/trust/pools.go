@@ -10,7 +10,7 @@ import (
 )
 
 // Pool is what the job found out about one payer's sponsor pool, for the
-// pay page to tell the payer: a follow list with secret keys in it, or none
+// member page to tell the payer: a follow list with secret keys in it, or none
 // at all, sponsors nobody, and nothing else would say so.
 type Pool struct {
 	List      bool `json:"list"`              // a follow list was found

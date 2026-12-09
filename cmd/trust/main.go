@@ -26,7 +26,7 @@ func main() {
 		relays     = flag.String("relays", "wss://purplepag.es,wss://relay.damus.io,wss://relay.primal.net,wss://nos.lol", "public relays to fetch follow lists from ('' to skip)")
 		allowPath  = flag.String("allow", "allow.txt", "member file to write")
 		sponsors   = flag.String("sponsors", "sponsors.json", "who sponsors whom, to write")
-		poolsPath  = flag.String("pools", "pools.json", "what was found for each payer's sponsor pool, to write: the pay page tells the payer ('' to skip)")
+		poolsPath  = flag.String("pools", "pools.json", "what was found for each payer's sponsor pool, to write: the member page tells the payer ('' to skip)")
 		listsPath  = flag.String("lists", "follow-lists.json", "follow lists kept between runs")
 		blackPath  = flag.String("blacklist", "blacklist.txt", "keys that neither sponsor nor get sponsored (the relay's blacklist, read only)")
 		every      = flag.Duration("every", 0, "run again after this long (0: once)")

@@ -16,6 +16,7 @@ import (
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/nip19"
 
+	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/notify"
 	"github.com/Giszmo/payrelay/internal/relaylist"
 )
@@ -62,7 +63,7 @@ func TestAdminDMToARelayThatWantsAuth(t *testing.T) {
 
 func TestSponsoredTextNamesSponsorsRoomAndTheStep(t *testing.T) {
 	week := 7 * 24 * time.Hour
-	subject, one := sponsoredText("Mammut", "wss://mammut.example/", "https://mammut.example", noteNew, []string{"nostr:npub1a"}, 1, 50_400, week, true)
+	subject, one := sponsoredText("Mammut", "wss://mammut.example/", "https://mammut.example", noteNew, []string{"nostr:npub1a"}, 1, 50_400, week, true, 0)
 	if subject != "Mammut: you are sponsored" {
 		t.Errorf("subject %q", subject)
 	}
@@ -88,14 +89,14 @@ func TestSponsoredTextNamesSponsorsRoomAndTheStep(t *testing.T) {
 		{noteReminder, 1, 1, "A still sponsors your use of the Mammut Nostr relay."},
 		{noteReminder, 3, 9, "A, B, C and 6 more members still sponsor your use of the Mammut Nostr relay."},
 	} {
-		_, text := sponsoredText("Mammut", "wss://mammut.example/", "", c.what, abc[:c.named], c.total, 999, 30*24*time.Hour, false)
+		_, text := sponsoredText("Mammut", "wss://mammut.example/", "", c.what, abc[:c.named], c.total, 999, 30*24*time.Hour, false, 0)
 		if !strings.HasPrefix(text, c.start+" You can publish on Mammut without paying.\n\n") || strings.Contains(text, "how it works") ||
 			!strings.HasSuffix(text, "Mammut writes to you about your sponsors at most once a month.") {
 			t.Errorf("kind %d, %d of %d sponsors named, less than a sat of room, no home, monthly, no stop:\n%s", c.what, c.named, c.total, text)
 		}
 	}
 	for every, often := range map[time.Duration]string{3 * 24 * time.Hour: "once in 3 days.", 90 * time.Minute: "once in 1h30m0s.", 6 * time.Second: "once in 6s.", 14 * 24 * time.Hour: "once in 14 days.", 36 * time.Hour: "once in 36 hours.", 31 * 24 * time.Hour: "once in 31 days."} {
-		if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, abc[:1], 1, 5000, every, false); !strings.HasSuffix(text, "at most "+often) {
+		if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, abc[:1], 1, 5000, every, false, 0); !strings.HasSuffix(text, "at most "+often) {
 			t.Errorf("every %s:\n%s", every, text)
 		}
 	}
@@ -283,4 +284,51 @@ func TestReportBrake(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	step(-time.Hour, 0, 0, false, "a clock set back asks again")
+}
+
+// A balance warning says the balance in dollars, as prices are; in sats only
+// while the BTC price is unknown.
+func TestWarnTextSaysDollars(t *testing.T) {
+	pk := nostr.GetPublicKey(nostr.Generate())
+	a := billing.Account{Balance: 250_000} // 250 sats: 15 cents at $60,000
+	got := warnText("Mammut", "https://mammut.example/member", pk, "low", a, 60_000)
+	for _, want := range []string{"Your prepaid balance on Mammut is worth $0.15 at today's Bitcoin price, which lasts about", "\nTop up: https://mammut.example/member?npub=npub1"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the warning lacks %q: %s", want, got)
+		}
+	}
+	if strings.Contains(got, "sats") {
+		t.Errorf("the warning says sats: %s", got)
+	}
+	if got := warnText("Mammut", "", pk, "low", a, 0); !strings.Contains(got, "is 250 sats, which lasts about") {
+		t.Errorf("without a BTC price: %s", got)
+	}
+	if got := warnText("Mammut", "", pk, "out", a, 60_000); !strings.Contains(got, "ran out") {
+		t.Errorf("out: %s", got)
+	}
+}
+
+func TestReceiptTextSaysDollarsAndSats(t *testing.T) {
+	if got := receiptText("Mammut", 1667, 60_000); got != "Mammut received your payment of $1.00 (1667 sats). Thank you." {
+		t.Error(got)
+	}
+	if got := receiptText("Mammut", 1000, 0); got != "Mammut received your payment of 1000 sats. Thank you." {
+		t.Error(got)
+	}
+}
+
+// The note to a sponsored key says in dollars what it may still draw, as
+// prices are in dollars; in sats only while the BTC price is unknown.
+func TestSponsoredTextSaysDollars(t *testing.T) {
+	_, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, []string{"nostr:npub1a"}, 1, 50_400, 7*24*time.Hour, true, 60_000)
+	if !strings.Contains(text, "You can publish on Mammut without paying, for up to 3 cents of use.") || strings.Contains(text, "sats") {
+		t.Error(text)
+	}
+	if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, []string{"nostr:npub1a"}, 1, 50_400, 7*24*time.Hour, true, 0); !strings.Contains(text, "for up to 50 sats of use.") {
+		t.Error(text)
+	}
+	// less than a sat is not worth a number in either unit
+	if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, []string{"nostr:npub1a"}, 1, 900, 7*24*time.Hour, true, 60_000); !strings.Contains(text, "You can publish on Mammut without paying.") {
+		t.Error(text)
+	}
 }

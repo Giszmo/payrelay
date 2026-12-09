@@ -268,9 +268,9 @@ func TestInvoiceWithoutCapacity(t *testing.T) {
 	if code, m := post("/api/invoice", `{"pubkey":"`+pk+`","sats":1000}`); code != http.StatusOK || m["bolt11"] == nil {
 		t.Fatalf("invoice with capacity back: %d %v", code, m)
 	}
-	// the pay page carries the notice it shows then
-	_, page := getPage(t, srv.URL+"/pay")
+	// the member page carries the notice it shows then
+	_, page := getPage(t, srv.URL+"/member")
 	if !strings.Contains(page, `id="full"`) || !strings.Contains(page, "Slow down there") || !strings.Contains(page, "j.code === 'capacity'") {
-		t.Errorf("the pay page lacks the capacity notice")
+		t.Errorf("the member page lacks the capacity notice")
 	}
 }

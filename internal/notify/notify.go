@@ -1,5 +1,5 @@
 // Package notify reaches members the way each one chose: nostr has no
-// reliable DM, so the relay asks (on its pay page) and keeps the answer.
+// reliable DM, so the relay asks (on its member page) and keeps the answer.
 // Methods: NIP-17 DM, NIP-04 DM, email, or none (the default).
 package notify
 
@@ -138,7 +138,7 @@ func (n *Notifier) Send(pk nostr.PubKey, subject, text string) {
 // Greet tells a new member text, once, and reports whether anything was
 // sent. A member that said how it wants to be notified hears it that way,
 // or not at all if it said "none". One that never said gets a NIP-17 DM: it
-// has not been to the pay page's settings (it may have paid an invitation
+// has not been to the member page's settings (it may have paid an invitation
 // inside its client), and the message is about the one step that makes its
 // payment useful, which nothing else would tell it.
 func (n *Notifier) Greet(pk nostr.PubKey, subject, text string) bool {

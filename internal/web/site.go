@@ -24,7 +24,7 @@ import (
 // search engine, a link preview and a browser without JavaScript all see
 // what the relay costs.
 
-//go:embed base.html home.html pay.html terms.html tiers.html
+//go:embed base.html home.html member.html terms.html tiers.html
 var pages embed.FS
 
 // Alfa Slab One, SIL Open Font License 1.1 (alfa-slab-one.OFL.txt): the
@@ -33,7 +33,7 @@ var pages embed.FS
 //go:embed alfa-slab-one.woff2
 var displayFont []byte
 
-// The pay page's remote signer (NIP-46), loaded only when a visitor asks to
+// The member page's remote signer (NIP-46), loaded only when a visitor asks to
 // connect one: nostr-tools and a QR code generator, bundled by
 // contrib/signer/build.sh; their licences are in signer.LICENSES.txt.
 //
@@ -47,7 +47,7 @@ var signerPath = func() string {
 	return "/assets/signer.js?v=" + hex.EncodeToString(sum[:6])
 }()
 
-var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num, "size": size, "pct": pct, "money": money}).ParseFS(pages, "*.html"))
+var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num, "size": size, "pct": pct, "money": money, "dollars": dollars}).ParseFS(pages, "*.html"))
 
 // Source is where the relay software lives; the pages link it.
 const Source = "https://github.com/Giszmo/payrelay"
@@ -79,7 +79,7 @@ type Site struct {
 	// address, an https URL or any other text. Empty: no contact section.
 	Contact string
 	// SignerRelays are public relays that carry remote signer messages
-	// (NIP-46, kind 24133) for anybody: the pay page names them in the
+	// (NIP-46, kind 24133) for anybody: the member page names them in the
 	// nostrconnect:// link it makes for a signer app. None: the page offers
 	// no such link, and a signer's bunker:// address still works, since it
 	// names its own relays.
@@ -99,20 +99,33 @@ type example struct {
 }
 
 // sheet is the price sheet: /api/prices as JSON, and the same numbers in
-// the pages. Prices are in sats at the current BTC price.
+// the pages. Prices are set in dollars, and those are what the pages show;
+// the same in sats at the current BTC price is there for whoever counts in
+// them.
 type sheet struct {
-	Relay   string    `json:"relay"`
-	BTCUSD  float64   `json:"btc_usd"`
-	MBMonth float64   `json:"sats_per_mb_month"`
-	GB      float64   `json:"sats_per_gb_served"`
-	CPUSec  float64   `json:"sats_per_cpu_sec"`
-	QueryMS float64   `json:"query_cpu_ms"`
-	ConnMS  float64   `json:"connection_cpu_ms"`
-	Default int64     `json:"default_topup_sats"`
-	Min     int64     `json:"min_sats"`
-	Max     int64     `json:"max_sats"`
-	Ex      []example `json:"examples"`
-	Email   bool      `json:"email"`
+	Relay   string  `json:"relay"`
+	BTCUSD  float64 `json:"btc_usd"`
+	USDMB   float64 `json:"usd_per_mb_month"`
+	USDGB   float64 `json:"usd_per_gb_served"`
+	USDHour float64 `json:"usd_per_cpu_hour"`
+	// MinUSD and MaxUSD are the smallest and largest top-up in dollars at
+	// the current BTC price, rounded to whole cents towards what is allowed;
+	// 0: unknown, or no limit.
+	MinUSD float64 `json:"min_usd"`
+	MaxUSD float64 `json:"max_usd"`
+	// DefaultUSD is the top-up the pages suggest and reckon their examples
+	// with, in dollars.
+	DefaultUSD float64   `json:"default_topup_usd"`
+	MBMonth    float64   `json:"sats_per_mb_month"`
+	GB         float64   `json:"sats_per_gb_served"`
+	CPUSec     float64   `json:"sats_per_cpu_sec"`
+	QueryMS    float64   `json:"query_cpu_ms"`
+	ConnMS     float64   `json:"connection_cpu_ms"`
+	Default    int64     `json:"default_topup_sats"`
+	Min        int64     `json:"min_sats"`
+	Max        int64     `json:"max_sats"`
+	Ex         []example `json:"examples"`
+	Email      bool      `json:"email"`
 	// Share of every payment goes to the payer's sponsor pool, not its
 	// balance; MaxDraw of the pool is the most one follow may draw.
 	Share   float64 `json:"sponsor_share"`
@@ -145,22 +158,43 @@ func (s *Server) sheet() sheet {
 	for _, pr := range billing.Profiles() {
 		ex = append(ex, example{pr.Name, float64(pr.StoredBytes) / 1e6, float64(pr.Usage.Served) / 1e6, pr.Usage.Queries, round(p.MonthSats(pr, btc), 1), round(p.MonthUSD(pr), 6)})
 	}
+	var minUSD, maxUSD float64
+	if btc > 0 {
+		minUSD = math.Ceil(float64(s.Book.MinSats)/1e8*btc*100-1e-9) / 100
+		maxUSD = math.Floor(float64(s.Book.MaxSats)/1e8*btc*100+1e-9) / 100 // 0: no maximum
+	}
+	topUSD := s.DefaultUSD
+	if topUSD <= 0 {
+		topUSD = 1
+	}
+	if btc > 0 {
+		topUSD = max(topUSD, minUSD)
+		if maxUSD > 0 {
+			topUSD = min(topUSD, maxUSD)
+		}
+	}
 	return sheet{
-		Relay:    s.Name,
-		BTCUSD:   btc,
-		MBMonth:  round(sats(p.StoredMBMonth), 4),
-		GB:       round(sats(p.ServedGB), 4),
-		CPUSec:   round(sats(p.CoreHour/3600), 6),
-		QueryMS:  float64(p.QueryCPU) / float64(time.Millisecond),
-		ConnMS:   float64(p.ConnCPU) / float64(time.Millisecond),
-		Default:  s.Default,
-		Min:      s.Book.MinSats,
-		Max:      s.Book.MaxSats,
-		Ex:       ex,
-		Email:    s.Email,
-		Share:    s.Ledger.Share,
-		MaxDraw:  s.Ledger.MaxDraw,
-		PoolLife: s.Ledger.PoolLife, PoolLifeS: int64(s.Ledger.PoolLife / time.Second),
+		Relay:      s.Name,
+		BTCUSD:     btc,
+		DefaultUSD: topUSD,
+		USDMB:      round(p.StoredMBMonth*p.Markup, 9),
+		USDGB:      round(p.ServedGB*p.Markup, 9),
+		USDHour:    round(p.CoreHour*p.Markup, 9),
+		MinUSD:     minUSD,
+		MaxUSD:     maxUSD,
+		MBMonth:    round(sats(p.StoredMBMonth), 4),
+		GB:         round(sats(p.ServedGB), 4),
+		CPUSec:     round(sats(p.CoreHour/3600), 6),
+		QueryMS:    float64(p.QueryCPU) / float64(time.Millisecond),
+		ConnMS:     float64(p.ConnCPU) / float64(time.Millisecond),
+		Default:    s.Default,
+		Min:        s.Book.MinSats,
+		Max:        s.Book.MaxSats,
+		Ex:         ex,
+		Email:      s.Email,
+		Share:      s.Ledger.Share,
+		MaxDraw:    s.Ledger.MaxDraw,
+		PoolLife:   s.Ledger.PoolLife, PoolLifeS: int64(s.Ledger.PoolLife / time.Second),
 		PoolRenews: s.Ledger.PoolLife > 0 && s.Ledger.PoolRenews, EvenSplit: s.Ledger.EvenSplit,
 		Estimate: s.Estimates != nil,
 	}
@@ -176,6 +210,13 @@ func money(usd float64) string {
 	}
 	return amount + " " + unit
 }
+
+// Money is money for what the relay writes elsewhere, like a message about
+// a balance.
+func Money(usd float64) string { return money(usd) }
+
+// Dollars is dollars for what the relay writes elsewhere, like a receipt.
+func Dollars(usd float64) string { return dollars(usd) }
 
 // moneyParts is money as number and unit; dollars have no unit. It counts
 // in whole millionths of a dollar, as the script does, so that both round
@@ -203,6 +244,20 @@ func moneyParts(usd float64) (amount, unit string) {
 		return amount, "cent"
 	}
 	return amount, "cents"
+}
+
+// dollars words an amount somebody holds or pays, like a balance or a
+// top-up: always in dollars and whole cents. The pages' script has the same
+// function.
+func dollars(usd float64) string {
+	if !(usd > 0) {
+		return "$0.00"
+	}
+	c := int64(math.Round(usd * 100))
+	if c == 0 {
+		return "less than $0.01"
+	}
+	return "$" + num(c/100, 0) + fmt.Sprintf(".%02d", c%100)
 }
 
 // pct prints a share as a percentage.
@@ -303,19 +358,20 @@ func few(sh sheet) int {
 
 // poolRule says how much one follow can draw, and poolEnd how long a pool
 // lasts: both depend on whether the pool share of a top-up has a life.
-func poolRule(v view, def float64) string {
+func poolRule(v view) string {
 	even, many := "", ""
 	if v.Few > 1 {
 		even = ", or an even share of it if you follow fewer than " + num(float64(v.Few), 0) + " people"
 		many = " if you follow " + num(float64(v.Few), 0) + " or more"
 	}
+	top, pool, most := dollars(v.TopUSD), dollars(v.PoolUSD), dollars(v.Sheet.MaxDraw*v.PoolUSD)
 	if v.PoolFor != "" && v.Sheet.PoolRenews {
-		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool in " + v.PoolFor + even + ". After a first " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and in the first " + v.PoolFor + " nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + " of them" + many + "."
+		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool in " + v.PoolFor + even + ". After a first " + top + " top-up, " + pool + " sponsors the people you follow and in the first " + v.PoolFor + " nobody can take more than " + most + " of it" + many + "."
 	}
 	if v.PoolFor != "" {
-		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool share of each top-up" + even + ". After a " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + " of them" + many + "."
+		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool share of each top-up" + even + ". After a " + top + " top-up, " + pool + " sponsors the people you follow and nobody can take more than " + most + " of it" + many + "."
 	}
-	return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of everything you have put into the pool" + even + ". After a single " + num(def, 0) + " sat top-up, " + num(v.Pool, 0) + " sats sponsor the people you follow and nobody can take more than " + num(v.Sheet.MaxDraw*v.Pool, 0) + many + "; further top-ups raise that limit."
+	return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of everything you have put into the pool" + even + ". After a single " + top + " top-up, " + pool + " sponsors the people you follow and nobody can take more than " + most + many + "; further top-ups raise that limit."
 }
 
 func poolEnd(v view) string {
@@ -333,7 +389,7 @@ type view struct {
 	Name      string
 	RelayURL  string // wss://…
 	HomeURL   string // https://… of the relay's host, no trailing slash
-	PayURL    string
+	MemberURL string // the member page: sign in, top up, account
 	TermsURL  string
 	Canonical string
 	Title     string
@@ -345,9 +401,9 @@ type view struct {
 	MedianUSD float64 // the same in dollars, as the pages say it: prices are set in dollars
 	// MedianAmount and MedianUnit are MedianUSD as the estimator's headline.
 	MedianAmount, MedianUnit string
-	Own                      float64 // sats of the suggested top-up that reach the balance
-	OwnUSD                   float64 // what they are worth at the current BTC price
-	Pool                     float64 // sats of it that go to the sponsor pool
+	TopUSD                   float64 // the suggested top-up, in dollars
+	OwnUSD                   float64 // what of it reaches the balance
+	PoolUSD                  float64 // what of it goes to the sponsor pool
 	Lasts                    string  // how long the suggested top-up's balance lasts that member
 	LaneFor                  string  // how long a stranger's reply is kept
 	PoolFor                  string  // how long the pool share of a top-up can be drawn on; "": without end
@@ -362,9 +418,13 @@ type view struct {
 	// the tiers page
 	Board   *board
 	NoIndex bool // search engines are asked to leave the page out
-	// ListCheck: the pay page can look a key's relay list up.
+	// ListCheck: the member page can look a key's relay list up.
 	ListCheck bool
-	// SignerJS is where the pay page loads its remote signer from. Set on
+	// QueriesPerCent is how many queries a cent pays for at most: what a
+	// CPU hour's price means for the smallest thing it is charged for. 0:
+	// unknown.
+	QueriesPerCent float64
+	// SignerJS is where the member page loads its remote signer from. Set on
 	// that page only: it also lets the page connect to relays elsewhere.
 	SignerJS string
 }
@@ -381,21 +441,21 @@ func (s *Server) view(r *http.Request) view {
 		home = scheme + "://" + r.Host
 	}
 	v := view{
-		Site:     s.Site,
-		Name:     s.Name,
-		RelayURL: "ws" + strings.TrimPrefix(home, "http"),
-		HomeURL:  home,
-		PayURL:   home + "/pay",
-		TermsURL: home + "/terms",
-		Card:     "summary",
-		Source:   Source,
-		Sheet:    s.sheet(),
-		LaneFor:  span(s.Site.LaneKeep.Hours() / 24),
+		Site:      s.Site,
+		Name:      s.Name,
+		RelayURL:  "ws" + strings.TrimPrefix(home, "http"),
+		HomeURL:   home,
+		MemberURL: home + "/member",
+		TermsURL:  home + "/terms",
+		Card:      "summary",
+		Source:    Source,
+		Sheet:     s.sheet(),
+		LaneFor:   span(s.Site.LaneKeep.Hours() / 24),
 
 		ListCheck: s.Lists != nil,
 	}
 	if s.PublicURL != "" {
-		v.PayURL = strings.TrimSuffix(s.PublicURL, "/") + "/pay"
+		v.MemberURL = strings.TrimSuffix(s.PublicURL, "/") + "/member"
 	}
 	if v.Image != "" {
 		v.Card = "summary_large_image"
@@ -414,14 +474,15 @@ func (s *Server) view(r *http.Request) view {
 	} else if _, err := mail.ParseAddress(c); err == nil && !strings.ContainsAny(c, " <") {
 		v.ContactURL = "mailto:" + c
 	}
-	v.Pool = float64(int64(v.Sheet.Share * float64(v.Sheet.Default)))
-	v.Own = float64(v.Sheet.Default) - v.Pool
+	v.TopUSD = v.Sheet.DefaultUSD
+	v.PoolUSD = v.Sheet.Share * v.TopUSD
+	v.OwnUSD = v.TopUSD - v.PoolUSD
 	if len(v.Sheet.Ex) > 0 {
 		v.Median, v.MedianUSD = v.Sheet.Ex[0].MonthSats, v.Sheet.Ex[0].MonthUSD
-		v.OwnUSD = v.Own / 1e8 * v.Sheet.BTCUSD
 		amount, unit := moneyParts(v.MedianUSD)
 		v.MedianAmount, v.MedianUnit = amount, strings.TrimSpace(unit+" a month")
-		if v.Median > 0 {
+		// the balance is held in sats, so this holds while the BTC price does
+		if v.MedianUSD > 0 {
 			v.Lasts = span(v.OwnUSD / v.MedianUSD * 30)
 		}
 	}
@@ -449,6 +510,9 @@ func (v view) faq() []qa {
 	if v.Sheet.Max > 0 {
 		amount = "any amount from " + num(v.Sheet.Min, 0) + " to " + num(v.Sheet.Max, 0) + " sats"
 	}
+	if v.Sheet.MinUSD > 0 { // in dollars, as everything is priced, once the BTC price is known
+		amount = "any amount from " + dollars(v.Sheet.MinUSD)
+	}
 	left := "you can't publish or delete"
 	if v.Strangers {
 		left = "you can still read, but you can't publish or delete"
@@ -460,20 +524,19 @@ func (v view) faq() []qa {
 	}
 	out := []qa{
 		{"Why pay for a Nostr relay?", "A free relay pays for its storage and traffic out of someone's pocket and keeps spam out with filters. On " + n + " everyone who writes is " + writers + ". Spam has no cheap way in, and the relay's income grows with its load."},
-		{"Is it a subscription?", "No. You prepay a balance in sats, and what you use is charged to it as you go. Top up whenever you like, with " + amount + "."},
-		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + ". If you picked a notification on the pay page, the relay messages you when your balance is running low and again when it is empty."},
-		{"Can I pay for someone else?", "Yes. The pay page takes any npub, so you can top up a friend as easily as yourself. The payment is the friend's then, split like any other."},
-		{"Why do the prices in sats change?", "The server is paid for in dollars, so prices are set in dollars and converted at the current Bitcoin price each time use is charged. When Bitcoin rises, the price in sats falls."},
+		{"Is it a subscription?", "No. You prepay a balance over Lightning, and what you use is charged to it as you go. Top up whenever you like, with " + amount + "."},
+		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + ". If you picked a notification on the member page, the relay messages you when your balance is running low and again when it is empty."},
+		{"Can I pay for someone else?", "Yes. The member page takes any npub, so you can top up a friend as easily as yourself. The payment is the friend's then, split like any other."},
+		{"Prices are in dollars. Why is my balance held in sats?", "The server is paid for in dollars, so prices are set in dollars and do not move with the Bitcoin price. A Lightning payment is in sats, and your balance is kept as the sats you paid: each charge takes the sats its dollar price is worth at that moment. When Bitcoin rises, the same balance lasts longer; when it falls, shorter."},
 	}
 	if sh := v.Sheet.Share; sh > 0 {
-		def := float64(v.Sheet.Default)
-		out = slices.Insert(out, 4, qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. " + poolRule(v, def) + " Follow lists are read again every few minutes, so a first top-up or a new follow takes that long to count. " + poolEnd(v)})
+		out = slices.Insert(out, 4, qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. " + poolRule(v) + " Follow lists are read again every few minutes, so a first top-up or a new follow takes that long to count. " + poolEnd(v)})
 	}
 	if v.FreeAge > 0 {
 		out = append(out, qa{"Do I pay forever for a note that many people read?", "No. Once an event is older than " + span(v.FreeAge.Hours()/24) + " and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."})
 	}
 	if v.PublicReads {
-		a := "Yes. On the pay page you can list kinds of your events for public reading and set the most this may cost you a day. Anyone can then read those events here without being a member, ahead of other visitors and also when the relay is too busy for them, and your balance is charged for it as if you had read them yourself."
+		a := "Yes. On the member page you can list kinds of your events for public reading and set the most this may cost you a day. Anyone can then read those events here without being a member, ahead of other visitors and also when the relay is too busy for them, and your balance is charged for it as if you had read them yourself."
 		if v.PublicShare > 0 && v.PublicShare < 1 {
 			a += " One address can use at most " + pct(v.PublicShare) + " of a day's budget, so a single reader cannot use it up."
 		}
@@ -501,9 +564,9 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	s.Funnel.saw(&s.Funnel.Home, s.addr(r))
 	v := s.view(r)
 	v.Canonical = v.HomeURL + "/"
-	v.Title = v.Name + ": a paid Nostr relay, billed by use in sats"
+	v.Title = v.Name + ": a paid Nostr relay, billed by use"
 	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning, and your balance is charged only for what you store, download and query."
-	if v.Median > 0 {
+	if v.MedianUSD > 0 {
 		v.Desc += fmt.Sprintf(" We estimate a typical member's use at about %s a month.", money(v.MedianUSD))
 	}
 	v.FAQ = v.faq()
@@ -531,11 +594,35 @@ func (s *Server) page(w http.ResponseWriter, r *http.Request) {
 		s.Funnel.PayInvited.Add(1)
 	}
 	v := s.view(r)
-	v.Canonical = v.PayURL
-	v.Title = "Top up your " + v.Name + " balance: prices in sats"
-	v.Desc = "Pay a Lightning invoice to join " + v.Name + " or to top up your balance. Current prices in sats for storage, downloads and queries on this Nostr relay."
+	v.Canonical = v.MemberURL
+	v.Title = "Your " + v.Name + " account: top up, balance and prices"
+	v.Desc = "Top up over Lightning to join " + v.Name + ", see your balance and set up your account. Prices in US dollars for storage, downloads and queries on this Nostr relay."
 	v.SignerJS = signerPath
-	s.render(w, "pay.html", v)
+	if q := v.Sheet.QueryMS / 1000 / 3600 * v.Sheet.USDHour; q > 0 {
+		n := 0.01 / q
+		step := math.Pow(10, math.Floor(math.Log10(n))-1) // two digits say enough
+		v.QueriesPerCent = math.Floor(n/step) * step
+	}
+	s.render(w, "member.html", v)
+}
+
+// oldPage is where the member page used to be: links in messages the relay
+// sent, in notes and in clients still lead there. The key a link carries
+// goes along; its #part does by itself.
+func (s *Server) oldPage(w http.ResponseWriter, r *http.Request) {
+	// Without a public URL the page is on the host that was asked: the
+	// redirect names no host, so that a request's Host header cannot pick one.
+	to := "/member"
+	if s.PublicURL != "" {
+		to = s.view(r).MemberURL
+	}
+	if q := r.URL.RawQuery; q != "" {
+		to += "?" + q
+	}
+	// permanent, but not kept for good: browsers hold on to a 301 without
+	// an end, also after the relay was put back to a version without /member
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	http.Redirect(w, r, to, http.StatusMovedPermanently)
 }
 
 func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
@@ -597,7 +684,7 @@ func (s *Server) font(w http.ResponseWriter, _ *http.Request) {
 }
 
 // robots keeps crawlers out of the API. It names the sitemap, which also
-// lets the sitemap list the pay page when that lives on a second host.
+// lets the sitemap list the member page when that lives on a second host.
 func (s *Server) robots(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
@@ -613,7 +700,7 @@ func (s *Server) sitemap(w http.ResponseWriter, r *http.Request) {
 		XMLName xml.Name `xml:"urlset"`
 		NS      string   `xml:"xmlns,attr"`
 		URLs    []loc    `xml:"url"`
-	}{NS: "http://www.sitemaps.org/schemas/sitemap/0.9", URLs: []loc{{v.HomeURL + "/"}, {v.PayURL}, {v.TermsURL}}}
+	}{NS: "http://www.sitemaps.org/schemas/sitemap/0.9", URLs: []loc{{v.HomeURL + "/"}, {v.MemberURL}, {v.TermsURL}}}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.Write([]byte(xml.Header))

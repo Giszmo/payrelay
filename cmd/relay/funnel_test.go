@@ -31,7 +31,7 @@ func TestAddHintNamesTheAddressAndThePage(t *testing.T) {
 	}
 }
 
-// The pay page's link for a signer app names this relay first when it
+// The member page's link for a signer app names this relay first when it
 // carries members' signer messages, and never this relay alone.
 func TestLinkRelays(t *testing.T) {
 	public := []string{"wss://a.example", "wss://b.example"}

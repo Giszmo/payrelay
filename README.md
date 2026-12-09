@@ -7,7 +7,8 @@ It runs as **Mammut** at [mammut.nostr.info](https://mammut.nostr.info)
 
 [![The Mammut home page](docs/img/home.png)](https://mammut.nostr.info)
 
-- **T1** members prepay a balance in sats and are billed for what they use.
+- **T1** members prepay a balance over Lightning and are billed for what they
+  use, at prices set in US dollars.
 - **T2** are the follows of paying members. Half of every payment goes to the
   payer's sponsor pool instead of its balance, and everyone the payer follows
   pays their use from that pool, each a tenth of it at most, or an even share
@@ -31,7 +32,7 @@ It runs as **Mammut** at [mammut.nostr.info](https://mammut.nostr.info)
   the lane took and refused, to judge by eye whether the rules keep spam
   out.
 - **Paid public reads.** A paying member can list kinds of its own events
-  and a daily budget on the pay page. Anyone may then read those events
+  and a daily budget on the member page. Anyone may then read those events
   without being a member, and the member's balance pays for it as if the
   member had read them itself: the connection, the filter, the store's time
   and the bytes. Such a reader needs no stranger slot, is not shed when the
@@ -73,9 +74,9 @@ It runs as **Mammut** at [mammut.nostr.info](https://mammut.nostr.info)
 - When members alone keep the relay at capacity, new signups close for 24 h
   and the admin is notified, so the operator can scale up.
 
-- Members prepay over lightning on the relay's `/pay` page or straight from
+- Members prepay over lightning on the relay's `/member` page or straight from
   the invitation, and pay for what they use: see [PRICING.md](PRICING.md).
-- **An estimate from a visitor's own npub.** The home and pay pages take
+- **An estimate from a visitor's own npub.** The home and member pages take
   an npub and say what its public activity would cost here
   (`/api/estimate/<npub>`): the events it published in the last 90 days,
   kept stored, and three times what the keys it follows publish and what
@@ -88,15 +89,25 @@ It runs as **Mammut** at [mammut.nostr.info](https://mammut.nostr.info)
   and nobody knows the sats price of next month; how long a top-up lasts
   is said for today's Bitcoin price. The API answers carry both
   (`month_usd` next to `month_sats`, with the `btc_usd` they hold at).
+- **The pages speak dollars.** The price list is in US dollars per MB a
+  month, per GB and per CPU hour, and does not move with the Bitcoin
+  price. A top-up is asked for in dollars (`POST /api/invoice` with `usd`;
+  `sats` still works) and its invoice is made for the sats that is worth
+  at that moment. The ledger counts in millisats: a member's balance and
+  pool are the sats that were paid, each charge takes the sats its dollar
+  price is worth when it is made, and the member page shows what the
+  balance is worth at today's Bitcoin price, with the sats in small print.
 - The relay serves its own website: a home page at `/` that explains the
-  tiers and shows the live prices in sats with an estimator, and the pay
-  page. Both are rendered on the server, so search engines and link
+  tiers and shows the prices with an estimator, and the member page at
+  `/member`: sign in, top up, the account and its settings. (`/pay`, where
+  that page used to be, redirects to it and keeps a link's `?npub=`.) Both
+  are rendered on the server, so search engines and link
   previews see the prices, and come with canonical URLs, Open Graph and
   FAQ markup, `/robots.txt` and `/sitemap.xml`.
 
-| [The pay page](https://mammut.nostr.info/pay) | [Who writes here, by tier](https://mammut.nostr.info/tiers) |
+| [The member page](https://mammut.nostr.info/member) | [Who writes here, by tier](https://mammut.nostr.info/tiers) |
 | --- | --- |
-| [![The pay page with prices and the estimate button](docs/img/pay.png)](https://mammut.nostr.info/pay) | [![The tiers page](docs/img/tiers.png)](https://mammut.nostr.info/tiers) |
+| [![The member page: balance, top-up and prices](docs/img/member.png)](https://mammut.nostr.info/member) | [![The tiers page](docs/img/tiers.png)](https://mammut.nostr.info/tiers) |
 
 ## Run it
 
@@ -112,10 +123,10 @@ echo "<64 hex chars>" > relay.sk   # the relay's own key: signs DMs to members a
 
 Put TLS in front (Caddy, nginx) and pass `-trusted-proxies <proxy IP>` so bans
 and limits see the client's address from `X-Forwarded-For`. The proxy must
-forward both the websocket and plain HTTP (`/`, `/pay`, `/terms`, `/tiers`,
+forward both the websocket and plain HTTP (`/`, `/member`, `/pay`, `/terms`, `/tiers`,
 `/tier1`, `/tier2`, `/api/...`, `/assets/...`, `/robots.txt`,
-`/sitemap.xml`) on the same host, and should compress responses. A second host that serves only the pay page needs
-`/pay`, `/api/...`, `/assets/...` and `/robots.txt`.
+`/sitemap.xml`) on the same host, and should compress responses. A second host that serves only the member page needs
+`/member`, `/pay`, `/api/...`, `/assets/...` and `/robots.txt`, and `-public-url` naming it.
 
 Try it without a node: `-lightning fake -btc-usd 60000` issues unpayable
 invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<hash>`.
@@ -127,18 +138,19 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | flag | default | |
 |---|---|---|
 | `-name` | `this relay` | display name in invitations, invoices and DMs |
-| `-public-url` | | `https://` base of the relay; the pay link is `<url>/pay`. Signed requests (NIP-98) must name this host or that of `-relay-url` |
-| `-relay-url` | the request's host | `wss://` URL clients connect to, shown on the home page and used for its canonical URL. Set it when the pay page lives on another host than the relay |
+| `-public-url` | | `https://` base of the relay's web side; the member page is `<url>/member`, which invitations, balance warnings and NIP-11 link. Signed requests (NIP-98) must name this host or that of `-relay-url` |
+| `-relay-url` | the request's host | `wss://` URL clients connect to, shown on the home page and used for its canonical URL. Set it when the member page lives on another host than the relay |
 | `-icon`, `-social-image` | | URLs of the relay's icon (NIP-11 and the pages) and of a 1200x630 image for link previews |
 | `-relay-key` | | file with the relay's hex secret key; signs member DMs and the admin alert |
 | `-admin-npub` | | gets a NIP-17 DM when members alone keep the relay at capacity, and when the lightning node cannot receive |
-| `-lightning` | `none` | `phoenixd`, `fake` or `none` (no invoices, no pay page) |
+| `-lightning` | `none` | `phoenixd`, `fake` or `none` (no invoices, no member page) |
 | `-phoenixd-url`, `-phoenixd-password-file` | `http://127.0.0.1:9740` | use phoenixd's `http-password-limited-access`: it can create invoices and look them up but not send |
 | `-phoenixd-auto-liquidity`, `-phoenixd-max-fee-credit`, `-phoenixd-max-mining-fee` | phoenixd's defaults | set them if phoenixd runs with other values than its defaults: the relay uses them to tell whether a payment can be received |
 | `-full-alert-every` | 1h | how often the admin is told at most that invoices are being refused |
 | `-tier-views` | true | serve the read-only `/tier1` and `/tier2` addresses |
-| `-topup-sats`, `-min-sats`, `-max-sats` | 1000, 100, 1000000 | the invitation's invoice amount and the pay page's bounds |
-| `-invoices-per-minute`, `-invite-invoices-per-minute` | 30, 10 | separate caps for the pay page and for NOTIFY invitations, which any key can trigger |
+| `-topup-sats`, `-min-sats`, `-max-sats` | 1000, 100, 1000000 | the invitation's invoice amount and the bounds of a top-up, which the pages say in dollars at the current BTC price |
+| `-topup-usd` | 1 | the top-up the pages suggest and reckon their examples with, in dollars |
+| `-invoices-per-minute`, `-invite-invoices-per-minute` | 30, 10 | separate caps for the member page and for NOTIFY invitations, which any key can trigger |
 | `-cost-*`, `-markup` | Hetzner costs, 50 | prices, see PRICING.md |
 | `-btc-usd` / `-price-feed` | mempool.space | fixed BTC price, or a feed answering `{"USD": price}` every 10 min |
 | `-low-days` | 7 | warn members whose balance lasts less than this at last week's use |
@@ -148,8 +160,8 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-lane-chars`, `-lane-mentions` | 280, 2 | the shape of a stranger note |
 | `-lane-per-key`, `-lane-per-member`, `-lane-per-ip`, `-lane-total` | 5, 20, 20, 500 | stranger notes per 24 h |
 | `-lane-keep` | 24h | when stranger notes of authors still not members are deleted |
-| `-signer-messages` | true | a connection that is not signed in may deliver remote signer messages (NIP-46, kind 24133) to a signer that is signed in as a member and listens for them: see Clients. With `-relay-url`, and unless `-signer-relays` is empty, the pay page names this relay first in its `nostrconnect://` link, before `-signer-relays` |
-| `-signer-relays` | relay.primal.net, nos.lol | public relays that carry remote signer messages for anybody, named in the pay page's `nostrconnect://` link; `""` offers no link, only the field for a signer's `bunker://` address |
+| `-signer-messages` | true | a connection that is not signed in may deliver remote signer messages (NIP-46, kind 24133) to a signer that is signed in as a member and listens for them: see Clients. With `-relay-url`, and unless `-signer-relays` is empty, the member page names this relay first in its `nostrconnect://` link, before `-signer-relays` |
+| `-signer-relays` | relay.primal.net, nos.lol | public relays that carry remote signer messages for anybody, named in the member page's `nostrconnect://` link; `""` offers no link, only the field for a signer's `bunker://` address |
 | `-signer-max-bytes`, `-signer-per-ip`, `-signer-per-member`, `-signer-ip-share` | 64000, 60, 512000, 0.25 | the largest such message; how many one address (an IPv6 /64) may try to deliver in a minute, carried or not; how many bytes of them an hour go to one member's signers, which the member pays for as a download; and the share of that hour one address may use |
 | `-t1-message-size` | 32000000 | largest message from a T1 after AUTH (go-nostr clients read at most 33 MB) |
 | `-member-backlog` | 256 | messages of one member key handled at once, over all its connections, and 16 MB of them at most. Past that the key's connections are not read from until some are done: an upload faster than the store is held to the store's pace by TCP instead of waiting in memory. Nothing is refused; `0` removes the bound |
@@ -159,7 +171,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-public-reads` | `public-reads.json` | members' settings for paid public reads and what was spent of each day's budget; `""` turns them off |
 | `-public-ip-share`, `-public-max-day-sats` | 0.05, 100000 | the share of a member's daily budget one address may use, and the largest budget a member may set |
 | `-public-queries`, `-public-conns`, `-public-conns-per-ip`, `-public-idle` | a quarter of the cores, 2000, 20, 10m | paid queries running at once; connections that read on members' budgets without a stranger slot, in all and per address; how long one keeps its place without a paid read |
-| `-estimate-relays`, `-estimates-per-minute` | relay.primal.net, nos.lol, relay.damus.io; 10 | public relays the "estimate" on the home and pay pages reads a key's last 90 days from (the first that answers, so an aggregator first), and how many fresh lookups a minute; `""` offers no estimate |
+| `-estimate-relays`, `-estimates-per-minute` | relay.primal.net, nos.lol, relay.damus.io; 10 | public relays the "estimate" on the home and member pages reads a key's last 90 days from (the first that answers, so an aggregator first), and how many fresh lookups a minute; `""` offers no estimate |
 | `-member-ips`, `-member-ips-keep` | off, 10m | file of the addresses members are signed in from, for the firewall: see Operations |
 | `-trusted-proxies` | | the edge proxy's IPs |
 
@@ -207,7 +219,7 @@ State lives in the working directory (paths are flags):
 | `lane.json` | relay | stranger notes of the last day (`-lane-keep`): who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
 | `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | who sponsors whom, and the T1/T2 member file a relay without billing goes by; the relay reloads them every minute and on SIGHUP. The home page tells members that a first top-up or a new follow counts within a few minutes, so run the trust job every 2 minutes: with the relay's reload that is 3 to 4 minutes at worst |
 | `public-reads.json` | relay | which kinds each member lets anyone read at its cost, its daily budget, and what was spent today and ever. Saved every flush. What each address used of a day is kept in memory only, so a restart gives every address its share again, but not the day its budget |
-| `pools.json` | trust job | what it found for each payer's sponsor pool: whether there is a follow list, how many keys it sponsors and how many entries are no public key. The pay page says so after a payment and in the account, so a list that sponsors nobody does not go unnoticed |
+| `pools.json` | trust job | what it found for each payer's sponsor pool: whether there is a follow list, how many keys it sponsors and how many entries are no public key. The member page says so after a payment and in the account, so a list that sponsors nobody does not go unnoticed |
 
 - **Upgrading a ledger from before sponsor pools**: old accounts load with
   their whole balance and no pool, so they sponsor nobody until their next
@@ -246,7 +258,7 @@ State lives in the working directory (paths are flags):
   when phoenixd would refuse the payment: its peer not connected, the fee credit
   full with a payment too small to buy liquidity, or a mining fee above
   `--max-mining-fee`. The same goes for a node that does not answer. The
-  pay page then says "Slow down there, we are increasing our capacity.
+  member page then says "Slow down there, we are increasing our capacity.
   Please come back later.", pay invitations carry only the link, and the
   admin gets a DM with the reason and the node's state, at most every
   `-full-alert-every`. The log line is `pay: no invoice for`. To check
@@ -254,7 +266,7 @@ State lives in the working directory (paths are flags):
   message and logs which relays took it. A funding
   operation in progress also makes phoenixd refuse payments, for seconds;
   the relay cannot see that.
-- **Members are notified** the way they chose on the pay page: NIP-17 or
+- **Members are notified** the way they chose on the member page: NIP-17 or
   NIP-04 DM (sent to their DM or inbox relays and stored on this relay too),
   email, or not at all (the default). Nostr has no reliable DM, so the relay
   asks instead of guessing. Messages: payment received, balance low, balance
@@ -342,7 +354,7 @@ Layout:
 | `internal/capacity` | capacity detector |
 | `internal/pay` | invoices and crediting (phoenixd, fake) |
 | `internal/notify` | member notification preferences, DMs and email |
-| `internal/web` | home page, `/pay` page and its API, robots.txt, sitemap |
+| `internal/web` | home page, `/member` page and its API, robots.txt, sitemap |
 | `cmd/usage` | measures what a relay's members store and pull (pricing calibration) |
 | `third_party/nostr` | vendored fiatjaf.com/nostr with two small khatru patches (refusing an AUTH, OnAuth before OK) |
 

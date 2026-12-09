@@ -313,7 +313,7 @@ func TestFunnelCountsViewsAndWhatVisitorsDid(t *testing.T) {
 		method, path, addr string
 		want               int
 	}{
-		{"GET", "/", "a", 200}, {"GET", "/", "b", 200}, {"GET", "/pay", "a", 200}, {"GET", "/pay?npub=npub1x", "c", 200},
+		{"GET", "/", "a", 200}, {"GET", "/", "b", 200}, {"GET", "/member", "a", 200}, {"GET", "/member?npub=npub1x", "c", 200},
 		{"GET", "/terms", "a", 200},
 		{"POST", "/api/did/copied-relay", "a", 204}, {"POST", "/api/did/copied-relay", "b", 204},
 		{"POST", "/api/did/copied-note", "a", 204}, {"POST", "/api/did/note-shown", "a", 204},
@@ -339,7 +339,7 @@ func TestFunnelCountsViewsAndWhatVisitorsDid(t *testing.T) {
 
 func TestPayPageOffersTheListCheckOnlyWhenItCanLookUp(t *testing.T) {
 	page := func(srv *httptest.Server) string {
-		resp, err := http.Get(srv.URL + "/pay")
+		resp, err := http.Get(srv.URL + "/member")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -352,7 +352,7 @@ func TestPayPageOffersTheListCheckOnlyWhenItCanLookUp(t *testing.T) {
 	without, _, _ := newServer(t)
 	for _, want := range []string{`id="add"`, `id="copyRelay"`, `id="listBtn"`, `id="hereBtn"`, `id="tell"`} {
 		if !strings.Contains(page(with), want) {
-			t.Errorf("the pay page lacks %s", want)
+			t.Errorf("the member page lacks %s", want)
 		}
 	}
 	p := page(without)

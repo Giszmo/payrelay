@@ -88,14 +88,14 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
       <li><a href="#join">Join</a></li>
       <li><a href="#questions">Questions</a></li>
     </ul>
-    <a class="btn small" href="{{.PayURL}}">Top up</a>
+    <a class="btn small" href="{{.MemberURL}}">Top up</a>
   </nav>
   <div class="wrap hero-grid">
     <div>
       <h1>The Nostr relay you pay for by use</h1>
-      <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance in sats over Lightning, and it is charged for what you store, download and query.{{if .Median}} We estimate a typical member's use at about {{money .MedianUSD}} a month.{{end}}{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} sponsors the people you follow, so they can publish here too.{{end}}</p>
+      <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance over Lightning, and it is charged for what you store, download and query.{{if .MedianUSD}} We estimate a typical member's use at about {{money .MedianUSD}} a month.{{end}}{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} sponsors the people you follow, so they can publish here too.{{end}}</p>
       <div class="addr"><code id="relay">{{.RelayURL}}</code><button type="button" id="copy">Copy address</button></div>
-      <p class="actions"><a class="btn" href="{{.PayURL}}">Become a member</a> <span>From {{num .Sheet.Min 0}} sats. No subscription.</span></p>
+      <p class="actions"><a class="btn" href="{{.MemberURL}}">Become a member</a> <span>From {{if .Sheet.MinUSD}}{{dollars .Sheet.MinUSD}}{{else}}{{num .Sheet.Min 0}} sats{{end}}. No subscription.</span></p>
     </div>
     {{if .Icon}}<img class="badge" src="{{.Icon}}" width="512" height="512" alt="{{.Name}} logo" fetchpriority="high">{{end}}
   </div>
@@ -127,13 +127,12 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
 
 <section id="prices" class="wrap sec">
   <h2>What it costs</h2>
-  <p class="intro">Prices follow what the server costs to run. They are set in US dollars and converted to sats at the current Bitcoin price. Your balance is charged for three things: the events you keep stored, the data you download, and the work your queries take.</p>
-  {{if .Sheet.BTCUSD}}
+  <p class="intro">Prices follow what the server costs to run and are set in US dollars. Your balance is charged for three things: the events you keep stored, the data you download, and the work your queries take.</p>
   <div class="cost">
     <div class="est">
       <h3>Estimate your month</h3>
       <p class="est-out"><output id="estCost">{{.MedianAmount}}</output><small id="estUnit">{{.MedianUnit}}</small></p>
-      <p class="est-sub" id="estSub">{{if .Lasts}}A top-up of {{num .Sheet.Default 0}} sats puts {{num .Own 0}} on your balance. At today's Bitcoin price that is {{money .OwnUSD}} and lasts about {{.Lasts}}.{{end}}</p>
+      <p class="est-sub" id="estSub">{{if .Lasts}}A top-up of {{dollars .TopUSD}} puts {{dollars .OwnUSD}} on your balance. At today's Bitcoin price that lasts about {{.Lasts}}.{{end}}</p>
       <div id="estControls" hidden>
         <label for="st">Stored <output id="stOut"></output></label>
         <input type="range" id="st" min="0" max="100" step="0.1">
@@ -150,10 +149,10 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
     </div>
     <div class="sheets">
       <table>
-        <caption>Prices right now, at ${{num .Sheet.BTCUSD 0}} per bitcoin</caption>
-        <tr><th scope="row">Storage, per MB per month</th><td>{{num .Sheet.MBMonth 2}} sats</td></tr>
-        <tr><th scope="row">Download, per GB</th><td>{{num .Sheet.GB 1}} sats</td></tr>
-        <tr><th scope="row">Query and connection work, per CPU second</th><td>{{num .Sheet.CPUSec 3}} sats</td></tr>
+        <caption>Prices, in US dollars</caption>
+        <tr><th scope="row">Storage, per MB a month</th><td>{{money .Sheet.USDMB}}</td></tr>
+        <tr><th scope="row">Download, per GB</th><td>{{money .Sheet.USDGB}}</td></tr>
+        <tr><th scope="row">Query and connection work, per CPU hour</th><td>{{money .Sheet.USDHour}}</td></tr>
       </table>
       <table>
         <caption>Estimated month for active members of another paid relay. We measured what they store; downloads and query work are estimates.</caption>
@@ -163,17 +162,16 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
       </table>
     </div>
   </div>
-  {{else}}<p class="intro">Prices in sats appear here as soon as the relay knows the Bitcoin price. Reload in a minute.</p>{{end}}
 </section>
 
 <section id="join" class="wrap sec">
   <h2>Join in three steps</h2>
   <ol class="steps">
     <li><h3>Add the relay</h3><p>Put <code>{{.RelayURL}}</code> into the relay list of your Nostr client.</p></li>
-    <li><h3>Top up</h3><p>Pay a Lightning invoice for any amount from {{num .Sheet.Min 0}} sats. {{if .Sheet.Share}}{{pct .Sheet.Share}} of it sponsors the people you follow; the rest is your balance, there as soon as the payment arrives.{{else}}Your balance is there as soon as the payment arrives.{{end}}</p></li>
+    <li><h3>Top up</h3><p>Pay a Lightning invoice for any amount from {{if .Sheet.MinUSD}}{{dollars .Sheet.MinUSD}}{{else}}{{num .Sheet.Min 0}} sats{{end}}. {{if .Sheet.Share}}{{pct .Sheet.Share}} of it sponsors the people you follow; the rest is your balance, there as soon as the payment arrives.{{else}}Your balance is there as soon as the payment arrives.{{end}}</p></li>
     <li><h3>Publish</h3><p>Your client signs in when the relay asks for it (NIP-42). Amethyst shows the invoice in the app if you connect without a balance.</p></li>
   </ol>
-  <p class="join"><a class="btn" href="{{.PayURL}}">Become a member</a></p>
+  <p class="join"><a class="btn" href="{{.MemberURL}}">Become a member</a></p>
 </section>
 
 <section id="questions" class="wrap sec">
@@ -199,11 +197,11 @@ $('copy').onclick = async () => {
   setTimeout(() => { $('copy').textContent = 'Copy address'; }, 2000);
 };
 
-if (P.btc_usd && $('estControls')) {
+if ($('estControls')) {
   // Query and connection work is not something a person knows about their
   // own use, so it follows the download volume along the measured members.
   const pts = [[0, 0]].concat(P.examples.map(e =>
-    [e.served_mb, Math.max(0, e.month_usd / P.btc_usd * 1e8 - e.stored_mb * P.sats_per_mb_month - e.served_mb / 1000 * P.sats_per_gb_served)]));
+    [e.served_mb, Math.max(0, e.month_usd - e.stored_mb * P.usd_per_mb_month - e.served_mb / 1000 * P.usd_per_gb_served)]));
   const work = (dl) => {
     for (let i = 1; i < pts.length; i++) {
       const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
@@ -214,21 +212,22 @@ if (P.btc_usd && $('estControls')) {
   const unit = (v, one, many) => fmt(v) === '1' ? '1 ' + one : fmt(v) + ' ' + many;
   const span = (days) => days >= 730 ? unit(days / 365, 'year', 'years') : days >= 60 ? unit(days / 30, 'month', 'months')
     : days >= 2 ? unit(days, 'day', 'days') : unit(days * 24, 'hour', 'hours');
-  const own = P.default_topup_sats - Math.floor(P.default_topup_sats * P.sponsor_share);
+  const own = P.default_topup_usd * (1 - P.sponsor_share); // of the suggested top-up, what reaches the balance
   // exact: what an estimate found, where the sliders' steps are too coarse
   // for it, and its month as the lines below the sliders add it up
   const show = (exact) => {
     const st = exact ? exact.st : +$('st').value, dl = exact ? exact.dl : +$('dl').value;
-    const sats = st * P.sats_per_mb_month + dl / 1000 * P.sats_per_gb_served + work(dl);
+    // everything in dollars, as prices are set
+    const usd = exact ? exact.usd : st * P.usd_per_mb_month + dl / 1000 * P.usd_per_gb_served + work(dl);
     $('stOut').textContent = fmt(st, st < 1 ? 2 : 1) + ' MB';
     $('dlOut').textContent = fmt(dl, dl < 10 ? 1 : 0) + ' MB';
-    // the month is said in dollars, as prices are set; the balance is held
-    // in sats, so how long it lasts holds at the BTC price of today only
-    const [amount, per] = moneyParts(exact ? exact.usd : sats / 1e8 * P.btc_usd, fmt);
+    // the balance is held in sats, so how long it lasts holds at the BTC
+    // price of today only
+    const [amount, per] = moneyParts(usd, fmt);
     $('estCost').textContent = amount;
     $('estUnit').textContent = (per + ' a month').trim();
-    $('estSub').textContent = sats >= 0.05
-      ? `A top-up of ${fmt(P.default_topup_sats)} sats puts ${fmt(own)} on your balance. At today's Bitcoin price that is ${money(own / 1e8 * P.btc_usd, fmt)} and lasts about ${span(estimateDays(own, sats, exact ? exact.growth : 0))}${exact && exact.growth > 0 ? ' if you keep publishing like this' : ''}.`
+    $('estSub').textContent = usd >= 0.00005
+      ? `A top-up of ${dollars(P.default_topup_usd)} puts ${dollars(own)} on your balance. At today's Bitcoin price that lasts about ${span(estimateDays(own, usd, exact ? exact.growth : 0))}${exact && exact.growth > 0 ? ' if you keep publishing like this' : ''}.`
       : 'Next to nothing.';
     document.querySelectorAll('.presets button').forEach(b => {
       const e = P.examples[b.dataset.i];
@@ -262,7 +261,7 @@ if (P.btc_usd && $('estControls')) {
           if (v > +$(id).max) $(id).max = Math.ceil(v);
           $(id).value = v;
         }
-        show({ st: e.stored_mb, dl: e.download_mb_month, growth: e.growth_sats_month, usd: e.month_usd });
+        show({ st: e.stored_mb, dl: e.download_mb_month, growth: e.growth_usd_month, usd: e.month_usd });
         say(estimateLines(e, fmt));
       } catch { say(['The estimate could not be fetched. Try again in a moment.'], true); }
       finally { $('estGo').disabled = false; }

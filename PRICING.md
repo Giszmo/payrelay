@@ -1,8 +1,11 @@
 # Pricing
 
 Members pay for what they use, priced at what it costs to provide times one
-markup. Prices are kept in USD, because the costs are, and converted to sats
-at the current BTC price whenever use is debited (every minute).
+markup. Prices are kept in USD, because the costs are, and the pages show
+them in USD: with the defaults 1 cent per MB a month, 5.5 cents per GB and
+$1.60 per CPU hour. A balance is held as the sats that were paid, so use is
+converted to sats at the current BTC price whenever it is debited (every
+minute).
 
 ```
 price = markup x ( stored MB x months x cost-stored
@@ -24,9 +27,9 @@ CPU   = measured store time of each query
   they do not count. When reads drop below, the payer pays again.
 - **Traffic** counts every event sent: query results and live events.
 - **Public reads** are a member's own choice: for the kinds it lists on the
-  pay page, the connections, filters, store time and bytes of anyone
+  member page, the connections, filters, store time and bytes of anyone
   reading its events are charged to it at the same prices, up to the daily
-  budget it set. At the default costs a sat pays for about 4,000 filters
+  budget it set. At the default costs one cent pays for about 69,000 filters
   that each return one event of 1 kB. They count as reads of the member's
   old events too, toward making those free to keep.
 - **Queries** cost the time the store spent on them, excluding the time spent

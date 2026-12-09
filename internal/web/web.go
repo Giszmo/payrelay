@@ -1,5 +1,5 @@
 // Package web serves the relay's pages and their JSON API next to the relay:
-// the home page, the pay page, prices, invoices for any key (anyone may top
+// the home page, the member page, prices, invoices for any key (anyone may top
 // up anyone), and, with NIP-98, a member's own account and how it wants to
 // be notified.
 package web
@@ -35,9 +35,11 @@ type Server struct {
 	Notifier *notify.Notifier
 	BTCUSD   func() float64
 	Name     string
-	Default  int64     // suggested top-up, sats
-	Fake     *pay.Fake // set only with the fake backend: enables /api/fake/settle
-	Email    bool      // email notifications are offered
+	Default  int64 // the invoice of a pay invitation, sats
+	// DefaultUSD is the top-up the pages suggest, in dollars; 0: one dollar.
+	DefaultUSD float64
+	Fake       *pay.Fake // set only with the fake backend: enables /api/fake/settle
+	Email      bool      // email notifications are offered
 	// PublicURL, when set, limits the hosts NIP-98 tokens may name to its
 	// own and that of Site.RelayURL, so a token made for another service
 	// cannot be replayed here.
@@ -66,7 +68,7 @@ type Server struct {
 
 // auth checks a NIP-98 header and accepts each signed event once.
 func (s *Server) auth(r *http.Request, body []byte) (nostr.PubKey, error) {
-	// the pay page is also served on the relay's own host, where the browser
+	// the member page is also served on the relay's own host, where the browser
 	// signs for that host
 	pk, id, err := nip98(r, body, s.PublicURL, s.Site.RelayURL)
 	if err != nil {
@@ -113,7 +115,8 @@ const FullText = "Slow down there, we are increasing our capacity. Please come b
 
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", s.home)
-	mux.HandleFunc("GET /pay", s.page)
+	mux.HandleFunc("GET /member", s.page)
+	mux.HandleFunc("GET /pay", s.oldPage)
 	mux.HandleFunc("GET /terms", s.terms)
 	if s.Tiers != nil {
 		mux.HandleFunc("GET /tiers", s.tiers)
@@ -197,13 +200,37 @@ func round(v float64, digits int) float64 {
 func (s *Server) prices(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.sheet()) }
 
 func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
+	// usd: an amount in dollars, which the invoice is made for at the BTC
+	// price of now. The member page asks that way, as prices are in dollars.
 	var req struct {
-		Pubkey string `json:"pubkey"`
-		Sats   int64  `json:"sats"`
+		Pubkey string   `json:"pubkey"`
+		Sats   int64    `json:"sats"`
+		USD    *float64 `json:"usd"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
-		fail(w, http.StatusBadRequest, errors.New("expected {pubkey, sats}"))
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || (req.USD != nil && math.IsNaN(*req.USD)) {
+		fail(w, http.StatusBadRequest, errors.New("expected {pubkey, usd} or {pubkey, sats}"))
 		return
+	}
+	btc := s.BTCUSD()
+	if req.Sats == 0 && req.USD != nil {
+		if btc <= 0 {
+			fail(w, http.StatusServiceUnavailable, errors.New("the relay does not know the Bitcoin price right now, so it cannot make an invoice for a dollar amount; try again in a minute"))
+			return
+		}
+		// The limits are in sats, and said in whole cents: an amount is
+		// in range when the sats it is worth are, so that a page made at
+		// a slightly different BTC price does not offer what is refused.
+		sats := math.Round(*req.USD / btc * 1e8)
+		if lo, hi := float64(s.Book.MinSats), float64(s.Book.MaxSats); !(sats >= lo) || (hi > 0 && sats > hi) {
+			sh := s.sheet()
+			msg := "a top-up is from " + dollars(sh.MinUSD)
+			if sh.MaxUSD > 0 {
+				msg += " to " + dollars(sh.MaxUSD)
+			}
+			fail(w, http.StatusBadRequest, errors.New(msg))
+			return
+		}
+		req.Sats = int64(sats)
 	}
 	pk, err := parseKey(req.Pubkey)
 	if err != nil {
@@ -232,7 +259,9 @@ func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, struct {
 			pay.Invoice
 			QR string `json:"qr"`
-		}{inv, "/api/invoice/" + inv.Hash + "/qr.png?k=" + qrKey(inv.Bolt11)})
+			// what the invoice is worth at the BTC price it was made at; 0: unknown
+			USD float64 `json:"usd"`
+		}{inv, "/api/invoice/" + inv.Hash + "/qr.png?k=" + qrKey(inv.Bolt11), round(float64(inv.Sats)/1e8*max(btc, 0), 6)})
 	}
 }
 
@@ -355,12 +384,20 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	if math.IsInf(days, 1) {
 		days = -1 // no spend this week
 	}
+	// the ledger counts in millisats; the page says dollars, at the BTC price
+	// of now (0 while that is unknown)
+	btc := max(s.BTCUSD(), 0)
+	usd := func(msat int64) float64 { return round(float64(msat)/billing.MsatPerBTC*btc, 6) }
 	out := map[string]any{
 		"pubkey":        pk.Hex(),
 		"tier":          s.Ledger.Tier(pk).String(),
+		"btc_usd":       btc,
 		"balance_sats":  float64(a.Balance) / 1000,
+		"balance_usd":   usd(a.Balance),
 		"pool_sats":     float64(a.PoolLeft(s.Ledger.Now())) / 1000,
+		"pool_usd":      usd(a.PoolLeft(s.Ledger.Now())),
 		"spent_30d":     float64(a.Used.Sum(now)) / 1000,
+		"spent_30d_usd": usd(a.Used.Sum(now)),
 		"stored_mb":     float64(a.StoredBytes) / 1e6,
 		"days_left":     round(days, 1),
 		"notify":        s.Notifier.Get(pk),
@@ -378,9 +415,12 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-// publicInfo is a member's public-read setting and what it cost, in sats.
+// publicInfo is a member's public-read setting and what it cost, in sats
+// and in dollars at the BTC price of now (0 while that is unknown).
 func (s *Server) publicInfo(pk nostr.PubKey) map[string]any {
 	f := s.Public.Get(pk)
+	btc := max(s.BTCUSD(), 0)
+	usd := func(msat float64) float64 { return round(msat/billing.MsatPerBTC*btc, 6) }
 	kinds := make([]int, len(f.Kinds))
 	for i, k := range f.Kinds {
 		kinds[i] = int(k)
@@ -393,6 +433,11 @@ func (s *Server) publicInfo(pk nostr.PubKey) map[string]any {
 		"address_share":   s.Public.Cfg.IPShare,
 		"max_kinds":       s.Public.Cfg.MaxKinds,
 		"max_day_sats":    s.Public.Cfg.MaxDayMsat / 1000,
+		"btc_usd":         btc,
+		"day_usd":         usd(float64(f.DayMsat)),
+		"used_today_usd":  usd(f.Spent),
+		"used_total_usd":  usd(f.Total),
+		"max_day_usd":     usd(float64(s.Public.Cfg.MaxDayMsat)),
 	}
 }
 
@@ -410,13 +455,28 @@ func (s *Server) setPublic(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, err)
 		return
 	}
+	// day_usd: the budget in dollars, kept as the sats it is worth now
 	var req struct {
-		Kinds   []int   `json:"kinds"`
-		DaySats float64 `json:"day_sats"`
+		Kinds   []int    `json:"kinds"`
+		DaySats float64  `json:"day_sats"`
+		DayUSD  *float64 `json:"day_usd"`
 	}
-	if err := json.Unmarshal(body, &req); err != nil || math.IsNaN(req.DaySats) {
-		fail(w, http.StatusBadRequest, errors.New("expected {kinds, day_sats}"))
+	if err := json.Unmarshal(body, &req); err != nil || math.IsNaN(req.DaySats) || (req.DayUSD != nil && math.IsNaN(*req.DayUSD)) {
+		fail(w, http.StatusBadRequest, errors.New("expected {kinds, day_usd} or {kinds, day_sats}"))
 		return
+	}
+	byUSD := req.DayUSD != nil
+	if byUSD {
+		btc := s.BTCUSD()
+		if *req.DayUSD > 0 && btc <= 0 {
+			fail(w, http.StatusServiceUnavailable, errors.New("the relay does not know the Bitcoin price right now, so it cannot take a budget in dollars; try again in a minute"))
+			return
+		}
+		// a budget below nothing is refused like one in sats
+		req.DaySats = min(*req.DayUSD, 0)
+		if *req.DayUSD > 0 {
+			req.DaySats = *req.DayUSD / btc * 1e8
+		}
 	}
 	kinds := make([]nostr.Kind, len(req.Kinds))
 	for i, k := range req.Kinds {
@@ -427,8 +487,18 @@ func (s *Server) setPublic(w http.ResponseWriter, r *http.Request) {
 		kinds[i] = nostr.Kind(k)
 	}
 	on := len(kinds) > 0 && req.DaySats > 0
+	if byUSD && (req.DaySats < 0 || req.DaySats*1000 > float64(s.Public.Cfg.MaxDayMsat)) {
+		// in whole cents that are still allowed
+		most := math.Floor(float64(s.Public.Cfg.MaxDayMsat)/billing.MsatPerBTC*s.BTCUSD()*100+1e-9) / 100
+		fail(w, http.StatusBadRequest, errors.New("the daily budget is from $0.00 to "+dollars(most)))
+		return
+	}
 	if on && req.DaySats < 1 {
-		fail(w, http.StatusBadRequest, errors.New("the daily budget is at least 1 sat"))
+		if byUSD {
+			fail(w, http.StatusBadRequest, errors.New("the daily budget is at least "+money(1/1e8*s.BTCUSD())))
+		} else {
+			fail(w, http.StatusBadRequest, errors.New("the daily budget is at least 1 sat"))
+		}
 		return
 	}
 	// only a balance can pay for readers; turning it off is always possible

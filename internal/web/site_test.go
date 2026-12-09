@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -22,7 +23,7 @@ func get(t *testing.T, u string) (*http.Response, string) {
 }
 
 // The home page must carry what a crawler and a reader without JavaScript
-// need: the relay's address, the prices in sats, one canonical URL and FAQ
+// need: the relay's address, the prices in dollars, one canonical URL and FAQ
 // markup that parses.
 func TestHomePageSaysAddressAndPrices(t *testing.T) {
 	srv, _, _, s := newSite(t)
@@ -42,19 +43,24 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 	for _, want := range []string{
 		`<link rel="canonical" href="https://relay.example/">`,
 		`<code id="relay">wss://relay.example</code>`,
-		`href="https://pay.example/pay"`,
+		`href="https://pay.example/member"`,
 		`<title>test: a paid Nostr relay`,
 		`up to 32 MB`, `up to 512 kB`, `up to 280 characters`, `after 7 days`, `older than 30 days`, `Everyone can read`,
-		// 500 of the 1,000 sat top-up are the member's; at $60,000 they are 30 cents
-		`puts 500 on your balance. At today's Bitcoin price that is 30 cents and lasts about 8 months.`,
+		// half of the suggested $1 is the member's, and the median month costs 3.6 cents
+		`A top-up of $1.00 puts $0.50 on your balance. At today's Bitcoin price that lasts about 14 months.`,
+		`<span>From $0.01. No subscription.</span>`, `for any amount from $0.01.`, `with any amount from $0.01.`,
+		`Prices are in dollars. Why is my balance held in sats?`,
 		`50% goes into the member's sponsor pool`, `up to 10% of what the member put into the pool`,
-		`After a single 1,000 sat top-up, 500 sats sponsor the people you follow and nobody can take more than 50; further top-ups raise that limit.`,
+		`After a single $1.00 top-up, $0.50 sponsors the people you follow and nobody can take more than $0.05; further top-ups raise that limit.`,
 		// what a month costs is said in dollars, as prices are set
 		`<output id="estCost">3.6</output><small id="estUnit">cents a month</small>`,
 		`typical member's use at about 3.6 cents a month`,
 		`<td>3.6 cents</td>`, // the median member's month: 59 sats at $60,000
 		`"sponsor_share":0.5`,
-		`16.67 sats`, // storage per MB-month at $60,000
+		// the price list is in dollars, which the BTC price does not move
+		`<th scope="row">Storage, per MB a month</th><td>1 cent</td>`,
+		`<th scope="row">Download, per GB</th><td>5.5 cents</td>`,
+		`<th scope="row">Query and connection work, per CPU hour</th><td>$1.60</td>`,
 		`NIP-01, 09, 42`,
 	} {
 		if !strings.Contains(body, want) {
@@ -90,7 +96,7 @@ func TestHomePageDefaults(t *testing.T) {
 	s.Site = Site{T1Bytes: 500_000, MaxBytes: 64_000}
 	_, body := get(t, srv.URL+"/")
 	host := strings.TrimPrefix(srv.URL, "http://")
-	if !strings.Contains(body, `<code id="relay">ws://`+host+`</code>`) || !strings.Contains(body, `href="http://`+host+`/pay"`) {
+	if !strings.Contains(body, `<code id="relay">ws://`+host+`</code>`) || !strings.Contains(body, `href="http://`+host+`/member"`) {
 		t.Error("address or pay link do not follow the request's host")
 	}
 	for _, no := range []string{"reply to a member", "Everyone can read", "Everyone else", "you can still read", "costs you nothing to keep", `\b0 MB`, `\b0 kB`} {
@@ -103,11 +109,11 @@ func TestHomePageDefaults(t *testing.T) {
 	}
 	l.Share = 0
 	_, plain := get(t, srv.URL+"/")
-	if regexp.MustCompile(`(?i)sponsor[^_]|vouch`).MatchString(plain) || !strings.Contains(plain, "lasts about 17 months") {
+	if regexp.MustCompile(`(?i)sponsor[^_]|vouch`).MatchString(plain) || !strings.Contains(plain, "A top-up of $1.00 puts $1.00 on your balance. At today's Bitcoin price that lasts about 2 years.") {
 		t.Error("with no sponsor share the page still talks of sponsoring, or the top-up is not all balance")
 	}
-	if _, pay := get(t, srv.URL+"/pay"); strings.Contains(pay, "sponsor pool instead") {
-		t.Error("with no sponsor share the pay page still splits the top-up")
+	if _, pay := get(t, srv.URL+"/member"); strings.Contains(pay, "sponsor pool instead") {
+		t.Error("with no sponsor share the member page still splits the top-up")
 	}
 	if !strings.Contains(body, "up to 500 kB") || !strings.Contains(body, "up to 64 kB") {
 		t.Error("limits under 1 MB are not shown in kB")
@@ -121,7 +127,7 @@ func TestPagesWithoutBTCPrice(t *testing.T) {
 	srv, l, _, s := newSite(t)
 	l.BTCUSD = func() float64 { return 0 }
 	s.BTCUSD = l.BTCUSD
-	for _, p := range []string{"/", "/pay"} {
+	for _, p := range []string{"/", "/member"} {
 		resp, body := get(t, srv.URL+p)
 		if resp.StatusCode != 200 || regexp.MustCompile(`\b0 sats`).MatchString(body) || !strings.Contains(body, "</html>") {
 			t.Errorf("%s without a price: %d, or it shows zero prices", p, resp.StatusCode)
@@ -129,28 +135,36 @@ func TestPagesWithoutBTCPrice(t *testing.T) {
 	}
 }
 
-func TestPayPageIsCanonicalOnThePayHost(t *testing.T) {
+func TestMemberPageIsCanonicalOnThePublicHost(t *testing.T) {
 	srv, _, _, s := newSite(t)
 	s.PublicURL = "https://pay.example/"
 	s.Site.RelayURL = "wss://relay.example"
-	_, body := get(t, srv.URL+"/pay")
+	_, body := get(t, srv.URL+"/member")
 	for _, want := range []string{
-		`<link rel="canonical" href="https://pay.example/pay">`,
-		`<title>Top up your test balance`,
+		`<link rel="canonical" href="https://pay.example/member">`,
+		`<title>Your test account`,
 		`href="https://relay.example/"`,
-		`id="payBtn"`, `id="key"`, `id="signin"`, `value="1000"`,
-		`16.667 sats`,
-		`typical member's use at about 3.6 cents a month`,
+		`id="payBtn"`, `id="key"`, `id="signin"`, `id="amount"`,
+		// prices in dollars, in units that give a number one can read
+		`<th scope="row">Storage, per MB a month</th><td>1 cent</td>`,
+		`<th scope="row">Download, per GB</th><td>5.5 cents</td>`,
+		`<th scope="row">Query and connection work, per CPU hour</th><td>$1.60</td>`,
+		`do not move with the Bitcoin price`,
+		`A query is charged 0.2 ms of CPU plus the time the store works on it, a connection 0.6 ms. One cent pays for up to 110,000 queries.`,
+		`<th scope="row">median member</th><td>2.8 MB</td><td>86 MB</td><td>3.6 cents</td>`,
+		`"usd_per_mb_month":0.01`, `"usd_per_gb_served":0.055`, `"usd_per_cpu_hour":1.6`,
+		// 10 to 1,000,000 sats at $60,000, in whole cents
+		`"min_usd":0.01`, `"max_usd":600`,
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("pay page lacks %q", want)
+			t.Errorf("member page lacks %q", want)
 		}
 	}
 	// what a month to come costs is not said in sats on either page: the
 	// script words it with money(), and no text of it ends on the unit
-	for _, page := range []string{"/", "/pay"} {
+	for _, page := range []string{"/", "/member"} {
 		_, body := get(t, srv.URL+page)
-		for _, not := range []string{`sats a month`, `sats of balance`, "} sats ("} {
+		for _, not := range []string{`sats a month`, `sats of balance`, "} sats (", `sats</td>`, `per CPU second`, `per bitcoin`} {
 			if strings.Contains(body, not) {
 				t.Errorf("%s still says %q", page, not)
 			}
@@ -161,31 +175,38 @@ func TestPayPageIsCanonicalOnThePayHost(t *testing.T) {
 	}
 }
 
-// The pay page has one place to say who one is, before anything that needs
+// The member page has one place to say who one is, before anything that needs
 // to know: the field for an npub or a Nostr address, and next to it the two
 // ways to sign in. Nothing further down asks again.
-func TestPayPageHasOneSignIn(t *testing.T) {
+func TestMemberPageHasOneSignIn(t *testing.T) {
 	srv, _, _, _ := newSite(t)
-	_, body := get(t, srv.URL+"/pay")
+	_, body := get(t, srv.URL+"/member")
 	at := func(what string) int {
 		t.Helper()
 		if n := strings.Count(body, what); n != 1 {
-			t.Fatalf("%q is on the pay page %d times, want once", what, n)
+			t.Fatalf("%q is on the member page %d times, want once", what, n)
 		}
 		return strings.Index(body, what)
 	}
-	box, prices, topup, acct := at(`<h2 id="who">Sign in</h2>`), at(`<h2>Prices</h2>`), at(`<h2>Top up</h2>`), at(`<h2 id="account">Your account</h2>`)
-	if !(box < prices && prices < topup && topup < acct) {
-		t.Fatalf("sign-in at %d, prices at %d, top up at %d, account at %d", box, prices, topup, acct)
+	// who one is and one's account are in the band at the top, before
+	// everything else: top up, prices, the relay's address, settings
+	box, acct, main := at(`<div class="who" id="who">`), at(`<div id="acct" hidden>`), at(`<main `)
+	topup, prices, add, notify := at(`<h2>Top up</h2>`), at(`<h2>Prices</h2>`), at(`<h2>Add the relay to your client</h2>`), at(`<h2>Notifications</h2>`)
+	if !(box < acct && acct < main && main < topup && topup < prices && prices < add && add < notify) {
+		t.Fatalf("sign-in at %d, account at %d, main at %d, top up at %d, prices at %d, relay at %d, notifications at %d", box, acct, main, topup, prices, add, notify)
 	}
 	for _, id := range []string{`id="key"`, `id="useExt"`, `id="rsOpen"`, `id="signout"`, `id="rs"`, `id="rsUrl"`} {
-		if i := at(id); i < box || i > prices {
+		if i := at(id); i < box || i > acct {
 			t.Errorf("%s is not in the sign-in box", id)
 		}
 	}
+	// settings are for who signed in: hidden until then
+	for _, sec := range []string{`<section class="row" id="notify" hidden>`, `<section class="row" id="public" hidden>`} {
+		at(sec)
+	}
 	for _, gone := range []string{`id="usekey"`, `id="rsOff"`, "Use my extension", "Connect a remote signer"} {
 		if strings.Contains(body, gone) {
-			t.Errorf("the pay page still has %q", gone)
+			t.Errorf("the member page still has %q", gone)
 		}
 	}
 	if !strings.Contains(body, `placeholder="npub1… or name@example.com"`) {
@@ -219,7 +240,7 @@ func TestTermsPage(t *testing.T) {
 	if strings.Contains(body, "Contact") {
 		t.Error("a contact section without a contact")
 	}
-	for _, p := range []string{"/", "/pay"} {
+	for _, p := range []string{"/", "/member"} {
 		if _, page := get(t, srv.URL+p); !strings.Contains(page, `href="https://relay.example/terms"`) {
 			t.Errorf("%s does not link the terms", p)
 		}
@@ -253,7 +274,7 @@ func TestPoolCopyFollowsThePoolLife(t *testing.T) {
 	s.Site.Strangers, s.Site.LaneChars = true, 280
 	pages := func() (home, pay, terms string) {
 		_, home = get(t, srv.URL+"/")
-		_, pay = get(t, srv.URL+"/pay")
+		_, pay = get(t, srv.URL+"/member")
 		_, terms = get(t, srv.URL+"/terms")
 		return
 	}
@@ -278,7 +299,7 @@ func TestPoolCopyFollowsThePoolLife(t *testing.T) {
 		"What nobody draws stays with the relay. <b>Introductory offer:</b> a pool has no time limit. It stays open to the people the member follows until they have used it.",
 		"Each of them can draw up to 10% of what the member put into the pool.",
 		"As an introductory offer the pool has no time limit, and it keeps working when your own balance is empty. What the people you follow never use stays with the relay.",
-		"nobody can take more than 50; further top-ups raise that limit.")
+		"nobody can take more than $0.05; further top-ups raise that limit.")
 	has("pay", pay, "each drawing up to 10% of what you put in. What they never use stays with the relay. As an introductory offer the pool has no time limit.",
 		"It has no time limit, and it starts working when a list shows up.")
 	has("terms", terms,
@@ -316,7 +337,7 @@ func TestPoolCopyFollowsThePoolLife(t *testing.T) {
 	has("home", home,
 		"Each of them can draw up to 10% of the pool in 30 days, or an even share when the member follows fewer than 10.",
 		"<b>Introductory offer:</b> nothing in a pool goes to the relay. Every 30 days the pool starts over, and everyone the member follows can draw their share of what is in it again. A larger top-up starts it over at once.",
-		"One person can draw at most 10% of the pool in 30 days, or an even share of it if you follow fewer than 10 people. After a first 1,000 sat top-up, 500 sats sponsor the people you follow and in the first 30 days nobody can take more than 50 of them if you follow 10 or more.",
+		"One person can draw at most 10% of the pool in 30 days, or an even share of it if you follow fewer than 10 people. After a first $1.00 top-up, $0.50 sponsors the people you follow and in the first 30 days nobody can take more than $0.05 of it if you follow 10 or more.",
 		"Every 30 days the pool starts over: each of the people you follow can then draw their share of what is in it again, whatever they drew before, also when your own balance is empty. A top-up starts it over at once, with the 30 days counted from there, unless its pool share is smaller than what one person can draw of the pool; such a top-up is added to the pool as it is. As an introductory offer nothing of a pool goes to the relay. For later top-ups we may keep what is left after 30 days.")
 	has("pay", pay, "each drawing up to 10% of it in 30 days, or an even share if you follow fewer than 10. As an introductory offer nothing of it goes to the relay: every 30 days the pool starts over and each of them can draw their share of what is in it again. A larger top-up starts it over at once.",
 		"Nothing of it is lost meanwhile, and it starts working when a list shows up.")
@@ -354,7 +375,7 @@ func TestRobotsAndSitemap(t *testing.T) {
 	}
 	resp, sm := get(t, srv.URL+"/sitemap.xml")
 	if !strings.Contains(resp.Header.Get("Content-Type"), "xml") ||
-		!strings.Contains(sm, "<loc>https://relay.example/</loc>") || !strings.Contains(sm, "<loc>https://pay.example/pay</loc>") ||
+		!strings.Contains(sm, "<loc>https://relay.example/</loc>") || !strings.Contains(sm, "<loc>https://pay.example/member</loc>") ||
 		!strings.Contains(sm, "<loc>https://relay.example/terms</loc>") {
 		t.Errorf("sitemap: %s", sm)
 	}
@@ -408,5 +429,116 @@ func TestNum(t *testing.T) {
 	}
 	if got := num(int64(1_000_000), 0); got != "1,000,000" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// The member page used to be at /pay: messages the relay sent, notes and
+// clients still link there, with a key and a part of the page. Both hosts
+// lead to the one member page, and the key goes along.
+func TestOldPayLinksLeadToTheMemberPage(t *testing.T) {
+	srv, _, _, s := newSite(t)
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	where := func(path string) string {
+		t.Helper()
+		resp, err := noFollow.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMovedPermanently {
+			t.Fatalf("%s: status %d, want a permanent redirect", path, resp.StatusCode)
+		}
+		return resp.Header.Get("Location")
+	}
+	host := srv.URL
+	// without a public address the redirect names no host: the page is on the one that was asked
+	if got := where("/pay"); got != "/member" {
+		t.Errorf("/pay leads to %q", got)
+	}
+	if got := where("/pay?npub=npub1xyz"); got != "/member?npub=npub1xyz" {
+		t.Errorf("a link with a key leads to %q", got)
+	}
+	s.Site.RelayURL = "wss://relay.example"
+	if got := where("/pay?npub=npub1xyz"); got != "/member?npub=npub1xyz" {
+		t.Errorf("with a relay address it leads to %q", got)
+	}
+	s.PublicURL = "https://web.example/"
+	if got := where("/pay"); got != "https://web.example/member" {
+		t.Errorf("with a public address it leads to %q", got)
+	}
+	if got := where("/pay?npub=npub1xyz&x=%0d%0aSet-Cookie:a"); got != "https://web.example/member?npub=npub1xyz&x=%0d%0aSet-Cookie:a" {
+		t.Errorf("a link with a key leads to %q", got)
+	}
+	// kept for a while, not for good: going back to a relay without /member must stay possible
+	if resp, err := noFollow.Get(srv.URL + "/pay"); err != nil || resp.Header.Get("Cache-Control") != "public, max-age=3600" {
+		t.Errorf("the redirect may be kept: %v %v", resp.Header.Get("Cache-Control"), err)
+	}
+	// the page itself is where it says it is
+	s.PublicURL, s.Site.RelayURL = "", ""
+	if resp, body := get(t, srv.URL+"/member"); resp.StatusCode != 200 || !strings.Contains(body, `<link rel="canonical" href="`+host+`/member">`) {
+		t.Errorf("/member: %d", resp.StatusCode)
+	}
+}
+
+// An amount somebody holds or pays is said in dollars and whole cents.
+func TestDollars(t *testing.T) {
+	for usd, want := range map[float64]string{
+		0: "$0.00", -1: "$0.00", 0.004: "less than $0.01", 0.005: "$0.01", 0.3: "$0.30", 0.999: "$1.00", 1: "$1.00",
+		12.345: "$12.35", 1234.5: "$1,234.50", math.NaN(): "$0.00",
+	} {
+		if got := dollars(usd); got != want {
+			t.Errorf("dollars(%v) = %q, want %q", usd, got, want)
+		}
+	}
+}
+
+// The suggested top-up is a dollar unless the relay is told otherwise, and
+// always an amount the relay takes.
+func TestSuggestedTopUpIsWithinTheLimits(t *testing.T) {
+	_, _, b, s := newSite(t)
+	if got := s.sheet().DefaultUSD; got != 1 {
+		t.Errorf("default %v", got)
+	}
+	s.DefaultUSD = 5
+	if got := s.sheet().DefaultUSD; got != 5 {
+		t.Errorf("set to 5: %v", got)
+	}
+	b.MinSats, b.MaxSats = 20_000, 50_000 // $12 to $30 at $60,000
+	if sh := s.sheet(); sh.DefaultUSD != 12 || sh.MinUSD != 12 || sh.MaxUSD != 30 {
+		t.Errorf("below the smallest: %+v", sh)
+	}
+	s.DefaultUSD = 100
+	if got := s.sheet().DefaultUSD; got != 30 {
+		t.Errorf("above the largest: %v", got)
+	}
+	// no largest top-up: nothing to stay under
+	b.MaxSats = 0
+	if sh := s.sheet(); sh.DefaultUSD != 100 || sh.MaxUSD != 0 {
+		t.Errorf("without a largest: %+v", sh)
+	}
+	// the limits in whole cents never name an amount outside them
+	b.MinSats, b.MaxSats = 100, 1_000_000
+	s.BTCUSD = func() float64 { return 50_653 }
+	if sh := s.sheet(); sh.MinUSD != 0.06 || sh.MaxUSD != 506.53 {
+		t.Errorf("at an odd price: min %v max %v", sh.MinUSD, sh.MaxUSD)
+	}
+}
+
+// The price list is in dollars and needs no BTC price.
+func TestPricesShowWithoutBTCPrice(t *testing.T) {
+	srv, l, _, s := newSite(t)
+	l.BTCUSD = func() float64 { return 0 }
+	s.BTCUSD = l.BTCUSD
+	for _, p := range []string{"/", "/member"} {
+		_, body := get(t, srv.URL+p)
+		for _, want := range []string{`per MB a month</th><td>1 cent</td>`, `per CPU hour</th><td>$1.60</td>`, `3.6 cents`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s without a BTC price lacks %q", p, want)
+			}
+		}
+	}
+	// what cannot be said without one is said in sats
+	if _, home := get(t, srv.URL+"/"); !strings.Contains(home, "From 10 sats. No subscription.") {
+		t.Error("the home page names no smallest top-up")
 	}
 }
