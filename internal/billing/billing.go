@@ -300,6 +300,55 @@ func (a Account) DaysLeft(now time.Time) float64 {
 	return float64(a.Balance) / (float64(week) / 7)
 }
 
+// PricesAt is what use at t is charged: Base, with NextMarkup from NextFrom
+// on.
+func (l *Ledger) PricesAt(t time.Time) Prices {
+	p := l.Base
+	if l.NextMarkup > 0 && !l.NextFrom.IsZero() && !t.Before(l.NextFrom) {
+		p.Markup = l.NextMarkup
+	}
+	return p
+}
+
+// Prices is what use is charged now.
+func (l *Ledger) Prices() Prices { return l.PricesAt(l.Now()) }
+
+// PriceNow is what the given use costs now, in nano-dollars: what public
+// reads are reckoned with before they are metered.
+func (l *Ledger) PriceNow(served, queries int64, work time.Duration, conns int64) float64 {
+	return l.Prices().Price(Usage{Served: served, Queries: queries, Work: work, Conns: conns}, 0, 0)
+}
+
+// Step is the announced change of prices that is still ahead of now: when
+// it comes, and what every price is multiplied by then. ok is false when
+// none is ahead.
+func (l *Ledger) Step(now time.Time) (from time.Time, factor float64, ok bool) {
+	if l.NextMarkup <= 0 || l.NextFrom.IsZero() || !now.Before(l.NextFrom) || l.Base.Markup <= 0 || l.NextMarkup == l.Base.Markup {
+		return time.Time{}, 1, false
+	}
+	return l.NextFrom, l.NextMarkup / l.Base.Markup, true
+}
+
+// Lasts turns the days a balance lasts at the prices of now into the days
+// it lasts with the announced change of prices: the days up to the change
+// stay, and each day after it uses the balance of factor days. +Inf stays.
+func (l *Ledger) Lasts(days float64, now time.Time) float64 {
+	from, factor, ok := l.Step(now)
+	if !ok {
+		return days
+	}
+	return Stretch(days, from.Sub(now).Hours()/24, factor)
+}
+
+// Stretch is Lasts for a change in until days that multiplies prices by
+// factor.
+func Stretch(days, until, factor float64) float64 {
+	if days <= until || factor <= 0 {
+		return days
+	}
+	return until + (days-until)/factor
+}
+
 // Sponsors is the trust job's output: for each followed key, the payers
 // following it.
 type Sponsors map[nostr.PubKey][]nostr.PubKey
@@ -340,7 +389,14 @@ const (
 // Ledger holds every account, the pending meter and who sponsors whom. It
 // implements gate.Members and gate.Meter.
 type Ledger struct {
-	Prices Prices
+	// Base is what use is charged, until NextFrom. Ask Prices or PricesAt
+	// for the prices of a moment.
+	Base Prices
+	// NextMarkup, when set, is the markup from NextFrom on: a change of
+	// all prices that was announced with its day. The pages name it while
+	// it is ahead, and what they say a balance lasts counts it.
+	NextMarkup float64
+	NextFrom   time.Time
 	// Share of every payment goes to the payer's sponsor pool, the rest to
 	// its balance. MaxDraw is the most one follow may draw from a sponsor,
 	// as a share of all the sponsor ever put into its pool.
@@ -399,7 +455,7 @@ type Ledger struct {
 
 func NewLedger(p Prices) *Ledger {
 	return &Ledger{
-		Prices:   p,
+		Base:     p,
 		Share:    DefaultShare,
 		MaxDraw:  DefaultMaxDraw,
 		Now:      time.Now,
@@ -692,6 +748,9 @@ func (l *Ledger) Flush() []Charge {
 	}
 	dt := max(now.Sub(l.accrued), 0)
 	l.accrued = now
+	// what was used since the last flush is charged at the prices of when
+	// it began: a change of prices never reaches back, not by a minute
+	prices := l.PricesAt(now.Add(-dt))
 	keys := map[nostr.PubKey]bool{}
 	for pk := range l.meter {
 		keys[pk] = true
@@ -723,7 +782,7 @@ func (l *Ledger) Flush() []Charge {
 		if a := l.accounts[pk]; a != nil {
 			stored = a.StoredBytes
 		}
-		micro := int64(math.Round(l.Prices.Price(u, stored, dt)*1e6)) + l.carry[pk]
+		micro := int64(math.Round(prices.Price(u, stored, dt)*1e6)) + l.carry[pk]
 		amt := micro / 1e6
 		if rest := micro % 1e6; rest != 0 {
 			l.carry[pk] = rest
@@ -914,7 +973,7 @@ func (l *Ledger) warnStateLocked(a *Account, now time.Time) string {
 		return "out"
 	case a.Warned == "out":
 		return "out"
-	case a.DaysLeft(now) < l.LowDays:
+	case l.Lasts(a.DaysLeft(now), now) < l.LowDays:
 		return "low"
 	}
 	return ""

@@ -89,10 +89,36 @@ type Site struct {
 	// top-up paid before it. The ledger's RenewsUntil is what ends it.
 	// Zero: the offer has no end yet.
 	OfferDay time.Time
+	// PriceDay is the day an announced change of all prices comes, as the
+	// pages name it. The ledger's NextFrom is what makes the change.
+	PriceDay time.Time
 }
 
 // TermsDate is when terms.html last changed.
 const TermsDate = "9 December 2026"
+
+// nextPrices is an announced change of all prices that is still ahead: the
+// prices from then on. From is the moment in unix seconds, Day the day as
+// the pages name it, and Factor what every price is multiplied by.
+type nextPrices struct {
+	From    int64   `json:"from"`
+	Day     string  `json:"day"`
+	Factor  float64 `json:"factor"`
+	USDMB   float64 `json:"usd_per_mb_month"`
+	USDGB   float64 `json:"usd_per_gb_served"`
+	USDHour float64 `json:"usd_per_cpu_hour"`
+}
+
+// Step words the change: "double", "rise by 76%", "fall by 20%".
+func (n nextPrices) Step() string {
+	switch {
+	case n.Factor == 2:
+		return "double"
+	case n.Factor > 1:
+		return "rise by " + pct(n.Factor-1)
+	}
+	return "fall by " + pct(1-n.Factor)
+}
 
 type example struct {
 	Name     string  `json:"name"`
@@ -143,11 +169,24 @@ type sheet struct {
 	// Estimate: /api/estimate/<key> answers what a key's public activity
 	// would cost.
 	Estimate bool `json:"estimate"`
+	// Next is an announced change of all prices that is still ahead.
+	Next *nextPrices `json:"next_prices,omitempty"`
 }
 
 func (s *Server) sheet() sheet {
 	btc := s.BTCUSD()
-	p := s.Ledger.Prices
+	now := s.Ledger.Now()
+	p := s.Ledger.PricesAt(now)
+	var next *nextPrices
+	if from, factor, ok := s.Ledger.Step(now); ok {
+		q := s.Ledger.PricesAt(from)
+		day := s.Site.PriceDay
+		if day.IsZero() {
+			day = from
+		}
+		next = &nextPrices{From: from.Unix(), Day: day.UTC().Format("2 January 2006"), Factor: round(factor, 9),
+			USDMB: round(q.StoredMBMonth*q.Markup, 9), USDGB: round(q.ServedGB*q.Markup, 9), USDHour: round(q.CoreHour*q.Markup, 9)}
+	}
 	var ex []example
 	for _, pr := range billing.Profiles() {
 		ex = append(ex, example{pr.Name, float64(pr.StoredBytes) / 1e6, float64(pr.Usage.Served) / 1e6, pr.Usage.Queries, round(p.MonthUSD(pr), 6)})
@@ -187,6 +226,7 @@ func (s *Server) sheet() sheet {
 		PoolLife:   s.Ledger.PoolLife, PoolLifeS: int64(s.Ledger.PoolLife / time.Second),
 		PoolRenews: s.Ledger.PoolLife > 0 && s.Ledger.Renews(s.Ledger.Now()), EvenSplit: s.Ledger.EvenSplit,
 		Estimate: s.Estimates != nil,
+		Next:     next,
 	}
 }
 
@@ -433,8 +473,12 @@ type view struct {
 	OwnUSD                   float64 // what of it reaches the balance
 	PoolUSD                  float64 // what of it goes to the sponsor pool
 	Lasts                    string  // how long the suggested top-up's balance lasts that member
-	LaneFor                  string  // how long a stranger's reply is kept
-	PoolFor                  string  // how long the pool share of a top-up can be drawn on; "": without end
+	// LastsWhy follows Lasts when an announced change of prices shortens
+	// or stretches it: without the reason the balance divided by the month
+	// reads as a mistake.
+	LastsWhy string
+	LaneFor  string // how long a stranger's reply is kept
+	PoolFor  string // how long the pool share of a top-up can be drawn on; "": without end
 	// OfferEnds is the day the introductory offer ends, while it runs and
 	// has an end; OfferEnded the same day once the offer is over.
 	OfferEnds, OfferEnded string
@@ -527,10 +571,26 @@ func (s *Server) view(r *http.Request) view {
 		amount, unit := moneyParts(v.MedianUSD)
 		v.MedianAmount, v.MedianUnit = amount, strings.TrimSpace(unit+" a month")
 		if v.MedianUSD > 0 {
-			v.Lasts = span(v.OwnUSD / v.MedianUSD * 30)
+			days := v.OwnUSD / v.MedianUSD * 30
+			if n := v.Sheet.Next; n != nil {
+				until := time.Unix(n.From, 0).Sub(s.Ledger.Now()).Hours() / 24
+				if stretched := billing.Stretch(days, until, n.Factor); stretched != days {
+					days, v.LastsWhy = stretched, stepWhy(*n)
+				}
+			}
+			v.Lasts = span(days)
 		}
 	}
 	return v
+}
+
+// stepWhy follows "lasts about N months" when the announced change of prices
+// falls into those months. The pages' script has the same function.
+func stepWhy(n nextPrices) string {
+	if n.Factor > 1 {
+		return ", counting the higher prices from " + n.Day
+	}
+	return ", counting the lower prices from " + n.Day
 }
 
 // faq is the home page's questions; the same text goes into its FAQPage

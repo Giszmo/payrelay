@@ -389,7 +389,7 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	}
 	a, _ := s.Ledger.Account(pk)
 	now := time.Now()
-	days := a.DaysLeft(now)
+	days := s.Ledger.Lasts(a.DaysLeft(now), now)
 	if math.IsInf(days, 1) {
 		days = -1 // no spend this week
 	}

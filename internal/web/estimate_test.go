@@ -14,6 +14,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
 
+	"github.com/Giszmo/payrelay/internal/billing"
 	"github.com/Giszmo/payrelay/internal/estimate"
 )
 
@@ -204,5 +205,31 @@ func TestEstimateSurvivesALookupThatPanics(t *testing.T) {
 	boom = false
 	if code, m := getJSON(t, url+"/api/estimate/"+k); code != 200 {
 		t.Fatalf("the same key after a panic: %d %v", code, m)
+	}
+}
+
+// An estimate is priced at the prices of now: after an announced change
+// came, a month costs what the price sheet's example of the same use costs.
+func TestEstimateFollowsAChangeOfPrices(t *testing.T) {
+	pk := nostr.GetPublicKey(nostr.Generate())
+	_, l, _, s := newSite(t)
+	s.Estimates = &Estimator{Lookup: func(context.Context, nostr.PubKey) (estimate.Result, error) {
+		return estimate.Result{Days: 90, Events: 5000, Published: 2_800_000, Follows: 401, Sampled: 25,
+			FeedMonth: 27_000_000, MentionsMonth: 1_666_667, Relay: "wss://relay.example/"}, nil
+	}}
+	mux := http.NewServeMux()
+	s.Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	before := billing.DefaultPrices().MonthUSD(billing.Profiles()[0])
+	l.NextMarkup, l.NextFrom = 2*l.Base.Markup, time.Now().Add(-time.Hour)
+	code, e := getJSON(t, srv.URL+"/api/estimate/"+nip19.EncodeNpub(pk))
+	if code != 200 {
+		t.Fatalf("%d %v", code, e)
+	}
+	_, sheet := getJSON(t, srv.URL+"/api/prices")
+	median := sheet["examples"].([]any)[0].(map[string]any)["month_usd"].(float64)
+	if got := e["month_usd"].(float64); math.Abs(got-2*before) > 0.0002 || math.Abs(got-median) > 0.0002 {
+		t.Errorf("month $%v after prices doubled; it was $%v, and the median example is $%v", got, before, median)
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"fiatjaf.com/nostr"
 )
 
 func get(t *testing.T, u string) (*http.Response, string) {
@@ -434,7 +436,7 @@ func TestQuestionsAnswerTheMember(t *testing.T) {
 			t.Errorf("%s: prices are set in dollars, and it says: %s %s", name, title, desc)
 		}
 		// how long a top-up lasts is said with its reason: the bill grows
-		if !strings.Contains(page, "function lastsWhy(growthUsd, fmt)") || strings.Count(page, "lastsWhy(") < 2 || strings.Contains(page, "' if you keep publishing like this'") {
+		if !strings.Contains(page, "function lastsWhy(growthUsd, fmt, also)") || strings.Count(page, "lastsWhy(") < 2 || strings.Contains(page, "' if you keep publishing like this'") {
 			t.Errorf("%s: an estimate says how long a top-up lasts without saying that the bill grows", name)
 		}
 	}
@@ -718,4 +720,136 @@ func TestPagesNameTheDayTheOfferEnds(t *testing.T) {
 		"home":  {"<b>Introductory offer:</b> what nobody uses stays in the pool. Once the offer ends, the relay may keep what is left of a new top-up's pool share after 30 days."},
 		"terms": {"For now nothing of a sponsor pool goes to us."},
 	}, map[string][]string{"all": {"February 2027"}})
+}
+
+// Leo: announce that prices double on 1 February. While the change is ahead
+// the price lists and the terms name the day and the prices of then, the
+// prices of today stay what is charged, and what a top-up lasts counts the
+// change and says so. From its moment on the new prices are the prices and
+// nothing is announced.
+func TestPagesAnnounceAChangeOfPrices(t *testing.T) {
+	srv, l, _, s := newSite(t)
+	day := time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)
+	from := day.Add(12 * time.Hour)
+	now := time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)
+	l.Now = func() time.Time { return now }
+	l.NextMarkup, l.NextFrom, s.Site.PriceDay = 2*l.Base.Markup, from, day
+	pages := func() map[string]string {
+		m := map[string]string{}
+		for name, path := range map[string]string{"home": "/", "member": "/member", "terms": "/terms"} {
+			_, m[name] = get(t, srv.URL+path)
+		}
+		return m
+	}
+	check := func(when string, p map[string]string, want, not map[string][]string) {
+		t.Helper()
+		for name, ws := range want {
+			for _, w := range ws {
+				if !strings.Contains(p[name], w) {
+					t.Errorf("%s: %s lacks %q", when, name, w)
+				}
+			}
+		}
+		for name, page := range p {
+			for _, n := range append(not[name], not["all"]...) {
+				if strings.Contains(page, n) {
+					t.Errorf("%s: %s says %q", when, name, n)
+				}
+			}
+		}
+	}
+	today := []string{
+		`<th scope="row">Storage, per MB a month</th><td>1 cent</td>`,
+		`<th scope="row">Download, per GB</th><td>5.5 cents</td>`,
+		`<th scope="row">Query and connection work, per CPU hour</th><td>$1.60</td>`,
+	}
+	then := []string{
+		`<th scope="row">Storage, per MB a month</th><td>2 cents</td>`,
+		`<th scope="row">Download, per GB</th><td>11 cents</td>`,
+		`<th scope="row">Query and connection work, per CPU hour</th><td>$3.20</td>`,
+	}
+	ahead := map[string][]string{
+		"home": append([]string{
+			`<b>From 1 February 2027 these prices double:</b> 2 cents per MB a month, 11 cents per GB and $3.20 per CPU hour. Use before that day is charged at today's prices.</p>`,
+			// $0.50 at 3.6 cents a month is 14 months; 54 days of them at
+			// today's prices, the rest at twice that
+			`A top-up of $1.00 puts $0.50 on your balance. That lasts about 8 months, counting the higher prices from 1 February 2027.</p>`,
+			`<output id="estCost">3.6</output><small id="estUnit">cents a month</small>`,
+		}, today...),
+		"member": append([]string{
+			`<b>From 1 February 2027 these prices double:</b> 2 cents per MB a month, 11 cents per GB and $3.20 per CPU hour. Use before that day is charged at today's prices; a balance is charged the prices of the day it is used.</p>`,
+			`"next_prices":{"from":1801483200,"day":"1 February 2027","factor":2,"usd_per_mb_month":0.02,"usd_per_gb_served":0.11,"usd_per_cpu_hour":3.2}`,
+			"stepWhy(own, e.month_usd, e.growth_usd_month, P.next_prices)",
+		}, today...),
+		"terms": {`a change applies to use from then on. On 1 February 2027 all prices double; the <a href="` + srv.URL + `/#prices">home page</a> lists the prices of then.</p>`},
+	}
+	check("eight weeks before", pages(), ahead, map[string][]string{"all": then})
+	_, sheet := getJSON(t, srv.URL+"/api/prices")
+	if n, _ := sheet["next_prices"].(map[string]any); n == nil || n["factor"] != 2.0 || n["from"] != float64(from.Unix()) || sheet["usd_per_mb_month"] != 0.01 {
+		t.Errorf("the price sheet eight weeks before: %v", sheet)
+	}
+
+	// in the last minute before it the change is still ahead, and nearly
+	// all of the balance is used at the prices of then
+	now = from.Add(-time.Minute)
+	last := pages()
+	check("in the last minute", last, map[string][]string{
+		"home": append([]string{"That lasts about 7 months, counting the higher prices from 1 February 2027.</p>", "<b>From 1 February 2027 these prices double:</b>"}, today...),
+	}, map[string][]string{"all": then})
+
+	now = from
+	check("from its moment on", pages(), map[string][]string{
+		"home": append([]string{
+			"A top-up of $1.00 puts $0.50 on your balance. That lasts about 7 months.</p>",
+			`<output id="estCost">7.1</output><small id="estUnit">cents a month</small>`,
+		}, then...),
+		"member": then,
+		"terms":  {"a change applies to use from then on.</p>"},
+	}, map[string][]string{"all": append([]string{"February 2027", `"next_prices":{`, "counting the higher prices"}, today...)})
+	if _, sheet = getJSON(t, srv.URL+"/api/prices"); sheet["next_prices"] != nil || sheet["usd_per_mb_month"] != 0.02 {
+		t.Errorf("the price sheet from its moment on: %v", sheet)
+	}
+
+	// another factor is worded as what it is
+	now = time.Date(2026, 12, 9, 19, 0, 0, 0, time.UTC)
+	l.NextMarkup = 1.76 * l.Base.Markup
+	check("a rise by 76%", pages(), map[string][]string{
+		"home":  {"<b>From 1 February 2027 these prices rise by 76%:</b>"},
+		"terms": {"On 1 February 2027 all prices rise by 76%;"},
+	}, nil)
+	l.NextMarkup = 0.5 * l.Base.Markup
+	check("half", pages(), map[string][]string{
+		"home": {"<b>From 1 February 2027 these prices fall by 50%:</b>", "That lasts about 2 years, counting the lower prices from 1 February 2027.</p>"},
+	}, nil)
+	// and a top-up that is used up before the change says nothing of it
+	l.NextMarkup, s.DefaultUSD = 2*l.Base.Markup, 0.06
+	check("gone before the change", pages(), map[string][]string{"home": {"A top-up of $0.06 puts $0.03 on your balance. That lasts about 25 days.</p>"}}, nil)
+}
+
+// The account's "lasts" counts the announced change as well.
+func TestAccountDaysCountAChangeOfPrices(t *testing.T) {
+	srv, l, _, _ := newSite(t)
+	sk := nostr.Generate()
+	pk := nostr.GetPublicKey(sk)
+	l.Share = 0
+	l.Credit(pk, 1_300_000_000)
+	l.Served(pk, 1_000_000_000) // a GB: 5.5 cents this week, of $1.30
+	l.Flush()
+	a, _ := l.Account(pk)
+	plain := a.DaysLeft(time.Now())
+	if plain < 150 || plain > 170 {
+		t.Fatalf("the account lasts %v days at this week's use", plain)
+	}
+	days := func() float64 {
+		_, acct := do(t, signed(t, sk, "GET", srv.URL+"/api/account", nil, func(e *nostr.Event) { e.Tags = append(e.Tags, nostr.Tag{"nonce", nostr.Generate().Hex()[:8]}) }))
+		d, _ := acct["days_left"].(float64)
+		return d
+	}
+	if got := days(); math.Abs(got-plain) > 0.2 {
+		t.Fatalf("without a change: %v days, want %v", got, plain)
+	}
+	l.NextMarkup, l.NextFrom = 2*l.Base.Markup, time.Now().Add(10*24*time.Hour)
+	if got, want := days(), 10+(plain-10)/2; math.Abs(got-want) > 0.2 {
+		t.Fatalf("with prices doubling in ten days: %v days, want %v", got, want)
+	}
 }

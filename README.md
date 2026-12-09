@@ -160,6 +160,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-topup-usd`, `-invite-usd` | 1, 0.5 | the top-up the pages suggest and reckon their examples with, and the invoice amount in the NOTIFY invitation, in dollars |
 | `-invoices-per-minute`, `-invite-invoices-per-minute` | 30, 10 | separate caps for the member page and for NOTIFY invitations, which any key can trigger |
 | `-cost-*`, `-markup` | Hetzner costs, 50 | prices, see PRICING.md |
+| `-next-markup`, `-next-markup-from` | off | an announced change of all prices: the markup from 12:00 UTC of a day (`2027-02-01`) on. Until then the pages name the day and the prices of then, and what they say a balance lasts counts the change; the relay switches by itself |
 | `-btc-usd` / `-price-feed` | mempool.space | fixed BTC price, or a feed answering `{"USD": price}` every 10 min |
 | `-price-file` | `btc-price.json` | keeps the last price the feed gave, for a restart while the feed does not answer; `""` starts without a price |
 | `-low-days` | 7 | warn members whose balance lasts less than this at last week's use |

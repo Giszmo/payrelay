@@ -230,6 +230,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
         <tr><th scope="row">Download, per GB</th><td>{{money .Sheet.USDGB}}</td></tr>
         <tr><th scope="row">Query and connection work, per CPU hour</th><td>{{money .Sheet.USDHour}}</td></tr>
       </table>
+      {{with .Sheet.Next}}<p class="fine" id="nextPrices"><b>From {{.Day}} these prices {{.Step}}:</b> {{money .USDMB}} per MB a month, {{money .USDGB}} per GB and {{money .USDHour}} per CPU hour. Use before that day is charged at today's prices; a balance is charged the prices of the day it is used.</p>{{end}}
       <p class="fine" id="work">Prices are in US dollars and do not move with the Bitcoin price. A query is charged {{num .Sheet.QueryMS 2}} ms of CPU plus the time the store works on it, a connection {{num .Sheet.ConnMS 2}} ms.{{if .QueriesPerCent}} One cent pays for up to {{num .QueriesPerCent 0}} queries.{{end}}</p>
       {{if .Sheet.Ex}}<table id="examples">
         <caption>What a month costs active members of another paid relay. We measured what they store; downloads and query work are estimates.</caption>
@@ -374,8 +375,9 @@ async function estimate() {
       const own = a ? a.usd * (1 - SHARE) : 0; // of the top-up in the field, what reaches the balance
       let head = (e.month_usd < 0.00005 ? 'Less than 0.01 cents' : 'About ' + money(e.month_usd, fmt)) + ' a month.';
       if (e.month_usd > 0 && own > 0) {
-        const days = estimateDays(own, e.month_usd, e.growth_usd_month);
-        head += ` A top-up of ${dollars(a.usd)} puts ${dollars(own)} on the balance, which would last about ${span(days)}${lastsWhy(e.growth_usd_month, fmt)}.`;
+        const days = estimateDays(own, e.month_usd, e.growth_usd_month, P.next_prices);
+        const step = stepWhy(own, e.month_usd, e.growth_usd_month, P.next_prices);
+        head += ` A top-up of ${dollars(a.usd)} puts ${dollars(own)} on the balance, which would last about ${span(days)}${step}${lastsWhy(e.growth_usd_month, fmt, step)}.`;
       }
       lines.unshift(head);
     }
@@ -845,7 +847,7 @@ async function account(quiet) {
   // how long the balance lasts is only said when there is one, and use to tell from
   const lasts = a.balance_usd <= 0 ? null
     : a.days_left < 0 ? ['Lasts: nothing to tell from', 'No use this week']
-    : ['Lasts, at this week’s use', a.days_left >= 2 ? span(a.days_left) : fmt(a.days_left, 1) + (fmt(a.days_left, 1) === '1' ? ' day' : ' days')];
+    : ['Lasts, at this week’s use' + (P.next_prices && a.days_left > daysUntil(P.next_prices) ? ' and the prices from ' + P.next_prices.day : ''), a.days_left >= 2 ? span(a.days_left) : fmt(a.days_left, 1) + (fmt(a.days_left, 1) === '1' ? ' day' : ' days')];
   const stats = [
     ['Balance', a.balance_usd <= -0.005 ? '-' + dollars(-a.balance_usd) : dollars(Math.max(a.balance_usd, 0)), 'main'], lasts,
     ['Sponsor pool, for the people you follow', dollars(a.pool_usd), 'pool'],

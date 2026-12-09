@@ -172,7 +172,7 @@ func (s *Server) estimate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, errors.New("the public relays did not answer; try again later"))
 		return
 	}
-	p := s.Ledger.Prices
+	p := s.Ledger.Prices()
 	g := billing.Guess(res.Published, res.FeedMonth+res.MentionsMonth)
 	storageUSD := p.MonthUSD(billing.Profile{StoredBytes: g.StoredBytes})
 	downloadUSD := p.MonthUSD(billing.Profile{Usage: billing.Usage{Served: g.Usage.Served}})

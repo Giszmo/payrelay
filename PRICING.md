@@ -49,6 +49,11 @@ CPU   = measured store time of each query
 | `-cost-conn-cpu` | 600 us | phase 0 flood test: a TLS handshake plus AUTH took 530 us of relay CPU |
 | `-markup` | 50 | see below |
 
+A change of the markup can be announced with its day (`-next-markup`,
+`-next-markup-from`): the relay then charges the new prices from 12:00 UTC of
+that day on, use before it stays at the old ones, and a balance is charged
+the prices of the day it is used.
+
 Marginal costs this low make the markup the real price lever: it pays for
 the headroom a relay needs at peak, the fixed cost of an idle server, and
 the operator's time and profit.

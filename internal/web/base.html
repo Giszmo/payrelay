@@ -89,9 +89,28 @@ caption { text-align: left; color: var(--slate); padding-bottom: .4rem; }
 // estimateDays is how long a balance lasts a key whose month costs month now
 // and growth more with every month it goes on publishing: the events it
 // keeps add up, so the bill does not stay what it is. All three in dollars.
-function estimateDays(balance, month, growth) {
+// next: the announced change of prices from the price sheet (next_prices),
+// if one is ahead. Up to it the bill is what it is; from then on the month
+// and its growth are multiplied by next.factor.
+function plainDays(balance, month, growth) {
   if (growth > 0) return (Math.sqrt(month * month + 2 * growth * balance) - month) / growth * 30;
   return month > 0 ? balance / month * 30 : Infinity;
+}
+function daysUntil(next) { return Math.max((next.from * 1000 - Date.now()) / 864e5, 0); }
+function estimateDays(balance, month, growth, next) {
+  var days = plainDays(balance, month, growth);
+  if (!next) return days;
+  var until = daysUntil(next);
+  if (days <= until) return days;
+  var spent = (month * until + growth * until * until / 60) / 30;
+  return until + plainDays(balance - spent, next.factor * (month + growth * until / 30), next.factor * growth);
+}
+// stepWhy follows "lasts about N months" when the announced change of
+// prices falls into those months, as stepWhy in site.go does: without the
+// reason the balance divided by the month's cost reads as a mistake.
+function stepWhy(balance, month, growth, next) {
+  if (!next || !(plainDays(balance, month, growth) > daysUntil(next))) return '';
+  return ', counting the ' + (next.factor > 1 ? 'higher' : 'lower') + ' prices from ' + next.day;
 }
 // moneyParts words a dollar amount as number and unit, the way money in
 // site.go does: in cents below a dollar, with enough digits that a small
@@ -119,8 +138,8 @@ function dollars(usd) {
 // lastsWhy follows "lasts about N months" where the bill grows: without the
 // reason the balance divided by the month's cost reads as a mistake, since
 // it gives more months than N.
-function lastsWhy(growthUsd, fmt) {
-  return growthUsd > 0 ? ', since the bill grows by ' + money(growthUsd, fmt) + ' every month you keep publishing like this' : '';
+function lastsWhy(growthUsd, fmt, also) {
+  return growthUsd > 0 ? (also ? ' and' : ',') + ' since the bill grows by ' + money(growthUsd, fmt) + ' every month you keep publishing like this' : '';
 }
 // fetchEstimate asks /api/estimate/<key> and returns the response and its
 // JSON. An answer the browser kept from before estimates came in dollars is

@@ -38,3 +38,15 @@ func TestOfferLine(t *testing.T) {
 		}
 	}
 }
+
+func TestPriceLine(t *testing.T) {
+	_, from, _ := offerEnd("2027-02-01")
+	for now, want := range map[time.Time]string{
+		time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC): "prices: markup 50 until 1 February 2027 12:00 UTC, in 54 days, then 100 (all prices times 2)",
+		time.Date(2027, 2, 11, 12, 0, 0, 0, time.UTC): "prices: markup 100 since 1 February 2027 12:00 UTC, 10 days ago (50 before)",
+	} {
+		if got := priceLine(50, 100, from, now); got != want {
+			t.Errorf("at %v: %q, want %q", now, got, want)
+		}
+	}
+}

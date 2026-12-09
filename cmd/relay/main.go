@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -136,6 +137,8 @@ func main() {
 	flag.DurationVar(&prices.QueryCPU, "cost-query-cpu", prices.QueryCPU, "CPU charged per filter besides its measured store time")
 	flag.DurationVar(&prices.ConnCPU, "cost-conn-cpu", prices.ConnCPU, "CPU charged per admitted connection (TLS handshake and AUTH)")
 	flag.Float64Var(&prices.Markup, "markup", prices.Markup, "price = cost x markup")
+	nextMarkup := flag.Float64("next-markup", 0, "an announced change of all prices: the markup from -next-markup-from on. While the change is ahead the pages name its day and the prices of then, and what they say a balance lasts counts it")
+	nextFrom := flag.String("next-markup-from", "", "the day, as 2027-02-01, from which -next-markup holds: from 12:00 UTC of it, when the day has begun everywhere. Use before that is charged at -markup")
 	var (
 		btcFixed     = flag.Float64("btc-usd", 0, "fixed BTC price in USD (0: fetch from -price-feed)")
 		priceFeed    = flag.String("price-feed", "https://mempool.space/api/v1/prices", "BTC price feed answering {\"USD\": price}")
@@ -236,6 +239,18 @@ func main() {
 	if !offerDay.IsZero() && (*noGate || !*billingOn) {
 		log.Fatalf("-sponsor-offer-ends needs billing: without it there are no sponsor pools")
 	}
+	// -next-markup and its day, read the same way
+	priceDay, priceFrom, err := offerEnd(*nextFrom)
+	if err != nil {
+		log.Fatalf("-next-markup-from: %v", err)
+	}
+	// written so that NaN fails too
+	if (*nextMarkup != 0) != !priceDay.IsZero() || !(*nextMarkup >= 0) || math.IsInf(*nextMarkup, 0) {
+		log.Fatalf("-next-markup and -next-markup-from go together: a markup above 0 and the day it holds from")
+	}
+	if !priceDay.IsZero() && (*noGate || !*billingOn) {
+		log.Fatalf("-next-markup needs billing: without it nothing is charged")
+	}
 	if !*noGate {
 		file := &gate.FileMembers{Path: *allowFile}
 		var members gate.Members = file
@@ -265,6 +280,9 @@ func main() {
 			}
 			if ledger.RenewsUntil = offerUntil; !offerDay.IsZero() {
 				log.Print(offerLine(offerUntil, time.Now()))
+			}
+			if ledger.NextMarkup, ledger.NextFrom = *nextMarkup, priceFrom; !priceDay.IsZero() {
+				log.Print(priceLine(prices.Markup, *nextMarkup, priceFrom, time.Now()))
 			}
 			if err := ledger.Load(*ledgerPath); err != nil {
 				log.Fatalf("ledger: %v", err) // never start over an unreadable ledger: it would be overwritten
@@ -428,9 +446,7 @@ func main() {
 				pubCfg.MaxDay = billing.FromUSD(*publicMaxDay)
 				pubCfg.Limit = cfg.PageSize
 				pub := &gate.Public{Cfg: pubCfg, Path: *publicPath,
-					Price: func(served, queries int64, work time.Duration, conns int64) float64 {
-						return ledger.Prices.Price(billing.Usage{Served: served, Queries: queries, Work: work, Conns: conns}, 0, 0)
-					},
+					Price: ledger.PriceNow,
 					// a whitelisted key is never billed, so it has nothing to pay public reads with
 					Funded: func(pk nostr.PubKey) bool { return ledger.Funded(pk) && !listed.Banned(pk) && !listed.Free(pk) }}
 				if err := pub.Load(); err != nil {
@@ -467,7 +483,7 @@ func main() {
 				log.Fatalf("notify prefs: %v", err)
 			}
 			ledger.Warn = func(pk nostr.PubKey, state string, a billing.Account) {
-				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a))
+				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a, ledger.Lasts(a.DaysLeft(time.Now()), time.Now())))
 			}
 
 			var backend pay.Backend
@@ -913,7 +929,7 @@ func main() {
 				relay.Info.PostingPolicy = "http" + strings.TrimPrefix(u, "ws") + "/terms"
 			}
 			site.Site = web.Site{RelayURL: *relayURL, Icon: *relayIcon, Image: *socialImage, Contact: *contact,
-				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off", Views: cfg.Views, OfferDay: offerDay}
+				T1Bytes: cfg.T1MessageSize, MaxBytes: relay.MaxMessageSize, Strangers: *strangers != "off", Views: cfg.Views, OfferDay: offerDay, PriceDay: priceDay}
 			for _, u := range strings.Split(*signerRelays, ",") {
 				if u = strings.TrimSpace(u); u == "" {
 					continue
@@ -1016,6 +1032,17 @@ func offerLine(until, now time.Time) string {
 		return fmt.Sprintf("sponsor pools: the introductory offer ends on %s, in %.0f days; pool shares paid from then on go to the relay at their end", when, days)
 	}
 	return fmt.Sprintf("sponsor pools: the introductory offer ended on %s, %.0f days ago; pool shares paid since go to the relay at their end, those paid before stay in their pools", when, -days)
+}
+
+// priceLine is what the log says at the start about -next-markup, for the
+// same reason as offerLine.
+func priceLine(markup, next float64, from, now time.Time) string {
+	when := from.UTC().Format("2 January 2006 15:04 UTC")
+	days := from.Sub(now).Hours() / 24
+	if days > 0 {
+		return fmt.Sprintf("prices: markup %g until %s, in %.0f days, then %g (all prices times %.4g)", markup, when, days, next, next/markup)
+	}
+	return fmt.Sprintf("prices: markup %g since %s, %.0f days ago (%g before)", next, when, -days, markup)
 }
 
 // linkRelays are the relays the member page names in its nostrconnect:// link:
