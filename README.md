@@ -301,8 +301,10 @@ State lives in the working directory (paths are flags):
 - **No BTC price**: without one no invoice is made, on the member page or in
   an invitation. While the feed does not answer, the last price it gave is
   used until it is 6 h old, across restarts too (`-price-file`); a relay
-  that never had one waits for the feed. Billing goes on, as it is in
-  dollars. Use `-btc-usd` if the relay cannot reach the feed.
+  that never had one waits for the feed. After a restart the kept price is
+  used from the first moment, until the feed's first answer replaces it.
+  Billing goes on, as it is in dollars. Use `-btc-usd` if the relay cannot
+  reach the feed.
 
 ## Clients
 

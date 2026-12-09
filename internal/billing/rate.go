@@ -23,14 +23,21 @@ type Rate struct {
 	// it was fetched. Load takes the price from it, so that a relay started
 	// while the feed does not answer goes on with the price it had, for as
 	// long as it would have kept it without the restart.
-	Path string
-	bits atomic.Uint64
-	at   atomic.Int64 // unix time of the last good fetch
+	Path  string
+	bits  atomic.Uint64
+	at    atomic.Int64 // unix time of the last good fetch
+	stale atomic.Int64 // the age, in ns, past which the price is not used; set by Load and Run
 }
 
+// USD is 0 while there is no price or the last one is older than stale: the
+// age is looked at here too, as Run only looks when a fetch has failed, which
+// may be a whole period after the price got too old.
 func (r *Rate) USD() float64 {
 	if r.Fixed > 0 {
 		return r.Fixed
+	}
+	if at, stale := r.at.Load(), time.Duration(r.stale.Load()); at > 0 && stale > 0 && time.Since(time.Unix(at, 0)) > stale {
+		return 0
 	}
 	return math.Float64frombits(r.bits.Load())
 }
@@ -53,6 +60,7 @@ func (r *Rate) Load(stale time.Duration) error {
 	if r.Fixed > 0 || r.Path == "" {
 		return nil
 	}
+	r.stale.Store(int64(stale))
 	b, err := os.ReadFile(r.Path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -100,6 +108,7 @@ func (r *Rate) Run(ctx context.Context, every, stale time.Duration) {
 	if r.Fixed > 0 {
 		return
 	}
+	r.stale.Store(int64(stale))
 	for {
 		if p, err := r.fetch(ctx); err != nil {
 			log.Printf("btc price: %v", err)

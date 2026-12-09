@@ -188,13 +188,43 @@ func TestRateFixedAndNoPath(t *testing.T) {
 	go n.Run(ctx, time.Hour, time.Hour)
 	until(t, "a price without a writable file", func() bool { return n.USD() == 61234 })
 
+	// no path: nothing is written, not into the working directory either
+	cwd := t.TempDir()
+	t.Chdir(cwd)
 	o := &Rate{URL: srv.URL}
 	if err := o.Load(time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	go o.Run(ctx, time.Hour, time.Hour)
+	octx, ostop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { o.Run(octx, time.Hour, time.Hour); close(done) }()
 	until(t, "a price without a file", func() bool { return o.USD() == 61234 })
+	ostop()
+	<-done // Run is past its save
 	if es, _ := os.ReadDir(dir); len(es) != 1 {
 		t.Fatalf("files written without a path: %v", es)
+	}
+	if es, _ := os.ReadDir(cwd); len(es) != 0 {
+		t.Fatalf("files written without a path, into the working directory: %v", es)
+	}
+}
+
+// A kept price is not used past stale, even while Run waits a whole period
+// for its next look.
+func TestRateStaleBetweenFetches(t *testing.T) {
+	srv, _ := feed(t) // down
+	path := filepath.Join(t.TempDir(), "p.json")
+	stale := time.Hour
+	kept(t, path, 50000, time.Now().Add(-stale+2*time.Second))
+	r := &Rate{URL: srv.URL, Path: path}
+	if err := r.Load(stale); err != nil || r.USD() != 50000 {
+		t.Fatalf("young enough by 2 s: err %v, price %v", err, r.USD())
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go r.Run(ctx, time.Hour, stale) // one failed fetch now, the next in an hour
+	time.Sleep(3 * time.Second)
+	if p := r.USD(); p != 0 {
+		t.Fatalf("a price past stale is still used: %v", p)
 	}
 }
