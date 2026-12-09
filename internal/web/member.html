@@ -52,6 +52,18 @@ h1 { font-size: clamp(2.1rem, 5.4vw, 3.4rem); line-height: 1.05; color: var(--tu
 label { display: block; font-weight: 600; margin: 1rem 0 .3rem; }
 .row input[type=text], .row input[type=number], .row input[type=email], textarea, #rsUrl { width: 100%; padding: .7rem .8rem; font: inherit; color: var(--ink); background: var(--snow); border: 1px solid var(--line); border-radius: .5rem; }
 textarea { resize: vertical; }
+#ownState:empty { display: none; }
+#ownOpen, #dropOwn { margin: 0 .5rem .5rem 0; }
+#ownPick { margin-top: 1.5rem; }
+#ownList { list-style: none; margin: .6rem 0 0; padding: 0; max-height: 23rem; overflow-y: auto; border: 1px solid var(--line); border-radius: .5rem; }
+#ownList:empty { display: none; }
+#ownList li + li { border-top: 1px solid var(--line); }
+#ownList label { display: flex; gap: .7rem; align-items: baseline; margin: 0; padding: .55rem .8rem; font-weight: 400; cursor: pointer; }
+#ownList input { flex: none; }
+#ownList .n { font-weight: 600; overflow-wrap: anywhere; }
+#ownList .n.none { font-weight: 400; color: var(--slate); }
+#ownList .k { margin-left: auto; padding-left: .5rem; color: var(--slate); font-size: .9rem; white-space: nowrap; }
+#ownPick .btn { margin-top: 1rem; }
 button.plain { font: 600 1rem/1.2 var(--body); color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: .5rem; padding: .78rem 1rem; cursor: pointer; }
 button.plain:hover { border-color: var(--slate); }
 button[disabled] { opacity: .6; cursor: progress; }
@@ -286,12 +298,20 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
   {{if .OwnLists}}<section class="row" id="own" hidden>
     <h2>Whom your pool sponsors</h2>
     <div class="body">
-      <p>Your sponsor pool is open to everyone you follow, unless you name the keys here. With a list of your own, only the keys on it are sponsored, and whom you follow no longer counts. The list is kept on this relay and is not published; the relay may tell a key on it that you sponsor it.</p>
-      <label for="ownKeys">Keys your pool sponsors, one npub per line. What you write after an npub is a note to yourself, like a name.</label>
-      <textarea id="ownKeys" rows="8" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="npub1… Alice"></textarea>
-      <button class="btn" id="saveOwn" type="button">Save my list</button>
-      <button class="plain" id="dropOwn" type="button" hidden>Sponsor everyone I follow again</button>
       <p id="ownState" role="status"></p>
+      <button class="plain" id="ownOpen" type="button">Choose instead</button>
+      <button class="plain" id="dropOwn" type="button" hidden>Sponsor everyone I follow again</button>
+      <div id="ownPick" hidden>
+        <p>Tick the people your pool pays for. With a list, only they are sponsored, and nobody else you follow. The list is kept on this relay and is not published; the relay may tell someone on it that you sponsor them.</p>
+        <label for="ownFind">Search by name or npub</label>
+        <input id="ownFind" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <p id="ownCount" class="fine"></p>
+        <ul id="ownList"></ul>
+        <p id="ownMore" class="fine" hidden></p>
+        <button class="btn" id="saveOwn" type="button">Save my list</button>
+        <button class="plain" id="ownCancel" type="button">Cancel</button>
+        <p id="ownSay" role="status"></p>
+      </div>
     </div>
   </section>{{end}}
   <section class="row" id="public" hidden>
@@ -321,6 +341,9 @@ const SIGNER_JS = {{.SignerJS}}, SIGNER_RELAYS = {{.SignerRelays}} || []; // the
 const P = {{.Sheet}}; // prices, limits and what the relay offers, as of when the page was made
 let pollTimer = null;
 let ownOn = false; // the key signed in has a list of its own for its sponsor pool
+const PROFILE_RELAYS = {{.Site.ProfileRelays}} || []; // asked for the names of the keys a member follows
+let ownList = null; // that list as the account last gave it
+let pick = null; // the chooser while it is open: the keys to choose from, and which are ticked
 let invoiceKey = ''; // whose balance the invoice on the page tops up
 
 // one way to write numbers, whatever the browser's language: amounts stand
@@ -707,7 +730,7 @@ function signOut(text) {
   if (offering) offering.abort();
   remote = me = acctKey = null;
   $('key').readOnly = false;
-  if ($('own')) { $('own').hidden = true; $('ownKeys').value = ''; delete $('ownKeys').dataset.shown; ownOn = false; amountChanged(); }
+  if ($('own')) { $('own').hidden = true; closePick(); ownList = null; ownOn = false; amountChanged(); }
   $('acct').hidden = $('signin').hidden = $('rs').hidden = $('signout').hidden = $('notify').hidden = $('public').hidden = true;
   $('ways').hidden = $('lede').hidden = false;
   $('keyLabel').textContent = LABEL;
@@ -892,28 +915,28 @@ async function account(quiet) {
   $('emailBox').hidden = m !== 'email';
 }
 
-// showOwn fills the form for the member's own list of sponsored keys, if
-// the relay offers one and the key paid into a pool. saved: it comes from
-// a change made here just now. What the member typed and did not save is
-// left alone when the account is merely fetched again, as after a payment.
+// showOwn says whom the member's pool sponsors: everyone it follows, or the
+// list it made, if the relay keeps such lists and the key paid into a pool.
+// saved: it comes from a change made here just now. A chooser that is open
+// is left alone when the account is merely fetched again, as after a
+// payment: what the member ticked and did not save stays.
 function showOwn(o, saved) {
   if (!$('own')) return;
   const on = !!o && o.allowed;
   $('own').hidden = !on;
   ownOn = on && o.own;
   amountChanged();
-  if (!on) return;
-  const f = $('ownKeys'), text = o.keys.map(k => k.npub + (k.note ? ' ' + k.note : '')).join('\n');
-  const typed = !saved && f.dataset.shown !== undefined && f.value !== f.dataset.shown;
-  if (!typed) f.value = text;
-  f.dataset.shown = text;
-  $('dropOwn').hidden = !o.own;
-  if (typed) return;
+  if (!on) { closePick(); ownList = null; return; }
+  ownList = o;
+  if (pick && !saved) return;
+  closePick();
   const n = o.keys.length;
+  $('ownOpen').textContent = o.own ? 'Change my list' : 'Choose instead';
+  $('dropOwn').hidden = !o.own;
   $('ownState').textContent = (saved ? 'Saved. ' : '')
-    + (!o.own ? 'You have no list of your own: your pool is open to everyone you follow.'
+    + (!o.own ? 'Your pool sponsors everyone you follow.'
       : n === 0 ? 'Your list is empty, so your pool sponsors nobody.{{if and .PoolFor (not .Sheet.PoolRenews)}} What nobody uses of a top-up’s pool share in {{.PoolFor}} stays with the relay.{{end}}'
-      : 'Your own list counts, with ' + (n === 1 ? 'one key' : fmt(n, 0) + ' keys') + ': your pool sponsors nobody else.')
+      : 'Your pool sponsors the ' + (n === 1 ? 'one person' : fmt(n, 0) + ' people') + ' on your list, and nobody else.')
     + (saved ? ' Lists are read every few minutes, so the change takes that long to count.' : '');
   $('ownState').className = saved ? 'ok' : '';
   if (saved) { // what the account says about the pool is from before the change
@@ -926,22 +949,190 @@ function showOwn(o, saved) {
   }
 }
 
-// saveOwn sends the lines of the form as the member's own list: the first
-// word of a line is the key, the rest the note. drop: no list any more.
-async function saveOwn(drop) {
-  const say = (text) => { $('ownState').textContent = text; $('ownState').className = 'err'; };
-  let r, j;
-  if (drop) [r, j] = await authed('DELETE', '/api/sponsored', undefined, acctKey);
-  else {
-    const text = $('ownKeys').value;
-    // a secret key is not sent anywhere, also not here, wherever in a line it stands
-    if (/(^|[\s:])nsec1[0-9a-z]{20,}/i.test(text)) return say('The list holds a secret key (nsec). Remove it: a list holds public keys (npub), and a secret key belongs nowhere but in your signer.');
-    const keys = text.split(/[\n\r\u2028\u2029]+/).map(x => x.trim()).filter(x => x).map(x => { const i = x.search(/\s/); return i < 0 ? { key: x, note: '' } : { key: x.slice(0, i), note: x.slice(i).trim() }; });
-    if (!keys.length && !confirm('Save an empty list? Your pool then sponsors nobody, also not the people you follow.')) return;
-    [r, j] = await authed('PUT', '/api/sponsored', JSON.stringify({ keys }), acctKey);
+// hexOf is the public key an npub stands for, or '' for anything else: the
+// reverse of npub(), which also checks the checksum here.
+function hexOf(text) {
+  if (!/^npub1[023456789ac-hj-np-z]{58}$/.test(text)) return '';
+  let hex = '', acc = 0, bits = 0;
+  for (const c of text.slice(5, 57)) {
+    acc = ((acc << 5) | 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'.indexOf(c)) & 0xfff;
+    for (bits += 5; bits >= 4; bits -= 4) hex += ((acc >> (bits - 4)) & 15).toString(16);
   }
+  hex = hex.slice(0, 64);
+  return npub(hex) === text ? hex : '';
+}
+
+// nameOf is the name a profile (kind 0) gives, as one line of plain text
+// that fits a note on the list; '' if it gives none.
+function nameOf(content) {
+  let m;
+  try { m = JSON.parse(content); } catch { return ''; }
+  const n = m && [m.display_name, m.displayName, m.name].find(x => typeof x === 'string' && x.trim());
+  if (!n) return '';
+  return [...n.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim()].slice(0, ownList ? ownList.max_note : 60).join('').trim();
+}
+
+function sayPick(text, cls) { $('ownSay').textContent = text; $('ownSay').className = cls || ''; }
+
+function closePick() {
+  pick = null;
+  if (!$('ownPick')) return;
+  $('ownPick').hidden = true;
+  $('ownOpen').hidden = false;
+  $('ownOpen').disabled = false;
+  $('ownList').replaceChildren();
+  $('ownFind').value = '';
+  sayPick('');
+}
+
+// openPick shows the keys to choose from: those the member follows, as the
+// relay's own copy of its follow list has them, and those on its list
+// already. Their names come from public relays afterwards.
+async function openPick() {
+  if (pick || !ownList) return;
+  $('ownOpen').disabled = true;
+  const [r, j] = await authed('GET', '/api/sponsored/follows', undefined, acctKey);
+  $('ownOpen').disabled = false;
+  if (!r.ok) { $('ownState').textContent = j.error; $('ownState').className = 'err'; return; }
+  if (pick || !ownList) return;
+  const rows = new Map();
+  for (const hex of j.follows) rows.set(hex, { hex, npub: npub(hex), name: '', on: false, follow: true });
+  for (const k of ownList.keys) {
+    if (!rows.has(k.hex)) rows.set(k.hex, { hex: k.hex, npub: k.npub, name: '', on: false, follow: false });
+    const x = rows.get(k.hex);
+    x.on = x.was = true;
+    x.name = k.note;
+  }
+  pick = { rows, known: j.known, follows: j.follows.length, got: new Set(), loading: false };
+  $('ownState').textContent = ''; $('ownState').className = '';
+  $('ownOpen').hidden = $('dropOwn').hidden = true;
+  $('ownPick').hidden = false;
+  drawPick();
+  loadNames(pick, [...rows.keys()]);
+}
+
+// drawPick lists the keys that match the search: the ticked ones first,
+// then by name. The list is long for some, so it shows the first hundred.
+function drawPick() {
+  const p = pick;
+  if (!p) return;
+  const q = $('ownFind').value.trim().toLowerCase();
+  // someone the member does not follow is added by its npub
+  // and is forgotten again when it was not ticked
+  const typed = hexOf(q);
+  for (const x of p.rows.values()) if (!x.follow && !x.on && !x.was && x.hex !== typed) p.rows.delete(x.hex);
+  if (typed && !p.rows.has(typed) && typed !== acctKey) {
+    p.rows.set(typed, { hex: typed, npub: q, name: '', on: false, follow: false });
+    if (!p.loading) loadNames(p, [typed]);
+  }
+  const all = [...p.rows.values()];
+  const hit = all.filter(x => !q || x.name.toLowerCase().includes(q) || x.npub.includes(q) || x.hex === q);
+  hit.sort((a, b) => (b.on - a.on) || (!a.name - !b.name) || a.name.localeCompare(b.name) || (a.npub < b.npub ? -1 : 1));
+  const most = 100;
+  $('ownList').replaceChildren(...hit.slice(0, most).map(x => {
+    const li = document.createElement('li'), label = document.createElement('label'), box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = x.on;
+    box.onchange = () => { x.on = box.checked; countPick(); };
+    const n = document.createElement('span'), k = document.createElement('span');
+    n.className = x.name ? 'n' : 'n none'; k.className = 'k';
+    x.el = n;
+    n.textContent = x.name || (!x.follow ? 'Not someone you follow' : p.loading ? '…' : 'No name found');
+    k.textContent = x.npub.slice(0, 10) + '…' + x.npub.slice(-6) + (x.name && !x.follow ? ', not followed' : '');
+    k.title = x.npub;
+    label.append(box, n, k);
+    li.append(label);
+    return li;
+  }));
+  $('ownMore').hidden = hit.length <= most;
+  $('ownMore').textContent = 'And ' + fmt(hit.length - most, 0) + ' more: search to find them.';
+  if (/^nsec1/.test(q)) sayPick('That is a secret key (nsec). It was not sent anywhere. Never type it into a page: it belongs nowhere but in your signer.', 'err');
+  else if (q && !hit.length) sayPick(/^npub1/.test(q) ? (typed === acctKey ? 'That is your own key: a sponsor pool pays for others.' : 'That is not a whole npub.') : 'Nobody you follow matches.' + (p.loading ? ' Names are still loading.' : ' To add someone you do not follow, paste their npub.'));
+  else sayPick('');
+  countPick();
+}
+
+function countPick() {
+  const p = pick;
+  if (!p) return;
+  const n = [...p.rows.values()].filter(x => x.on).length;
+  $('ownCount').textContent = (!p.known ? 'The relay has no follow list of yours yet. It looks for one every few minutes. '
+      : p.follows === 0 ? 'You follow nobody. '
+      : 'You follow ' + (p.follows === 1 ? 'one person' : fmt(p.follows, 0) + ' people') + '. ')
+    + (n === 0 ? 'Nobody is ticked.' : n === 1 ? 'One is ticked.' : fmt(n, 0) + ' are ticked.')
+    + (p.loading ? ' Loading names…' : '');
+}
+
+// loadNames asks the profile relays for the names of keys in the chooser,
+// one relay after the other, each for the keys the ones before had no
+// profile of. The profiles are not verified: a name is a help to find
+// somebody, the key next to it is what gets sponsored, and the keys come
+// from this relay.
+async function loadNames(p, keys) {
+  if (!PROFILE_RELAYS.length || !keys.length) return;
+  p.loading = true;
+  countPick();
+  const got = p.got;
+  for (const url of PROFILE_RELAYS) {
+    const want = keys.filter(k => !got.has(k) && p.rows.has(k));
+    if (!want.length || pick !== p) break;
+    await new Promise(done => {
+      let ws, next = 0, open = 0, timer;
+      const end = () => { clearTimeout(timer); try { ws.close(); } catch {} done(); };
+      const more = () => { // three batches of authors at a time
+        clearTimeout(timer);
+        if (pick !== p) return end();
+        while (open < 3 && next < want.length) {
+          ws.send(JSON.stringify(['REQ', 'n' + next, { kinds: [0], authors: want.slice(next, next + 150) }]));
+          next += 150; open++;
+        }
+        if (!open) return end();
+        timer = setTimeout(end, 8000); // a relay that stops answering
+      };
+      try { ws = new WebSocket(url); } catch { return done(); }
+      timer = setTimeout(end, 6000);
+      ws.onopen = more;
+      ws.onerror = ws.onclose = end;
+      ws.onmessage = (m) => {
+        let d;
+        try { d = JSON.parse(m.data); } catch { return; }
+        if (d[0] === 'EVENT' && d[2] && d[2].kind === 0) {
+          const x = p.rows.get(d[2].pubkey), name = x && !got.has(x.hex) && typeof d[2].content === 'string' ? nameOf(d[2].content) : '';
+          if (!name) return;
+          got.add(x.hex);
+          x.name = name;
+          if (x.el && x.el.isConnected) { x.el.textContent = name; x.el.className = 'n'; }
+        } else if (d[0] === 'EOSE' || d[0] === 'CLOSED') {
+          if (d[0] === 'EOSE') ws.send(JSON.stringify(['CLOSE', d[1]]));
+          open--;
+          more();
+        }
+      };
+    });
+  }
+  if (pick !== p) return;
+  p.loading = false;
+  drawPick(); // now in the order of the names
+}
+
+// saveOwn stores the ticked keys as the member's list, each with its name
+// as the note. drop: no list any more, everyone it follows is sponsored.
+async function saveOwn(drop) {
+  let r, j;
+  if (drop) {
+    [r, j] = await authed('DELETE', '/api/sponsored', undefined, acctKey);
+    if (!r.ok) { $('ownState').textContent = j.error; $('ownState').className = 'err'; return; }
+    return showOwn(j, true);
+  }
+  if (!pick) return;
+  const keys = [...pick.rows.values()].filter(x => x.on).map(x => ({ key: x.npub, note: x.name }));
+  if (keys.length > ownList.max) return sayPick('A list holds ' + fmt(ownList.max, 0) + ' keys at most, and ' + fmt(keys.length, 0) + ' are ticked.', 'err');
+  if (!keys.length && !confirm('Save an empty list? Your pool then sponsors nobody, also not the people you follow.')) return;
+  $('saveOwn').disabled = true;
+  [r, j] = await authed('PUT', '/api/sponsored', JSON.stringify({ keys }), acctKey);
+  $('saveOwn').disabled = false;
   if (r.ok) return showOwn(j, true);
-  say(j.error);
+  sayPick(j.error, 'err');
 }
 
 // showPublic fills the public reads form from the account, if the relay offers them.
@@ -1006,7 +1197,13 @@ $('key').oninput = () => { sayKey(''); shown(); };
 $('key').onchange = () => setTimeout(who, 400);
 $('saveNotify').onclick = saveNotify;
 $('savePublic').onclick = savePublic;
-if ($('own')) { $('saveOwn').onclick = () => saveOwn(false); $('dropOwn').onclick = () => saveOwn(true); }
+if ($('own')) {
+  $('ownOpen').onclick = openPick;
+  $('ownCancel').onclick = () => { closePick(); showOwn(ownList, false); };
+  $('ownFind').oninput = drawPick;
+  $('saveOwn').onclick = () => saveOwn(false);
+  $('dropOwn').onclick = () => saveOwn(true);
+}
 $('copy').onclick = (e) => { e.preventDefault(); navigator.clipboard.writeText($('bolt').textContent); };
 // copies what el holds and says so on the button for a moment
 function copier(btn, el, label, what) {

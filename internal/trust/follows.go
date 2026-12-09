@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -132,4 +133,37 @@ func WriteAtomic(path string, b []byte) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+// ListsFile is the relay's view of the follow lists the job keeps: read
+// again when the file changed, looked at once a second at most.
+type ListsFile struct {
+	Path string
+
+	mu     sync.Mutex
+	looked time.Time
+	mod    time.Time
+	size   int64
+	lists  map[nostr.PubKey]nostr.Event
+}
+
+// Get returns the keys pk follows as the job last read them: each once, and
+// without pk itself, as the job counts them. ok is false for a key the job
+// has no follow list of.
+func (f *ListsFile) Get(pk nostr.PubKey) (follows []nostr.PubKey, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if now := time.Now(); now.Sub(f.looked) >= time.Second {
+		f.looked = now
+		if st, err := os.Stat(f.Path); err == nil && (!st.ModTime().Equal(f.mod) || st.Size() != f.size) {
+			if fresh, err := LoadLists(f.Path); err == nil {
+				f.lists, f.mod, f.size = fresh, st.ModTime(), st.Size()
+			}
+		}
+	}
+	e, ok := f.lists[pk]
+	if !ok {
+		return nil, false
+	}
+	return distinct(Follows(e), pk), true
 }

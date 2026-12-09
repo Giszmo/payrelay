@@ -897,13 +897,15 @@ func TestPagesOfferTheOwnListOnlyWhereItIsKept(t *testing.T) {
 		"member": {
 			`<section class="row" id="own" hidden>`,
 			`<h2>Whom your pool sponsors</h2>`,
-			"With a list of your own, only the keys on it are sponsored, and whom you follow no longer counts.",
+			"With a list, only they are sponsored, and nobody else you follow.",
+			`<button class="plain" id="ownOpen" type="button">Choose instead</button>`,
 			`<button class="plain" id="dropOwn" type="button" hidden>Sponsor everyone I follow again</button>`,
 			"or the keys you name instead once you have paid",
 			"If you follow, or name, fewer than 10 people, each of them can use an even share instead.",
 		},
 		"terms": {
 			"A key that paid into a sponsor pool can name the keys the pool is open to, on the member page.",
+			"A sponsor pool is for other people: sponsoring a key of your own, by following or by naming it, is not allowed.",
 		},
 	}
 	before := pages()

@@ -84,6 +84,11 @@ type Site struct {
 	// no such link, and a signer's bunker:// address still works, since it
 	// names its own relays.
 	SignerRelays []string
+	// ProfileRelays are public relays that keep profiles (kind 0): the
+	// member page asks them for the names of the keys a member follows,
+	// when the member chooses whom its pool sponsors. None: the page shows
+	// those keys without names.
+	ProfileRelays []string
 	// OfferDay is the day the introductory offer on sponsor pools ends, as
 	// the pages name it: the relay keeps nothing of the pool share of a
 	// top-up paid before it. The ledger's RenewsUntil is what ends it.
@@ -801,7 +806,7 @@ func (s *Server) renderFor(w http.ResponseWriter, name string, v view, cache str
 	connect := ""
 	if v.SignerJS != "" {
 		connect = "; connect-src 'self' https: wss:"
-		if slices.ContainsFunc(v.SignerRelays, func(u string) bool { return strings.HasPrefix(u, "ws://") }) {
+		if slices.ContainsFunc(slices.Concat(v.SignerRelays, v.ProfileRelays), func(u string) bool { return strings.HasPrefix(u, "ws://") }) {
 			connect += " ws:" // a test setup without TLS
 		}
 	}

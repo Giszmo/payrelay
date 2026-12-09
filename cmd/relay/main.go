@@ -114,6 +114,7 @@ func main() {
 		blackFile   = flag.String("blacklist", "blacklist.txt", "hex pubkeys that are never members and may not write, whatever they paid; reloaded with the member file")
 		sponsorPath = flag.String("sponsors", "sponsors.json", "who sponsors whom, from the trust job, reloaded with the member file")
 		ownPath     = flag.String("sponsored-lists", "sponsored.json", "the lists members make for their sponsor pools on the member page, owned by this process and read by the trust job: a member with one sponsors the keys on it and not the keys it follows (\"\": the page offers none)")
+		followsPath = flag.String("follow-lists", "follow-lists.json", "the follow lists the trust job keeps (its -lists), only read here: a member choosing whom its pool sponsors is offered the keys it follows (\"\": the page offers no keys to choose from)")
 		poolsPath   = flag.String("pools", "pools.json", "what the trust job found for each payer's sponsor pool, which the member page tells the payer (\"\": it says nothing)")
 		poolShare   = flag.Float64("sponsor-share", billing.DefaultShare, "share of every payment that goes to the payer's sponsor pool instead of its balance")
 		maxDraw     = flag.Float64("sponsor-max-draw", billing.DefaultMaxDraw, "the most one follow may draw from a sponsor, as a share of all the sponsor put into its pool (with -sponsor-pool-life: of the pool share of each payment)")
@@ -178,6 +179,7 @@ func main() {
 	flag.DurationVar(&capCfg.Cooldown, "capacity-cooldown", capCfg.Cooldown, "how long new t1 signups stay closed after a trigger")
 	estRelays := flag.String("estimate-relays", "wss://relay.primal.net,wss://nos.lol,wss://relay.damus.io", "public relays the pages' cost estimate reads a key's activity from, the first that answers; an aggregator first (\"\": no estimate is offered)")
 	estPerMinute := flag.Int("estimates-per-minute", 10, "cost estimates looked up per minute; each is some thirty queries to -estimate-relays. Answers are kept for six hours")
+	profileRelays := flag.String("profile-relays", "wss://purplepag.es,wss://relay.primal.net,wss://nos.lol", "public relays that keep profiles (kind 0): the member page asks them, from the member's browser, for the names of the keys a member follows when it chooses whom its pool sponsors (\"\": the page shows the keys without names)")
 	signerRelays := flag.String("signer-relays", "wss://relay.primal.net,wss://nos.lol", "public relays that carry remote signer messages (NIP-46, kind 24133) for anybody: the member page names them in the nostrconnect:// link it makes for a signer app, after this relay if -signer-messages is on (\"\": no such link, only a signer's bunker:// address)")
 	listRelays := flag.String("list-relays", "wss://purplepag.es,wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net", "public relays that keep relay lists (kind 10002): asked whether a member's list names this relay, which the member page and the message after a first payment say, and how many keys' lists do; needs -relay-url (\"\": not asked)")
 	listPrivate := flag.Bool("list-relays-private", false, "for tests on one machine only: relays that somebody's relay list names may be at ws:// and at addresses of this machine and of private networks")
@@ -691,6 +693,9 @@ func main() {
 						log.Printf("SPONSORED LISTS OFF: %v. Members cannot see or change their lists, and the trust job writes nothing new, until the file is repaired or moved away", err)
 					} else {
 						site.Own = own
+						if *followsPath != "" {
+							site.Follows = (&trust.ListsFile{Path: *followsPath}).Get
+						}
 					}
 				}
 				site.Public = g.Public
@@ -953,6 +958,16 @@ func main() {
 				site.Site.SignerRelays = append(site.Site.SignerRelays, u)
 			}
 			site.Site.SignerRelays = linkRelays(*relayURL, g.Signers != nil, site.Site.SignerRelays)
+			for _, u := range strings.Split(*profileRelays, ",") {
+				if u = strings.TrimSpace(u); u == "" {
+					continue
+				}
+				// the member page connects to them
+				if p, err := url.Parse(u); err != nil || (p.Scheme != "wss" && p.Scheme != "ws") || p.Host == "" {
+					log.Fatalf("-profile-relays: %q is not a ws:// or wss:// address", u)
+				}
+				site.Site.ProfileRelays = append(site.Site.ProfileRelays, u)
+			}
 			if g.Public != nil {
 				site.Site.PublicReads, site.Site.PublicShare = true, pubCfg.IPShare
 			}

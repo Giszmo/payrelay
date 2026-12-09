@@ -56,6 +56,10 @@ type Server struct {
 	// Own, when set, holds the lists members make for their sponsor pools:
 	// a member with one sponsors the keys on it and not the keys it follows.
 	Own *trust.OwnFile
+	// Follows, when set, gives the keys a payer follows as the trust job
+	// last read them: what a member chooses its list from. ok is false for
+	// a key the job has no follow list of.
+	Follows func(pk nostr.PubKey) (follows []nostr.PubKey, ok bool)
 	// Public, when set, holds the members' public-read settings.
 	Public *gate.Public
 	// Estimates, when set, answers what a key's public activity would cost.
@@ -153,6 +157,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	if s.Own != nil {
 		mux.HandleFunc("PUT /api/sponsored", s.setOwn)
 		mux.HandleFunc("DELETE /api/sponsored", s.dropOwn)
+		mux.HandleFunc("GET /api/sponsored/follows", s.ownFollows)
 	}
 	if s.Estimates != nil {
 		mux.HandleFunc("GET /api/estimate/{key}", s.estimate)
@@ -450,7 +455,7 @@ func (s *Server) ownInfo(pk nostr.PubKey) map[string]any {
 	keys := make([]map[string]string, 0, len(l.Keys))
 	for _, e := range l.Keys {
 		if k, err := nostr.PubKeyFromHex(e.Key); err == nil {
-			keys = append(keys, map[string]string{"npub": nip19.EncodeNpub(k), "note": e.Note})
+			keys = append(keys, map[string]string{"npub": nip19.EncodeNpub(k), "hex": k.Hex(), "note": e.Note})
 		}
 	}
 	a, _ := s.Ledger.Account(pk)
@@ -511,6 +516,33 @@ func (s *Server) setOwn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, s.ownInfo(pk))
+}
+
+// ownFollows tells the signer whom it follows, as the trust job last read
+// its follow list: the keys the member page offers to choose from. It is
+// the job's copy and not one the page looks up, so the page shows what
+// counts here. known false: the job has no follow list of the signer.
+func (s *Server) ownFollows(w http.ResponseWriter, r *http.Request) {
+	pk, err := s.auth(r, nil)
+	if err != nil {
+		fail(w, http.StatusUnauthorized, err)
+		return
+	}
+	// as with the list itself: only who has a pool gets an answer
+	if a, _ := s.Ledger.Account(pk); a.PoolPutIn() <= 0 {
+		fail(w, http.StatusPaymentRequired, errors.New("the list is for your sponsor pool: top up first"))
+		return
+	}
+	var follows []nostr.PubKey
+	known := false
+	if s.Follows != nil {
+		follows, known = s.Follows(pk)
+	}
+	keys := make([]string, len(follows))
+	for i, f := range follows {
+		keys[i] = f.Hex()
+	}
+	writeJSON(w, map[string]any{"known": known, "follows": keys})
 }
 
 // failOwn answers a list that was not stored: what is wrong with it to the

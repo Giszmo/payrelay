@@ -870,3 +870,82 @@ func TestMemberNamesTheKeysItsPoolSponsors(t *testing.T) {
 		t.Fatalf("no sponsor share: %v", a["sponsored"])
 	}
 }
+
+// A member choosing whom its pool sponsors is offered the keys it follows, as
+// the trust job has them: only the member is told, and only one with a pool.
+func TestMemberIsToldWhomItFollows(t *testing.T) {
+	_, l, _, s := newSite(t)
+	dir := t.TempDir()
+	own, err := trust.OpenOwn(filepath.Join(dir, "sponsored.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Own = own
+	lists := filepath.Join(dir, "follow-lists.json")
+	s.Follows = (&trust.ListsFile{Path: lists}).Get
+	mux := http.NewServeMux()
+	s.Register(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	sk, other := nostr.Generate(), nostr.Generate()
+	pk := nostr.GetPublicKey(sk)
+	a1, a2 := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	asked := 0
+	get := func(sk nostr.SecretKey) (int, map[string]any) {
+		t.Helper()
+		asked++
+		return do(t, signed(t, sk, "GET", srv.URL+"/api/sponsored/follows", nil, func(e *nostr.Event) {
+			e.Tags = append(e.Tags, nostr.Tag{"nonce", strconv.Itoa(asked)})
+		}))
+	}
+	req, _ := http.NewRequest("GET", srv.URL+"/api/sponsored/follows", nil)
+	if code, _ := do(t, req); code != 401 {
+		t.Fatalf("unsigned: %d", code)
+	}
+	if code, e := get(sk); code != 402 || !strings.Contains(e["error"].(string), "top up first") {
+		t.Fatalf("without a pool: %d %v", code, e)
+	}
+	l.Credit(pk, 1_000_000_000)
+	// the job has not read a follow list of this key yet
+	if code, got := get(sk); code != 200 || got["known"] != false || len(got["follows"].([]any)) != 0 {
+		t.Fatalf("before the job has a list: %d %v", code, got)
+	}
+	// it follows a1 twice, a2 and itself: each counts once, the key itself not
+	k3 := nostr.Event{Kind: 3, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"p", a1.Hex()}, {"p", a2.Hex()}, {"p", a1.Hex()}, {"p", pk.Hex()}, {"p", "not a key"}}}
+	if err := k3.Sign(sk); err != nil {
+		t.Fatal(err)
+	}
+	theirs := nostr.Event{Kind: 3, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"p", pk.Hex()}}}
+	if err := theirs.Sign(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := trust.SaveLists(lists, map[nostr.PubKey]nostr.Event{pk: k3, nostr.GetPublicKey(other): theirs}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond) // the file is looked at once a second
+	code, got := get(sk)
+	f, _ := got["follows"].([]any)
+	if code != 200 || got["known"] != true || len(f) != 2 || f[0] != a1.Hex() || f[1] != a2.Hex() {
+		t.Fatalf("with a list: %d %v", code, got)
+	}
+	// nobody is told whom somebody else follows: the answer is the signer's own
+	l.Credit(nostr.GetPublicKey(other), 1_000_000_000)
+	if _, got := get(other); len(got["follows"].([]any)) != 1 || got["follows"].([]any)[0] != pk.Hex() {
+		t.Fatalf("another signer: %v", got)
+	}
+	// the account names each key on a list by npub and hex, which the page matches against the follows
+	asked++
+	if code, _ := do(t, signed(t, sk, "PUT", srv.URL+"/api/sponsored", []byte(`{"keys":[{"key":"`+nip19.EncodeNpub(a2)+`","note":"Two"}]}`), func(e *nostr.Event) {
+		e.Tags = append(e.Tags, nostr.Tag{"nonce", strconv.Itoa(asked)})
+	})); code != 200 {
+		t.Fatalf("save: %d", code)
+	}
+	asked++
+	_, acct := do(t, signed(t, sk, "GET", srv.URL+"/api/account", nil, func(e *nostr.Event) {
+		e.Tags = append(e.Tags, nostr.Tag{"nonce", strconv.Itoa(asked)})
+	}))
+	k := acct["sponsored"].(map[string]any)["keys"].([]any)[0].(map[string]any)
+	if k["hex"] != a2.Hex() || k["npub"] != nip19.EncodeNpub(a2) || k["note"] != "Two" {
+		t.Fatalf("the account names the key as %v", k)
+	}
+}
