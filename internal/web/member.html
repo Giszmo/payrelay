@@ -1079,12 +1079,15 @@ async function loadNames(p, keys) {
     await new Promise(done => {
       let ws, next = 0, open = 0, timer;
       const end = () => { clearTimeout(timer); try { ws.close(); } catch {} done(); };
-      const more = () => { // three batches of authors at a time
+      // three batches of authors at a time, each small enough for the
+      // relays that give a hundred events to a request at most
+      const more = () => {
         clearTimeout(timer);
         if (pick !== p) return end();
         while (open < 3 && next < want.length) {
-          ws.send(JSON.stringify(['REQ', 'n' + next, { kinds: [0], authors: want.slice(next, next + 150) }]));
-          next += 150; open++;
+          const authors = want.slice(next, next + 100);
+          ws.send(JSON.stringify(['REQ', 'n' + next, { kinds: [0], authors, limit: authors.length }]));
+          next += 100; open++;
         }
         if (!open) return end();
         timer = setTimeout(end, 8000); // a relay that stops answering
