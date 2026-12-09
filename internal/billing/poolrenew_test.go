@@ -974,3 +974,46 @@ func TestTheOfferEndsOnItsDay(t *testing.T) {
 		t.Fatal("an end made an offer")
 	}
 }
+
+// A member who topped up before and after the end of the offer has a pool
+// that stays and a pool share that goes to the relay after its life. What
+// the follows use comes out of the second first, whichever ends first, so
+// that as little as can be goes to the relay.
+func TestWhatWouldGoToTheRelayIsDrawnFirst(t *testing.T) {
+	l, now, _ := renewLedger()
+	end := now.Add(10 * 24 * time.Hour)
+	l.RenewsUntil = end
+	alice := key()
+	l.Credit(alice, 1_000_000) // 500,000 that stay, ending first
+	f := followers(l, alice, 20)[0]
+	*now = end.Add(2 * 24 * time.Hour)
+	l.Credit(alice, 1_000_000) // 500,000 that go to the relay in a month
+	parts := func() (stays, goes PoolPart) {
+		a, _ := l.Account(alice)
+		if len(a.Parts) != 2 || a.Parts[0].ToRelay || !a.Parts[1].ToRelay || a.Parts[0].Ends >= a.Parts[1].Ends {
+			t.Fatalf("parts %+v", a.Parts)
+		}
+		return a.Parts[0], a.Parts[1]
+	}
+	// the follow may draw a tenth of each: 100,000 in all
+	if _, room := l.SponsorsOf(f); room != 100_000 {
+		t.Fatalf("room %d, want 100000", room)
+	}
+	queries(l, f, 30_000)
+	l.Flush()
+	if stays, goes := parts(); stays.Left != 500_000 || goes.Left != 470_000 || goes.By[f.Hex()] != 30_000 {
+		t.Fatalf("30,000 drawn: stays %+v, goes %+v", stays, goes)
+	}
+	// past its tenth of that share, the rest comes out of the pool that stays
+	queries(l, f, 40_000)
+	l.Flush()
+	if stays, goes := parts(); stays.Left != 480_000 || goes.Left != 450_000 || stays.By[f.Hex()] != 20_000 || goes.By[f.Hex()] != 50_000 {
+		t.Fatalf("70,000 drawn: stays %+v, goes %+v", stays, goes)
+	}
+	// and no more than the room of both: 30,000 are left of it
+	queries(l, f, 50_000)
+	cs := l.Flush()
+	if stays, goes := parts(); stays.Left != 450_000 || goes.Left != 450_000 || len(cs) != 1 || cs[0].Paid[alice] != 30_000 || cs[0].Unpaid != 20_000 {
+		t.Fatalf("120,000 asked: stays %+v, goes %+v, charges %+v", stays, goes, cs)
+	}
+}

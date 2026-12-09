@@ -826,7 +826,8 @@ type lapse struct {
 }
 
 // sortParts puts the part that ends first first: draws take them in that
-// order. Parts with one end stay in the order they were paid in.
+// order, those that go to the relay before the others (drawLocked). Parts
+// with one end stay in the order they were paid in.
 func sortParts(parts []PoolPart) {
 	slices.SortStableFunc(parts, func(x, y PoolPart) int {
 		switch {
@@ -982,7 +983,9 @@ func (l *Ledger) warnStateLocked(a *Account, now time.Time) string {
 // drawLocked debits up to amt of pk's use from its sponsors' pools, in
 // proportion to the room each has for pk, and returns what was debited.
 // What one sponsor pays comes out of its pool without a life first, then
-// out of its parts, the one that ends first first.
+// out of its parts: those that go to the relay at their end before those
+// that stay in the pool, so that as little as can be goes to the relay, and
+// among each kind the one that ends first first.
 func (l *Ledger) drawLocked(pk nostr.PubKey, amt int64, now time.Time, paid map[nostr.PubKey]int64) int64 {
 	sps := l.sponsors[pk]
 	rooms := make([]int64, len(sps))
@@ -1022,22 +1025,27 @@ func (l *Ledger) drawLocked(pk nostr.PubKey, amt int64, now time.Time, paid map[
 			a.From[sp.Hex()] += old
 			rest -= old
 		}
-		for j := range s.Parts {
-			if rest == 0 {
-				break
+		for _, toRelay := range []bool{true, false} {
+			for j := range s.Parts {
+				if rest == 0 {
+					break
+				}
+				p := &s.Parts[j]
+				if p.ToRelay != toRelay {
+					continue
+				}
+				take := min(rest, l.partRoom(sp, p, hex, now))
+				if take <= 0 {
+					continue
+				}
+				if p.By == nil {
+					p.By = map[string]int64{}
+				}
+				p.Left -= take
+				p.By[hex] += take
+				a.FromParts += take
+				rest -= take
 			}
-			p := &s.Parts[j]
-			take := min(rest, l.partRoom(sp, p, hex, now))
-			if take <= 0 {
-				continue
-			}
-			if p.By == nil {
-				p.By = map[string]int64{}
-			}
-			p.Left -= take
-			p.By[hex] += take
-			a.FromParts += take
-			rest -= take
 		}
 		// rest is 0: parts[i] is no more than the room, which is the sum
 		// of what was just taken from
