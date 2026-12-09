@@ -132,6 +132,9 @@ type Book struct {
 	issued  [2]int // page, invite
 	// compacted is when the file was last rewritten
 	compacted time.Time
+	// late holds the expired invoices this process asked the backend about
+	// once more: see Run
+	late map[string]bool
 }
 
 func (b *Book) now() time.Time {
@@ -392,6 +395,12 @@ func (b *Book) Settle(ctx context.Context, hash string) (bool, error) {
 // Run settles invoices as the backend reports them and polls the open ones
 // every poll, which catches payments a dropped websocket missed. Invoices
 // that expired unpaid are dropped an hour later.
+//
+// An invoice can be paid in time and the relay not hear of it before it
+// expired: the relay was down, or its node did not answer. So an expired
+// invoice is asked about once more by every process that finds it in the
+// book, and again before it is dropped, and it is only dropped on the
+// backend's word that it was not paid, or after a day without an answer.
 func (b *Book) Run(ctx context.Context, poll time.Duration) {
 	go func() {
 		for ctx.Err() == nil {
@@ -421,19 +430,48 @@ func (b *Book) Run(ctx context.Context, poll time.Duration) {
 		case <-t.C:
 		}
 		now := b.now()
-		var open []string
+		var open, last []string
+		giveUp := map[string]bool{}
 		b.mu.Lock()
+		if b.late == nil {
+			b.late = map[string]bool{}
+		}
 		n := len(b.entries)
 		for h, e := range b.entries {
 			switch {
 			case e.Credited && now.Sub(e.Created) > 30*24*time.Hour:
 				delete(b.entries, h) // kept a while so a late duplicate push is still recognized
-			case !e.Credited && now.Sub(e.Invoice.Expires) > time.Hour:
-				delete(b.entries, h)
-			case !e.Credited && now.Before(e.Invoice.Expires.Add(5*time.Minute)):
+				delete(b.late, h)
+			case e.Credited:
+			case now.Sub(e.Invoice.Expires) > time.Hour:
+				last = append(last, h)
+				// a backend that has no answer for a day will not have one
+				giveUp[h] = now.Sub(e.Invoice.Expires) > 25*time.Hour
+			case now.Before(e.Invoice.Expires.Add(5 * time.Minute)):
 				open = append(open, h) // an expired invoice cannot be paid any more
+			case !b.late[h]:
+				b.late[h] = true
+				open = append(open, h)
 			}
 		}
+		b.mu.Unlock()
+		// before an unpaid invoice is dropped: was it paid after all?
+		for _, h := range last {
+			paid, err := b.Settle(ctx, h)
+			if err != nil && !giveUp[h] {
+				log.Printf("pay: last look at %s: %v (kept)", h, err)
+				continue
+			}
+			if !paid {
+				b.mu.Lock()
+				if e := b.entries[h]; e != nil && !e.Credited {
+					delete(b.entries, h)
+					delete(b.late, h)
+				}
+				b.mu.Unlock()
+			}
+		}
+		b.mu.Lock()
 		if len(b.entries) < n && now.Sub(b.compacted) > 10*time.Minute {
 			b.compacted = now
 			if err := b.compactLocked(); err != nil {

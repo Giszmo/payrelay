@@ -425,3 +425,112 @@ func TestInvoiceWithoutAValue(t *testing.T) {
 		t.Fatalf("credited %d", got)
 	}
 }
+
+// An invoice paid while the relay was away is credited when the relay is
+// back, also when it expired meanwhile: the payment was in time, and only
+// the relay was late to ask. One that was never paid is dropped as before.
+func TestPaymentWhileTheRelayWasAwayIsCreditedAfterExpiry(t *testing.T) {
+	for name, away := range map[string]time.Duration{
+		"back ten minutes after the invoice expired": 70 * time.Minute,
+		"back a day later":                           24 * time.Hour,
+	} {
+		b, f, l := newBook(t)
+		now := time.Now()
+		b.Now = func() time.Time { return now }
+		ctx := context.Background()
+		pk, other := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+		inv, _ := b.Invoice(ctx, pk, 200, 200*1000)
+		unpaid, _ := b.Invoice(ctx, other, 300, 300*1000)
+		f.mu.Lock()
+		f.paid[inv.Hash] = true // paid in time, while nobody watched
+		f.mu.Unlock()
+		// the relay comes back with the book it saved
+		now = now.Add(away)
+		b2 := &Book{Backend: f, Ledger: l, Path: b.Path, Relay: "test", MinSats: 10, MaxSats: 100_000, Expiry: time.Hour, PerMinute: 100,
+			Now: func() time.Time { return now }}
+		if err := b2.Load(); err != nil {
+			t.Fatal(err)
+		}
+		rctx, cancel := context.WithCancel(ctx)
+		go b2.Run(rctx, 20*time.Millisecond)
+		waitFor(t, name+": the credit", func() bool { return l.get(pk) == 200_000 })
+		if _, credited, err := b2.Status(inv.Hash); err != nil || !credited {
+			t.Errorf("%s: the paid invoice is %v %v in the book", name, credited, err)
+		}
+		// the unpaid one is dropped an hour after it expired, and not before
+		if away > 2*time.Hour {
+			waitFor(t, name+": the unpaid invoice dropped", func() bool { _, _, err := b2.Status(unpaid.Hash); return errors.Is(err, ErrUnknown) })
+		} else if _, _, err := b2.Status(unpaid.Hash); err != nil {
+			t.Errorf("%s: the unpaid invoice is gone ten minutes after it expired: %v", name, err)
+		}
+		cancel()
+		if l.get(other) != 0 {
+			t.Errorf("%s: an unpaid invoice was credited", name)
+		}
+	}
+}
+
+// A backend that has no answer keeps an expired invoice in the book for a
+// day, so that a node that is down for hours loses nobody's payment, and
+// not for longer.
+func TestExpiredInvoiceIsKeptWhileTheBackendDoesNotAnswer(t *testing.T) {
+	b, f, l := newBook(t)
+	now := time.Now()
+	var mu sync.Mutex
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	forward := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	b.Now = clock
+	down := &downBackend{Fake: f}
+	down.set(true)
+	b.Backend = down
+	ctx := context.Background()
+	pk := nostr.GetPublicKey(nostr.Generate())
+	inv, _ := b.Invoice(ctx, pk, 200, 200*1000)
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go b.Run(rctx, 10*time.Millisecond)
+	forward(3 * time.Hour) // expired two hours ago, and the node does not answer
+	time.Sleep(100 * time.Millisecond)
+	if _, _, err := b.Status(inv.Hash); err != nil {
+		t.Fatalf("dropped without the node's word: %v", err)
+	}
+	// the node is back and says it was paid
+	f.mu.Lock()
+	f.paid[inv.Hash] = true
+	f.mu.Unlock()
+	down.set(false)
+	waitFor(t, "the credit once the node answers", func() bool { return l.get(pk) == 200_000 })
+
+	// another one, never paid, with a node that stays down: gone after a day
+	inv2, _ := b.Invoice(ctx, pk, 300, 300*1000)
+	down.set(true)
+	forward(20 * time.Hour)
+	time.Sleep(100 * time.Millisecond)
+	if _, _, err := b.Status(inv2.Hash); err != nil {
+		t.Fatalf("19 hours after it expired: %v", err)
+	}
+	forward(7 * time.Hour)
+	waitFor(t, "the drop after a day", func() bool { _, _, err := b.Status(inv2.Hash); return errors.Is(err, ErrUnknown) })
+	if l.get(pk) != 200_000 {
+		t.Fatalf("credited %d", l.get(pk))
+	}
+}
+
+// downBackend is a Fake whose Lookup fails while it is down.
+type downBackend struct {
+	*Fake
+	mu   sync.Mutex
+	down bool
+}
+
+func (d *downBackend) set(down bool) { d.mu.Lock(); d.down = down; d.mu.Unlock() }
+
+func (d *downBackend) Lookup(ctx context.Context, hash string) (bool, int64, error) {
+	d.mu.Lock()
+	down := d.down
+	d.mu.Unlock()
+	if down {
+		return false, 0, errors.New("node down")
+	}
+	return d.Fake.Lookup(ctx, hash)
+}
