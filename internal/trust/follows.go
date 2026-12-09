@@ -152,7 +152,6 @@ type ListsFile struct {
 // has no follow list of.
 func (f *ListsFile) Get(pk nostr.PubKey) (follows []nostr.PubKey, ok bool) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if now := time.Now(); now.Sub(f.looked) >= time.Second {
 		f.looked = now
 		if st, err := os.Stat(f.Path); err == nil && (!st.ModTime().Equal(f.mod) || st.Size() != f.size) {
@@ -162,8 +161,9 @@ func (f *ListsFile) Get(pk nostr.PubKey) (follows []nostr.PubKey, ok bool) {
 		}
 	}
 	e, ok := f.lists[pk]
+	f.mu.Unlock()
 	if !ok {
 		return nil, false
 	}
-	return distinct(Follows(e), pk), true
+	return distinct(Follows(e), pk), true // long lists take a while: not under the lock
 }

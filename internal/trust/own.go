@@ -46,6 +46,10 @@ const (
 type OwnFile struct {
 	Path string
 
+	// wmu is held by the one change at a time, over its write to the disk;
+	// mu only while the lists in memory are read or swapped, so that who
+	// asks (the ledger, on every draw) does not wait for a disk
+	wmu   sync.Mutex
 	mu    sync.Mutex
 	lists map[string]OwnList
 	// dropped is when a key's list was removed, kept in memory for
@@ -160,12 +164,14 @@ func (f *OwnFile) Remove(pk nostr.PubKey) error { return f.change(pk.Hex(), nil)
 // change saves the file with hex's list replaced (nil: removed), and only
 // then holds what it saved: what Get says is what the trust job reads.
 func (f *OwnFile) change(hex string, l *OwnList) error {
+	f.wmu.Lock()
+	defer f.wmu.Unlock()
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	next := make(map[string]OwnList, len(f.lists)+1)
 	for k, v := range f.lists {
 		next[k] = v
 	}
+	f.mu.Unlock()
 	if l == nil {
 		if _, ok := next[hex]; !ok {
 			return nil
@@ -181,6 +187,8 @@ func (f *OwnFile) change(hex string, l *OwnList) error {
 	if err := WriteAtomic(f.Path, b); err != nil {
 		return fmt.Errorf("%w: %v", ErrNotSaved, err)
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lists = next
 	if l == nil {
 		if f.dropped == nil {

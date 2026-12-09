@@ -10,7 +10,9 @@
 // keys than that share allows for lets each of them draw an even share
 // instead: a half with two follows, all of it with one. A payer that made a
 // list of the keys it sponsors does not: each key on it stays at MaxDraw,
-// however short the list, so that a pool cannot be handed to one key.
+// however short the list, so that a list of one does not open the whole
+// pool to one key at once. (Every payment that starts the pool over gives
+// each key its share again, on a list as for follows.)
 // With a PoolLife, the pool share of every payment made from then on is a
 // part of its own that the follows can draw on for that long. What is left
 // of it then goes to the relay, or with PoolRenews starts over as a new part

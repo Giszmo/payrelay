@@ -214,7 +214,9 @@ end.
 `-sponsor-even-split` (on): a payer that follows fewer keys than
 1/`-sponsor-max-draw` lets each of them draw an even share. Not so the keys
 on a list the payer made (`sponsored.json`): each stays at
-`-sponsor-max-draw`, so that a pool cannot be handed to one key. The relay
+`-sponsor-max-draw`, so that a list of one does not open the whole pool to
+one key at once (a payment that starts the pool over gives every key its
+share again, on a list as for follows). The relay
 takes whose keys are from a list from `pools.json`, read together with
 `sponsors.json`, and from its own list file, which knows of a list before
 the trust job does and counts a removed one for 15 more minutes. The trust

@@ -302,7 +302,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
       <button class="plain" id="ownOpen" type="button">Choose instead</button>
       <button class="plain" id="dropOwn" type="button" hidden>Sponsor everyone I follow again</button>
       <div id="ownPick" hidden>
-        <p>Tick the people your pool pays for. With a list, only they are sponsored, and nobody else you follow. {{.OwnMost}} The list is kept on this relay and is not published; the relay may tell someone on it that you sponsor them.</p>
+        <p>Tick the people your pool pays for. With a list, only they are sponsored, and nobody else you follow. {{.OwnMost}} The list is kept on this relay and is not published; the relay may tell someone on it that you sponsor them. The names of the people you follow are looked up on public relays.</p>
         <label for="ownFind">Search by name or npub</label>
         <input id="ownFind" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
         <p id="ownCount" class="fine"></p>
@@ -759,17 +759,22 @@ const signer = () => remote || window.nostr || null;
 
 // authed sends a request signed for this page (NIP-98). A signer that does
 // not sign, which with a remote one includes nobody approving in time, gives
-// an answer that is not ok, with the reason as its error.
+// an answer that is not ok, with the reason as its error; so does a relay
+// that cannot be reached or answers with something else than its own JSON,
+// as a proxy does while the relay restarts. The nonce keeps two requests of
+// the same second apart: the relay takes a signed request once.
 async function authed(method, path, body, must) {
-  const tags = [['u', location.origin + path], ['method', method]];
+  const tags = [['u', location.origin + path], ['method', method], ['nonce', crypto.randomUUID()]];
   if (body) tags.push(['payload', await sha256hex(body)]);
   let ev;
   try { ev = await signer().signEvent({ kind: 27235, created_at: Math.floor(Date.now() / 1000), tags, content: '' }); }
   catch { return [{ ok: false }, { error: 'Your signer did not sign the request, so nothing was sent.' }]; }
   // the account on the page is one key's: a signer that now holds another one must not change it, nor another account in its place
   if (must && ev.pubkey !== must) return [{ ok: false }, { error: 'Your signer holds another key than the one signed in here, so nothing was sent. Sign out and sign in again.' }];
-  const r = await fetch(path, { method, body, headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(ev)), 'Content-Type': 'application/json' } });
-  return [r, await r.json()];
+  try {
+    const r = await fetch(path, { method, body, headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(ev)), 'Content-Type': 'application/json' } });
+    return [r, await r.json()];
+  } catch { return [{ ok: false }, { error: 'The relay did not answer. Nothing changed; try again in a moment.' }]; }
 }
 
 function sayRS(text, cls) { $('rsState').textContent = text; $('rsState').className = cls || ''; }
@@ -968,7 +973,8 @@ function nameOf(content) {
   let m;
   try { m = JSON.parse(content); } catch { return ''; }
   const n = m && [m.display_name, m.displayName, m.name].find(x => typeof x === 'string' && x.trim());
-  if (!n) return '';
+  // the relay takes no note that may hold a secret key, and this is no place to guess
+  if (!n || /nsec1/i.test(n)) return '';
   return [...n.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim()].slice(0, ownList ? ownList.max_note : 60).join('').trim();
 }
 
@@ -991,10 +997,11 @@ function closePick() {
 async function openPick() {
   if (pick || !ownList) return;
   $('ownOpen').disabled = true;
-  const [r, j] = await authed('GET', '/api/sponsored/follows', undefined, acctKey);
+  const key = acctKey;
+  const [r, j] = await authed('GET', '/api/sponsored/follows', undefined, key);
   $('ownOpen').disabled = false;
+  if (pick || !ownList || acctKey !== key) return;
   if (!r.ok) { $('ownState').textContent = j.error; $('ownState').className = 'err'; return; }
-  if (pick || !ownList) return;
   const rows = new Map();
   for (const hex of j.follows) rows.set(hex, { hex, npub: npub(hex), name: '', on: false, follow: true });
   for (const k of ownList.keys) {
@@ -1003,7 +1010,11 @@ async function openPick() {
     x.on = x.was = true;
     x.name = k.note;
   }
-  pick = { rows, known: j.known, follows: j.follows.length, got: new Set(), loading: false };
+  // what the member's list says of a key stays: its note is not replaced by
+  // a name, and a key on it that the member does not follow, which nobody
+  // else knows of, is not asked about on public relays
+  const kept = ownList.keys.filter(k => k.note || !j.follows.includes(k.hex)).map(k => k.hex);
+  pick = { rows, known: j.known, follows: j.follows.length, got: new Set(kept), loading: false, touched: false, shown: [] };
   $('ownState').textContent = ''; $('ownState').className = '';
   $('ownOpen').hidden = $('dropOwn').hidden = true;
   $('ownPick').hidden = false;
@@ -1013,7 +1024,9 @@ async function openPick() {
 
 // drawPick lists the keys that match the search: the ticked ones first,
 // then by name. The list is long for some, so it shows the first hundred.
-function drawPick() {
+// stay: the rows that are shown keep their places, and what matches besides
+// comes after them.
+function drawPick(stay) {
   const p = pick;
   if (!p) return;
   const q = $('ownFind').value.trim().toLowerCase();
@@ -1027,13 +1040,16 @@ function drawPick() {
   }
   const all = [...p.rows.values()];
   const hit = all.filter(x => !q || x.name.toLowerCase().includes(q) || x.npub.includes(q) || x.hex === q);
-  hit.sort((a, b) => (b.on - a.on) || (!a.name - !b.name) || a.name.localeCompare(b.name) || (a.npub < b.npub ? -1 : 1));
+  const at = new Map(stay === true ? p.shown.map((hex, i) => [hex, i]) : []);
+  hit.sort((a, b) => ((at.has(b.hex) - at.has(a.hex)) || (at.get(a.hex) - at.get(b.hex)) || 0)
+    || (b.on - a.on) || (!a.name - !b.name) || a.name.localeCompare(b.name) || (a.npub < b.npub ? -1 : 1));
   const most = 100;
+  p.shown = hit.slice(0, most).map(x => x.hex);
   $('ownList').replaceChildren(...hit.slice(0, most).map(x => {
     const li = document.createElement('li'), label = document.createElement('label'), box = document.createElement('input');
     box.type = 'checkbox';
     box.checked = x.on;
-    box.onchange = () => { x.on = box.checked; countPick(); };
+    box.onchange = () => { x.on = box.checked; p.touched = true; countPick(); };
     const n = document.createElement('span'), k = document.createElement('span');
     n.className = x.name ? 'n' : 'n none'; k.className = 'k';
     x.el = n;
@@ -1099,6 +1115,7 @@ async function loadNames(p, keys) {
       ws.onmessage = (m) => {
         let d;
         try { d = JSON.parse(m.data); } catch { return; }
+        if (!Array.isArray(d)) return;
         if (d[0] === 'EVENT' && d[2] && d[2].kind === 0) {
           const x = p.rows.get(d[2].pubkey), name = x && !got.has(x.hex) && typeof d[2].content === 'string' ? nameOf(d[2].content) : '';
           if (!name) return;
@@ -1115,15 +1132,21 @@ async function loadNames(p, keys) {
   }
   if (pick !== p) return;
   p.loading = false;
-  drawPick(); // now in the order of the names
+  // now in the order of the names, unless the member ticked somebody
+  // already: then rows must not move under the pointer, and the next search
+  // sorts them
+  drawPick(p.touched);
 }
 
 // saveOwn stores the ticked keys as the member's list, each with its name
 // as the note. drop: no list any more, everyone it follows is sponsored.
 async function saveOwn(drop) {
   let r, j;
+  const key = acctKey;
   if (drop) {
-    [r, j] = await authed('DELETE', '/api/sponsored', undefined, acctKey);
+    if (!confirm('Drop your list? Your pool then sponsors everyone you follow again.')) return;
+    [r, j] = await authed('DELETE', '/api/sponsored', undefined, key);
+    if (acctKey !== key) return; // signed out meanwhile
     if (!r.ok) { $('ownState').textContent = j.error; $('ownState').className = 'err'; return; }
     return showOwn(j, true);
   }
@@ -1132,8 +1155,9 @@ async function saveOwn(drop) {
   if (keys.length > ownList.max) return sayPick('A list holds ' + fmt(ownList.max, 0) + ' keys at most, and ' + fmt(keys.length, 0) + ' are ticked.', 'err');
   if (!keys.length && !confirm('Save an empty list? Your pool then sponsors nobody, also not the people you follow.')) return;
   $('saveOwn').disabled = true;
-  [r, j] = await authed('PUT', '/api/sponsored', JSON.stringify({ keys }), acctKey);
+  [r, j] = await authed('PUT', '/api/sponsored', JSON.stringify({ keys }), key);
   $('saveOwn').disabled = false;
+  if (acctKey !== key) return; // signed out meanwhile
   if (r.ok) return showOwn(j, true);
   sayPick(j.error, 'err');
 }
