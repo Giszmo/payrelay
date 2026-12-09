@@ -349,6 +349,9 @@ func TestMoney(t *testing.T) {
 		0: "0 cents", 0.00004: "less than 0.01 cents", 0.00046: "0.05 cents", 0.0046: "0.46 cents",
 		0.00996: "1 cent", 0.0354: "3.5 cents", 0.0996: "10 cents", 0.242: "24 cents", 0.994: "99 cents",
 		0.996: "$1.00", 1.2: "$1.20", 12.345: "$12.35",
+		// on the edge between two answers the script must say the same: the larger
+		0.995: "$1.00", 0.0355: "3.6 cents", 0.125: "13 cents", 1.125: "$1.13", 0.00995: "1 cent", 0.00005: "0.01 cents",
+		-1: "0 cents", 0.0000004: "less than 0.01 cents",
 	} {
 		if got := money(in); got != want {
 			t.Errorf("money(%v) = %q, want %q", in, got, want)

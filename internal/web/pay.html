@@ -210,7 +210,7 @@ async function estimate() {
       const own = sats - Math.floor(sats * SHARE);
       // the month is said in dollars, as prices are set; the balance is held
       // in sats, so how long it lasts holds at the BTC price of today only
-      let head = `About ${money(e.month_usd, fmt)} a month.`;
+      let head = (e.month_usd < 0.00005 ? 'Less than 0.01 cents' : 'About ' + money(e.month_usd, fmt)) + ' a month.';
       if (e.month_sats > 0 && own > 0) {
         const days = estimateDays(own, e.month_sats, e.growth_sats_month);
         head += ` A top-up of ${fmt(sats, 0)} sats puts ${fmt(own, 0)} on the balance. At today's Bitcoin price that is ${money(own / 1e8 * e.btc_usd, fmt)} and would last about ${days >= 730 ? fmt(days / 365, 0) + ' years' : days >= 60 ? fmt(days / 30, 0) + ' months' : fmt(days, 0) + ' days'}${e.growth_sats_month > 0 ? ' if you keep publishing like this' : ''}.`;

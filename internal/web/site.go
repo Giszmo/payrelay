@@ -177,22 +177,27 @@ func money(usd float64) string {
 	return amount + " " + unit
 }
 
-// moneyParts is money as number and unit; dollars have no unit.
+// moneyParts is money as number and unit; dollars have no unit. It counts
+// in whole millionths of a dollar, as the script does, so that both round
+// an amount the same way and 99.5 cents are a dollar.
 func moneyParts(usd float64) (amount, unit string) {
-	c := usd * 100
-	switch {
-	case usd >= 0.995:
-		return "$" + strconv.FormatFloat(usd, 'f', 2, 64), ""
-	case c >= 9.95:
-		amount = num(c, 0)
-	case c >= 0.995:
-		amount = num(c, 1)
-	case c >= 0.005:
-		amount = num(c, 2)
-	case c > 0:
-		return "less than 0.01", "cents"
-	default:
+	if !(usd > 0) {
 		return "0", "cents"
+	}
+	u := int64(math.Round(usd * 1e6))
+	half := func(step int64) int64 { return (u + step/2) / step }
+	switch {
+	case u >= 995000:
+		c := half(10000)
+		return fmt.Sprintf("$%d.%02d", c/100, c%100), ""
+	case u >= 99500:
+		amount = num(half(10000), 0)
+	case u >= 9950:
+		amount = num(float64(half(1000))/10, 1)
+	case u >= 50:
+		amount = num(float64(half(100))/100, 2)
+	default:
+		return "less than 0.01", "cents"
 	}
 	if amount == "1" {
 		return amount, "cent"
@@ -417,7 +422,7 @@ func (s *Server) view(r *http.Request) view {
 		amount, unit := moneyParts(v.MedianUSD)
 		v.MedianAmount, v.MedianUnit = amount, strings.TrimSpace(unit+" a month")
 		if v.Median > 0 {
-			v.Lasts = span(v.Own / v.Median * 30)
+			v.Lasts = span(v.OwnUSD / v.MedianUSD * 30)
 		}
 	}
 	return v

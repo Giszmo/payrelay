@@ -99,22 +99,26 @@ function estimateDays(balance, sats, growth) {
 // dollars, so what a month to come costs is said in them: its price in sats
 // depends on a BTC price nobody knows yet.
 function moneyParts(usd, fmt) {
-  var c = usd * 100, n;
-  if (usd >= 0.995) return ['$' + usd.toFixed(2), ''];
-  if (c >= 9.95) n = fmt(c, 0);
-  else if (c >= 0.995) n = fmt(c, 1);
-  else if (c >= 0.005) n = fmt(c, 2);
-  else return [c > 0 ? 'less than 0.01' : '0', 'cents'];
+  if (!(usd > 0)) return ['0', 'cents'];
+  // in whole millionths of a dollar, as the server counts, so that both
+  // round an amount the same way and 99.5 cents are a dollar
+  var u = Math.round(usd * 1e6), half = function (step) { return Math.floor((u + step / 2) / step); }, n;
+  if (u >= 995000) return ['$' + (half(10000) / 100).toFixed(2), ''];
+  if (u >= 99500) n = fmt(half(10000), 0);
+  else if (u >= 9950) n = fmt(half(1000) / 10, 1);
+  else if (u >= 50) n = fmt(half(100) / 100, 2);
+  else return ['less than 0.01', 'cents'];
   return [n, n === '1' ? 'cent' : 'cents'];
 }
 function money(usd, fmt) { return moneyParts(usd, fmt).join(' ').trim(); }
 // fetchEstimate asks /api/estimate/<key> and returns the response and its
 // JSON. An answer the browser kept from before estimates came in dollars is
-// asked for again.
+// asked for again, and one that still lacks them is no answer.
 async function fetchEstimate(key) {
   var url = '/api/estimate/' + encodeURIComponent(key);
   var r = await fetch(url), e = await r.json();
   if (r.ok && e.month_usd === undefined) { r = await fetch(url, { cache: 'reload' }); e = await r.json(); }
+  if (r.ok && e.month_usd === undefined) throw new Error('an estimate without dollars');
   return [r, e];
 }
 // estimateLines words what /api/estimate/<key> found: where the number

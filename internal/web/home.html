@@ -203,7 +203,7 @@ if (P.btc_usd && $('estControls')) {
   // Query and connection work is not something a person knows about their
   // own use, so it follows the download volume along the measured members.
   const pts = [[0, 0]].concat(P.examples.map(e =>
-    [e.served_mb, Math.max(0, e.month_sats - e.stored_mb * P.sats_per_mb_month - e.served_mb / 1000 * P.sats_per_gb_served)]));
+    [e.served_mb, Math.max(0, e.month_usd / P.btc_usd * 1e8 - e.stored_mb * P.sats_per_mb_month - e.served_mb / 1000 * P.sats_per_gb_served)]));
   const work = (dl) => {
     for (let i = 1; i < pts.length; i++) {
       const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
@@ -215,7 +215,8 @@ if (P.btc_usd && $('estControls')) {
   const span = (days) => days >= 730 ? unit(days / 365, 'year', 'years') : days >= 60 ? unit(days / 30, 'month', 'months')
     : days >= 2 ? unit(days, 'day', 'days') : unit(days * 24, 'hour', 'hours');
   const own = P.default_topup_sats - Math.floor(P.default_topup_sats * P.sponsor_share);
-  // exact: what an estimate found, where the sliders' steps are too coarse for it
+  // exact: what an estimate found, where the sliders' steps are too coarse
+  // for it, and its month as the lines below the sliders add it up
   const show = (exact) => {
     const st = exact ? exact.st : +$('st').value, dl = exact ? exact.dl : +$('dl').value;
     const sats = st * P.sats_per_mb_month + dl / 1000 * P.sats_per_gb_served + work(dl);
@@ -223,7 +224,7 @@ if (P.btc_usd && $('estControls')) {
     $('dlOut').textContent = fmt(dl, dl < 10 ? 1 : 0) + ' MB';
     // the month is said in dollars, as prices are set; the balance is held
     // in sats, so how long it lasts holds at the BTC price of today only
-    const [amount, per] = moneyParts(sats / 1e8 * P.btc_usd, fmt);
+    const [amount, per] = moneyParts(exact ? exact.usd : sats / 1e8 * P.btc_usd, fmt);
     $('estCost').textContent = amount;
     $('estUnit').textContent = (per + ' a month').trim();
     $('estSub').textContent = sats >= 0.05
@@ -261,7 +262,7 @@ if (P.btc_usd && $('estControls')) {
           if (v > +$(id).max) $(id).max = Math.ceil(v);
           $(id).value = v;
         }
-        show({ st: e.stored_mb, dl: e.download_mb_month, growth: e.growth_sats_month });
+        show({ st: e.stored_mb, dl: e.download_mb_month, growth: e.growth_sats_month, usd: e.month_usd });
         say(estimateLines(e, fmt));
       } catch { say(['The estimate could not be fetched. Try again in a moment.'], true); }
       finally { $('estGo').disabled = false; }
