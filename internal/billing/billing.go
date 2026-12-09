@@ -8,7 +8,9 @@
 // pool: each of them a tenth of what the payer put in at most (MaxDraw), all
 // of them together what is in it. With EvenSplit a payer that follows fewer
 // keys than that share allows for lets each of them draw an even share
-// instead: a half with two follows, all of it with one.
+// instead: a half with two follows, all of it with one. A payer that made a
+// list of the keys it sponsors does not: each key on it stays at MaxDraw,
+// however short the list, so that a pool cannot be handed to one key.
 // With a PoolLife, the pool share of every payment made from then on is a
 // part of its own that the follows can draw on for that long. What is left
 // of it then goes to the relay, or with PoolRenews starts over as a new part
@@ -442,7 +444,13 @@ type Ledger struct {
 	// EvenSplit: a payer that follows fewer keys than 1/MaxDraw lets each
 	// of them draw an even share of its pool (1/follows) instead of
 	// MaxDraw. The follows are counted in what SetSponsors was last given.
+	// Not for a sponsor with a list of its own (SetSponsoring, Listed).
 	EvenSplit bool
+	// Listed, when set, says whether sp has a list of its own right now, or
+	// had one a moment ago: what the relay knows before the trust job's
+	// next run says so. Called with the ledger locked. Set before the
+	// ledger is used, or with SetListed.
+	Listed func(sp nostr.PubKey) bool
 	// PoolLife is how long the pool share of a payment can be drawn on,
 	// counted from the payment; what is left of it then goes to the relay,
 	// or with PoolRenews starts over. 0: no end. A part keeps the end it
@@ -483,7 +491,8 @@ type Ledger struct {
 	mu       sync.Mutex
 	accounts map[nostr.PubKey]*Account
 	sponsors Sponsors
-	follows  map[nostr.PubKey]int // how many keys each sponsor's pool is open to
+	follows  map[nostr.PubKey]int  // how many keys each sponsor's pool is open to
+	listed   map[nostr.PubKey]bool // the sponsors whose keys in sponsors are from a list of their own
 	meter    map[nostr.PubKey]*Usage
 	carry    map[nostr.PubKey]int64 // remainders under a nano-dollar, in millionths
 	accrued  time.Time              // storage is billed up to here
@@ -560,10 +569,12 @@ func (l *Ledger) roomLocked(pk, sp nostr.PubKey, now time.Time) int64 {
 // capLocked is the most one follow of sp may draw of in nano-dollars that sp
 // put into its pool: MaxDraw of it, or with EvenSplit an even share when sp
 // follows so few that this is more. A sponsor whose follows are not known
-// (yet) gives MaxDraw.
+// (yet) gives MaxDraw, and so does one that sponsors the keys on a list of
+// its own: according to the trust job's run that named the keys, or to the
+// relay, which knows of a list before the job and of its end before the job.
 func (l *Ledger) capLocked(sp nostr.PubKey, in int64) int64 {
 	limit := int64(l.MaxDraw * float64(in))
-	if n := int64(l.follows[sp]); l.EvenSplit && n > 0 {
+	if n := int64(l.follows[sp]); l.EvenSplit && n > 0 && !l.listed[sp] && (l.Listed == nil || !l.Listed(sp)) {
 		limit = max(limit, in/n)
 	}
 	return limit
@@ -604,8 +615,19 @@ func (l *Ledger) partRoom(sp nostr.PubKey, p *PoolPart, hex string, now time.Tim
 	return max(min(p.Left, l.capLocked(sp, p.In)-p.By[hex]), 0)
 }
 
+// SetListed sets Listed on a ledger that is in use.
+func (l *Ledger) SetListed(f func(sp nostr.PubKey) bool) {
+	l.mu.Lock()
+	l.Listed = f
+	l.mu.Unlock()
+}
+
 // SetSponsors takes the trust job's output: who follows whom.
-func (l *Ledger) SetSponsors(s Sponsors) {
+func (l *Ledger) SetSponsors(s Sponsors) { l.SetSponsoring(s, nil) }
+
+// SetSponsoring takes the trust job's output: who sponsors whom, and which
+// of the sponsors do so by a list of their own instead of by following.
+func (l *Ledger) SetSponsoring(s Sponsors, listed map[nostr.PubKey]bool) {
 	sorted := make(Sponsors, len(s))
 	follows := map[nostr.PubKey]int{}
 	for f, sps := range s {
@@ -621,6 +643,7 @@ func (l *Ledger) SetSponsors(s Sponsors) {
 	l.mu.Lock()
 	l.sponsors = sorted
 	l.follows = follows
+	l.listed = maps.Clone(listed)
 	l.mu.Unlock()
 }
 

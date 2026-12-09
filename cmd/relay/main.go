@@ -312,7 +312,17 @@ func main() {
 					log.Printf("sponsors: %v (keeping the old ones)", err)
 					return
 				}
-				ledger.SetSponsors(sp)
+				// which of them sponsor by a list of their own is in the job's
+				// report, written right after the sponsors: read here, with them,
+				// so that both are of the same run, or the report of the run before
+				var listed map[nostr.PubKey]bool
+				if *poolsPath != "" {
+					if listed, err = trust.LoadListed(*poolsPath); err != nil {
+						log.Printf("sponsors: %v (keeping the old ones)", err)
+						return
+					}
+				}
+				ledger.SetSponsoring(sp, listed)
 			}
 		}
 		reload()
@@ -693,6 +703,7 @@ func main() {
 						log.Printf("SPONSORED LISTS OFF: %v. Members cannot see or change their lists, and the trust job writes nothing new, until the file is repaired or moved away", err)
 					} else {
 						site.Own = own
+						ledger.SetListed(own.Listed)
 						if *followsPath != "" {
 							site.Follows = (&trust.ListsFile{Path: *followsPath}).Get
 						}

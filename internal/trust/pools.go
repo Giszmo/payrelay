@@ -92,3 +92,25 @@ func (f *PoolsFile) Get(pk nostr.PubKey) (p Pool, checked time.Time, ok bool) {
 	p, ok = f.pools.Payers[pk.Hex()]
 	return p, time.Unix(f.pools.Checked, 0), ok
 }
+
+// LoadListed reads from the job's report at path which payers sponsor the
+// keys on a list of their own, as of the run that wrote it. No file: none.
+func LoadListed(path string) (map[nostr.PubKey]bool, error) {
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	var p Pools
+	if err := json.Unmarshal(b, &p); err != nil {
+		return nil, err
+	}
+	out := map[nostr.PubKey]bool{}
+	for hex, pool := range p.Payers {
+		if pk, err := nostr.PubKeyFromHex(hex); err == nil && pool.Own {
+			out[pk] = true
+		}
+	}
+	return out, nil
+}

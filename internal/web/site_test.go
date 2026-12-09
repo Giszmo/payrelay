@@ -888,9 +888,9 @@ func TestPagesOfferTheOwnListOnlyWhereItIsKept(t *testing.T) {
 			"Everyone a member follows can publish events up to",
 			" A member can also name the keys to sponsor instead, on the member page.",
 			"<b>Who pays</b> The sponsor pools of the members who follow or named them.",
-			"If you would rather pick whom you sponsor, name the keys on the member page after signing in: your pool then pays for those and not for the people you follow.",
-			"If the member follows, or names, fewer than 10 people, each of them can use an even share instead.",
-			"If you follow, or name, fewer than 10 people, each of them can use an even share instead.",
+			"If you would rather pick whom you sponsor, choose them on the member page after signing in: your pool then pays for those and not for everyone you follow.",
+			"If the member follows fewer than 10 people, each of them can use an even share instead. On a list the member made instead, it stays at 10% for each, however short the list.",
+			"If you follow fewer than 10 people, each of them can use an even share instead. On a list you made instead, it stays at 10% for each, however short the list.",
 			"Writing is for people who pay and the people they vouch for by following or naming them, which is what keeps spam out.",
 			"someone members sponsor by following or naming them",
 		},
@@ -901,11 +901,14 @@ func TestPagesOfferTheOwnListOnlyWhereItIsKept(t *testing.T) {
 			`<button class="plain" id="ownOpen" type="button">Choose instead</button>`,
 			`<button class="plain" id="dropOwn" type="button" hidden>Sponsor everyone I follow again</button>`,
 			"or the keys you name instead once you have paid",
-			"If you follow, or name, fewer than 10 people, each of them can use an even share instead.",
+			"On a list you made instead, it stays at 10% for each, however short the list.",
+			"Each of them can use at most 10% of ",
+			", however few you tick. The list is kept on this relay",
 		},
 		"terms": {
 			"A key that paid into a sponsor pool can name the keys the pool is open to, on the member page.",
 			"A sponsor pool is for other people: sponsoring a key of your own, by following or by naming it, is not allowed.",
+			"holds for the keys it named, except the even share: each key on a list can draw up to 10%, however few are on it.",
 		},
 	}
 	before := pages()

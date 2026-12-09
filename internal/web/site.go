@@ -396,18 +396,14 @@ func few(sh sheet) int {
 // whether the pool share of a top-up has a life, and on what happens to
 // what is left of it then.
 
-// poolLimit is the sentence on how much of a pool one follow can use. you:
-// it is said to the member; otherwise about "the member".
-func poolLimit(v view, you bool) string {
-	of, put, follows := "a pool", "the member", "the member follows"
+// poolMost is how much of a pool one sponsored key can use, as the end of a
+// sentence. you: it is said to the member; otherwise about "the member".
+func poolMost(v view, you bool) string {
+	of, put := "a pool", "the member"
 	if you {
-		of, put, follows = "the pool", "you", "you follow"
+		of, put = "the pool", "you"
 	}
-	if v.OwnLists {
-		// the keys of a member's own list share the pool like follows do
-		follows += ", or " + map[bool]string{true: "name", false: "names"}[you] + ","
-	}
-	s := "One person can use at most " + pct(v.Sheet.MaxDraw) + " of "
+	s := "at most " + pct(v.Sheet.MaxDraw) + " of "
 	switch {
 	case v.PoolFor != "" && v.Sheet.PoolRenews:
 		s += of + " in " + v.PoolFor
@@ -416,13 +412,36 @@ func poolLimit(v view, you bool) string {
 	default:
 		s += "what " + put + " put into the pool"
 	}
-	s += "."
+	return s
+}
+
+// poolLimit is the sentence on how much of a pool one follow can use. you:
+// it is said to the member; otherwise about "the member".
+func poolLimit(v view, you bool) string {
+	follows, made := "the member follows", "the member made"
+	if you {
+		follows, made = "you follow", "you made"
+	}
+	s := "One person can use " + poolMost(v, you) + "."
 	if v.Few > 1 {
 		// an even share is more than MaxDraw, so it is not said as one more
 		// limit on the same sentence
 		s += " If " + follows + " fewer than " + num(float64(v.Few), 0) + " people, each of them can use an even share instead."
+		if v.OwnLists {
+			// which the keys of a member's own list do not get
+			s += " On a list " + made + " instead, it stays at " + pct(v.Sheet.MaxDraw) + " for each, however short the list."
+		}
 	}
 	return s
+}
+
+// ownMost is that limit for the keys a member is about to tick.
+func ownMost(v view) string {
+	s := "Each of them can use " + poolMost(v, true)
+	if v.Few > 1 {
+		s += ", however few you tick"
+	}
+	return s + "."
 }
 
 // poolExample is that limit in dollars after the suggested top-up.
@@ -430,9 +449,6 @@ func poolExample(v view) string {
 	many := ""
 	if v.Few > 1 {
 		many = " if you follow " + num(float64(v.Few), 0) + " or more"
-		if v.OwnLists {
-			many = " if you follow, or name, " + num(float64(v.Few), 0) + " or more"
-		}
 	}
 	top, pool, most := dollars(v.TopUSD), dollars(v.PoolUSD), dollars(v.Sheet.MaxDraw*v.PoolUSD)
 	if v.PoolFor != "" && v.Sheet.PoolRenews {
@@ -498,9 +514,11 @@ type view struct {
 	// PoolLimit is how much of a pool one follow can use, said about "the
 	// member"; PoolLimitYou the same said to the member.
 	PoolLimit, PoolLimitYou string
-	Favours                 string  // the terms' sentence on what nobody pays for
-	Own1                    float64 // the share of a top-up that reaches the balance
-	TermsDate               string
+	// OwnMost says how much each key a member ticks for its pool can use.
+	OwnMost   string
+	Favours   string  // the terms' sentence on what nobody pays for
+	Own1      float64 // the share of a top-up that reaches the balance
+	TermsDate string
 	// ContactURL is Contact as a link, when it is an email address or a URL.
 	ContactURL string
 	FAQ        []qa
@@ -571,7 +589,7 @@ func (s *Server) view(r *http.Request) view {
 		}
 	}
 	v.Few = few(v.Sheet)
-	v.PoolLimit, v.PoolLimitYou = poolLimit(v, false), poolLimit(v, true)
+	v.PoolLimit, v.PoolLimitYou, v.OwnMost = poolLimit(v, false), poolLimit(v, true), ownMost(v)
 	v.Favours = favours(v.Sheet.Share > 0, v.Strangers && v.LaneChars > 0)
 	v.TermsDate = TermsDate
 	if c := v.Contact; strings.HasPrefix(c, "https://") {
@@ -671,7 +689,7 @@ func (v view) faq() []qa {
 	if sh := v.Sheet.Share; sh > 0 {
 		ownQA := ""
 		if v.OwnLists {
-			ownQA = " If you would rather pick whom you sponsor, name the keys on the member page after signing in: your pool then pays for those and not for the people you follow."
+			ownQA = " If you would rather pick whom you sponsor, choose them on the member page after signing in: your pool then pays for those and not for everyone you follow."
 		}
 		// one rule to an answer: all of them in one was 219 words
 		out = slices.Insert(out, 5,

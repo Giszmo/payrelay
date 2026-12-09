@@ -302,7 +302,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
       <button class="plain" id="ownOpen" type="button">Choose instead</button>
       <button class="plain" id="dropOwn" type="button" hidden>Sponsor everyone I follow again</button>
       <div id="ownPick" hidden>
-        <p>Tick the people your pool pays for. With a list, only they are sponsored, and nobody else you follow. The list is kept on this relay and is not published; the relay may tell someone on it that you sponsor them.</p>
+        <p>Tick the people your pool pays for. With a list, only they are sponsored, and nobody else you follow. {{.OwnMost}} The list is kept on this relay and is not published; the relay may tell someone on it that you sponsor them.</p>
         <label for="ownFind">Search by name or npub</label>
         <input id="ownFind" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
         <p id="ownCount" class="fine"></p>

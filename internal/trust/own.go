@@ -48,7 +48,16 @@ type OwnFile struct {
 
 	mu    sync.Mutex
 	lists map[string]OwnList
+	// dropped is when a key's list was removed, kept in memory for
+	// ownLinger: see Listed
+	dropped map[string]time.Time
+	clock   func() time.Time // time.Now, but for tests
 }
+
+// ownLinger is how long a key that removed its list still counts as having
+// one in Listed: longer than the trust job and the relay's reload of its
+// output take to follow.
+const ownLinger = 15 * time.Minute
 
 // OpenOwn reads the lists saved at path; no file yet is no lists.
 func OpenOwn(path string) (*OwnFile, error) {
@@ -115,6 +124,36 @@ func (f *OwnFile) Set(pk nostr.PubKey, keys []OwnEntry, now time.Time) error {
 	return f.change(pk.Hex(), &OwnList{Keys: clean, At: now.Unix()})
 }
 
+// Listed says whether pk has a list of its own, or had one until a moment
+// ago. The keys a pool is open to are the trust job's word and lag a few
+// minutes behind this file, in both directions. Until the job has caught up
+// with a list that was removed, the relay still sponsors the keys that were
+// on it, and they are still held to what the keys of a list may draw.
+func (f *OwnFile) Listed(pk nostr.PubKey) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	hex := pk.Hex()
+	if _, ok := f.lists[hex]; ok {
+		return true
+	}
+	at, ok := f.dropped[hex]
+	if !ok {
+		return false
+	}
+	if f.now().Sub(at) < ownLinger {
+		return true
+	}
+	delete(f.dropped, hex)
+	return false
+}
+
+func (f *OwnFile) now() time.Time {
+	if f.clock != nil {
+		return f.clock()
+	}
+	return time.Now()
+}
+
 // Remove drops pk's own list: its follow list counts again.
 func (f *OwnFile) Remove(pk nostr.PubKey) error { return f.change(pk.Hex(), nil) }
 
@@ -143,6 +182,12 @@ func (f *OwnFile) change(hex string, l *OwnList) error {
 		return fmt.Errorf("%w: %v", ErrNotSaved, err)
 	}
 	f.lists = next
+	if l == nil {
+		if f.dropped == nil {
+			f.dropped = map[string]time.Time{}
+		}
+		f.dropped[hex] = f.now()
+	}
 	return nil
 }
 

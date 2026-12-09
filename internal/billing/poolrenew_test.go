@@ -64,6 +64,54 @@ func TestFewFollowsShareThePoolEvenly(t *testing.T) {
 	}
 }
 
+// Leo's rule of 2026-12-09: on a list the member made, a key gets a tenth
+// however short the list is, so that a pool cannot be handed to one key. The
+// trust job says whose keys are from a list, and the relay knows of a list
+// before the job does and of its end before the job does.
+func TestKeysOfAChosenListGetATenthEach(t *testing.T) {
+	for _, n := range []int{1, 2, 9, 10, 20} {
+		l, _, _ := renewLedger()
+		alice := key()
+		l.Credit(alice, 1_000_000)
+		fs := followers(l, alice, n)
+		even := max(int64(50_000), 500_000/int64(n))
+		room := func() int64 { _, r := l.SponsorsOf(fs[0]); return r }
+		if room() != even {
+			t.Fatalf("%d follows: room %d, want %d", n, room(), even)
+		}
+		// the job's run that named the keys says they are from a list
+		s := Sponsors{}
+		for _, f := range fs {
+			s[f] = []nostr.PubKey{alice}
+		}
+		l.SetSponsoring(s, map[nostr.PubKey]bool{alice: true})
+		if room() != 50_000 {
+			t.Fatalf("%d keys on a list: room %d", n, room())
+		}
+		// and it is all that can be drawn
+		queries(l, fs[0], 60_000)
+		if cs := l.Flush(); len(cs) != 1 || cs[0].Paid[alice] != 50_000 || cs[0].Unpaid != 10_000 {
+			t.Fatalf("%d keys on a list: %+v", n, cs)
+		}
+		// somebody else's list changes nothing for alice's follows
+		l.SetSponsoring(s, map[nostr.PubKey]bool{key(): true})
+		if _, r := l.SponsorsOf(fs[n-1]); n > 1 && r != even {
+			t.Fatalf("%d follows, another member's list: room %d, want %d", n, r, even)
+		}
+		// the relay's own word counts as well: a list the job has not read
+		// yet, or one that was removed while its keys are still sponsored
+		live := false
+		l.SetListed(func(sp nostr.PubKey) bool { return live && sp == alice })
+		if _, r := l.SponsorsOf(fs[n-1]); n > 1 && r != even {
+			t.Fatalf("%d follows, no list: room %d, want %d", n, r, even)
+		}
+		live = true
+		if _, r := l.SponsorsOf(fs[n-1]); n > 1 && r != 50_000 {
+			t.Fatalf("%d keys, a list the relay knows of: room %d", n, r)
+		}
+	}
+}
+
 func TestWithoutEvenSplitFewFollowsGetATenthEach(t *testing.T) {
 	l, _, _ := renewLedger()
 	l.EvenSplit = false

@@ -12,7 +12,8 @@ It runs as **Mammut** at [mammut.nostr.info](https://mammut.nostr.info)
 - **T2** are the follows of paying members. Half of every payment goes to the
   payer's sponsor pool instead of its balance, and everyone the payer follows
   pays their use from that pool, each a tenth of it at most, or an even share
-  when the payer follows fewer than ten. Every 30 days, and with a payment
+  when the payer follows fewer than ten. A payer can choose the keys instead,
+  on the member page: those get a tenth each, however few. Every 30 days, and with a payment
   that is not small against the pool, the pool starts over: each follow can
   draw its share of what is in it again.
 - **T3** strangers may read while the relay has spare capacity; the stranger
@@ -211,8 +212,13 @@ credited before 12:00 UTC of that day (when the day has begun everywhere)
 keeps starting over, and that of a later payment goes to the relay at its
 end.
 `-sponsor-even-split` (on): a payer that follows fewer keys than
-1/`-sponsor-max-draw` lets each of them draw an even share. The trust job
-(`./trust -h`) only finds out who follows whom.
+1/`-sponsor-max-draw` lets each of them draw an even share. Not so the keys
+on a list the payer made (`sponsored.json`): each stays at
+`-sponsor-max-draw`, so that a pool cannot be handed to one key. The relay
+takes whose keys are from a list from `pools.json`, read together with
+`sponsors.json`, and from its own list file, which knows of a list before
+the trust job does and counts a removed one for 15 more minutes. The trust
+job (`./trust -h`) only finds out who sponsors whom.
 
 ## Operations
 

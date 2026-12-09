@@ -216,3 +216,81 @@ func TestOwnListCountsInsteadOfTheFollowList(t *testing.T) {
 		t.Errorf("without own lists: f1 %d, f2 %d, picked %d sponsors", len(r.Sponsors[f1]), len(r.Sponsors[f2]), len(r.Sponsors[picked]))
 	}
 }
+
+// Listed is true for a key with a list, and stays true for a while after
+// the list was removed: that long the relay may still sponsor its keys.
+func TestListedOutlastsARemovedList(t *testing.T) {
+	k := keys(3)
+	me, a, other := k[0], k[1], k[2]
+	path := filepath.Join(t.TempDir(), "sponsored.json")
+	f, err := OpenOwn(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	f.clock = func() time.Time { return now }
+	if f.Listed(me) {
+		t.Fatal("listed before a list was made")
+	}
+	if err := f.Remove(me); err != nil || f.Listed(me) {
+		t.Fatalf("removing no list made one: %v", err)
+	}
+	if err := f.Set(me, []OwnEntry{{Key: a.Hex()}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if !f.Listed(me) || f.Listed(other) {
+		t.Fatal("a list is not told from none")
+	}
+	// an empty list is a list
+	if err := f.Set(other, nil, now); err != nil || !f.Listed(other) {
+		t.Fatalf("an empty list: %v", err)
+	}
+	if err := f.Remove(me); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(ownLinger - time.Second)
+	if !f.Listed(me) {
+		t.Fatal("a list just removed no longer counts")
+	}
+	now = now.Add(time.Second)
+	if f.Listed(me) {
+		t.Fatal("a removed list counts for good")
+	}
+	// made again and removed again, the time counts from the last removal
+	if err := f.Set(me, []OwnEntry{{Key: a.Hex()}}, now); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour)
+	if err := f.Remove(me); err != nil || !f.Listed(me) {
+		t.Fatalf("removed again: %v", err)
+	}
+	// a file that could not be written removed nothing, and says so
+	f.Path = filepath.Join(t.TempDir(), "no-such-dir", "sponsored.json")
+	if err := f.Remove(other); err == nil || !f.Listed(other) {
+		t.Fatalf("a failed removal: %v", err)
+	}
+}
+
+// The relay reads from the job's report whose keys are from a list.
+func TestLoadListed(t *testing.T) {
+	k := keys(3)
+	path := filepath.Join(t.TempDir(), "pools.json")
+	if got, err := LoadListed(path); err != nil || len(got) != 0 {
+		t.Fatalf("no file: %v %v", got, err)
+	}
+	p := Pools{Checked: 1, Payers: map[string]Pool{k[0].Hex(): {Own: true, Entries: 1, Sponsored: 1}, k[1].Hex(): {List: true, Entries: 3, Sponsored: 3}, "nonsense": {Own: true}}}
+	b, _ := p.JSON()
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadListed(path)
+	if err != nil || len(got) != 1 || !got[k[0]] || got[k[1]] || got[k[2]] {
+		t.Fatalf("%v %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte("{half"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadListed(path); err == nil {
+		t.Fatal("a broken report read as no lists")
+	}
+}
