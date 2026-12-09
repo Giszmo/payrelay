@@ -38,8 +38,9 @@ type Server struct {
 	Default  int64     // suggested top-up, sats
 	Fake     *pay.Fake // set only with the fake backend: enables /api/fake/settle
 	Email    bool      // email notifications are offered
-	// PublicURL, when set, is the only host NIP-98 tokens may name, so a
-	// token made for another service cannot be replayed here.
+	// PublicURL, when set, limits the hosts NIP-98 tokens may name to its
+	// own and that of Site.RelayURL, so a token made for another service
+	// cannot be replayed here.
 	PublicURL string
 	Site      Site
 	// Tiers, when set, feeds the /tiers page.
@@ -65,7 +66,9 @@ type Server struct {
 
 // auth checks a NIP-98 header and accepts each signed event once.
 func (s *Server) auth(r *http.Request, body []byte) (nostr.PubKey, error) {
-	pk, id, err := nip98(r, body, s.PublicURL)
+	// the pay page is also served on the relay's own host, where the browser
+	// signs for that host
+	pk, id, err := nip98(r, body, s.PublicURL, s.Site.RelayURL)
 	if err != nil {
 		return pk, err
 	}

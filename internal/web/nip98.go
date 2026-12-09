@@ -14,14 +14,15 @@ import (
 
 // nip98 returns the key that signed the request's NIP-98 Authorization
 // header: a kind 27235 event for this path and method, made within a minute,
-// with the body's sha256 when there is a body, and for publicURL's host when
-// that is set. It returns the event id for the caller's replay check.
-func nip98(r *http.Request, body []byte, publicURL string) (nostr.PubKey, nostr.ID, error) {
-	pk, e, err := nip98Event(r, body, publicURL)
+// with the body's sha256 when there is a body, and for the host of one of
+// urls, the addresses this service is reached at, when the first of them
+// is set. It returns the event id for the caller's replay check.
+func nip98(r *http.Request, body []byte, urls ...string) (nostr.PubKey, nostr.ID, error) {
+	pk, e, err := nip98Event(r, body, urls...)
 	return pk, e.ID, err
 }
 
-func nip98Event(r *http.Request, body []byte, publicURL string) (nostr.PubKey, nostr.Event, error) {
+func nip98Event(r *http.Request, body []byte, urls ...string) (nostr.PubKey, nostr.Event, error) {
 	var none nostr.Event
 	h := r.Header.Get("Authorization")
 	if !strings.HasPrefix(h, "Nostr ") {
@@ -56,8 +57,14 @@ func nip98Event(r *http.Request, body []byte, publicURL string) (nostr.PubKey, n
 	if err != nil || pu.Path != r.URL.Path || pu.RawQuery != r.URL.RawQuery {
 		return nostr.PubKey{}, none, errors.New("NIP-98 url does not match")
 	}
-	if publicURL != "" {
-		if want, err := url.Parse(publicURL); err == nil && !strings.EqualFold(want.Host, pu.Host) {
+	if len(urls) > 0 && urls[0] != "" {
+		ours := false
+		for _, u := range urls {
+			if want, err := url.Parse(u); err == nil && want.Host != "" && strings.EqualFold(want.Host, pu.Host) {
+				ours = true
+			}
+		}
+		if !ours {
 			return nostr.PubKey{}, none, errors.New("NIP-98 url is for another host")
 		}
 	}

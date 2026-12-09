@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -210,6 +211,29 @@ func TestNIP98ReplayAndHost(t *testing.T) {
 	pk, _, err := nip98(req, nil, "https://relay.example")
 	if err == nil {
 		t.Fatalf("token for %s accepted as relay.example's (%v)", srv.URL, pk)
+	}
+	// the pay page is served on the pay host and on the relay's own: a token
+	// for either is this service's, one for a third host is not
+	for host, want := range map[string]bool{"pay.example": true, "relay.example": true, "RELAY.example": true, "other.example": false, "pay.example.other.example": false} {
+		req = signed(t, sk, "GET", "https://"+host+"/api/account", nil, nil)
+		if _, _, err := nip98(req, nil, "https://pay.example/", "wss://relay.example"); (err == nil) != want {
+			t.Errorf("token for %s: %v, want accepted=%v", host, err, want)
+		}
+	}
+	// no public URL: any host, as before
+	if _, _, err := nip98(signed(t, sk, "GET", "https://other.example/api/account", nil, nil), nil, "", "wss://relay.example"); err != nil {
+		t.Errorf("without a public URL: %v", err)
+	}
+	// and through the server: signed for the relay's host, asked at the pay host
+	srv2, _, _, s2 := newSite(t)
+	s2.PublicURL, s2.Site.RelayURL = "https://pay.example", "wss://relay.example"
+	for host, want := range map[string]int{"relay.example": 200, "pay.example": 200, "other.example": 401} {
+		req = signed(t, sk, "GET", "https://"+host+"/api/account", nil, nil)
+		u, _ := url.Parse(srv2.URL + "/api/account")
+		req.URL, req.Host = u, ""
+		if code, body := do(t, req); code != want {
+			t.Errorf("account asked with a token for %s: %d %s, want %d", host, code, body, want)
+		}
 	}
 }
 

@@ -127,7 +127,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | flag | default | |
 |---|---|---|
 | `-name` | `this relay` | display name in invitations, invoices and DMs |
-| `-public-url` | | `https://` base of the relay; the pay link is `<url>/pay` |
+| `-public-url` | | `https://` base of the relay; the pay link is `<url>/pay`. Signed requests (NIP-98) must name this host or that of `-relay-url` |
 | `-relay-url` | the request's host | `wss://` URL clients connect to, shown on the home page and used for its canonical URL. Set it when the pay page lives on another host than the relay |
 | `-icon`, `-social-image` | | URLs of the relay's icon (NIP-11 and the pages) and of a 1200x630 image for link previews |
 | `-relay-key` | | file with the relay's hex secret key; signs member DMs and the admin alert |
