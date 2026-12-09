@@ -66,6 +66,27 @@ func TestEstimatePricesWhatWasFound(t *testing.T) {
 	if g := e["growth_sats_month"].(float64); math.Abs(g-e["storage_sats"].(float64)/3) > 0.01 {
 		t.Errorf("growth %v with storage %v", g, e["storage_sats"])
 	}
+	// the same in dollars, which is what the pages say: each figure is its
+	// sats at the BTC price the answer names, and the parts add up
+	btc := e["btc_usd"].(float64)
+	if btc != sheet["btc_usd"] || btc <= 0 {
+		t.Errorf("btc_usd %v, the sheet says %v", btc, sheet["btc_usd"])
+	}
+	for _, f := range []string{"storage", "download", "work", "month"} {
+		usd, sats := e[f+"_usd"].(float64), e[f+"_sats"].(float64)
+		if usd <= 0 || math.Abs(usd-sats/1e8*btc) > 0.006/1e8*btc { // sats are rounded to hundredths
+			t.Errorf("%s: $%v for %v sats at $%v", f, usd, sats, btc)
+		}
+	}
+	if sum := e["storage_usd"].(float64) + e["download_usd"].(float64) + e["work_usd"].(float64); math.Abs(sum-e["month_usd"].(float64)) > 2e-6 {
+		t.Errorf("dollar parts %v do not add up to %v", sum, e["month_usd"])
+	}
+	if g := e["growth_usd_month"].(float64); math.Abs(g-e["storage_usd"].(float64)/3) > 1e-6 {
+		t.Errorf("growth $%v with storage $%v", g, e["storage_usd"])
+	}
+	if usd := sheet["examples"].([]any)[0].(map[string]any)["month_usd"].(float64); math.Abs(usd-median/1e8*btc) > 0.06/1e8*btc {
+		t.Errorf("the median example: $%v for %v sats", usd, median)
+	}
 	if sheet["estimate"] != true {
 		t.Error("the price sheet does not offer the estimate")
 	}

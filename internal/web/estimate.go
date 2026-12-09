@@ -153,7 +153,16 @@ type estimateInfo struct {
 	// GrowthSats is what a month's storage bill grows by with every further
 	// month of publishing at this rate.
 	GrowthSats float64 `json:"growth_sats_month"`
-	Relay      string  `json:"relay"` // the public relay that was asked, by host
+	// The same in dollars, which is what the pages say: prices are set in
+	// dollars, so a month to come has a dollar price, and its price in sats
+	// is only known at today's BTCUSD.
+	StorageUSD  float64 `json:"storage_usd"`
+	DownloadUSD float64 `json:"download_usd"`
+	WorkUSD     float64 `json:"work_usd"`
+	MonthUSD    float64 `json:"month_usd"`
+	GrowthUSD   float64 `json:"growth_usd_month"`
+	BTCUSD      float64 `json:"btc_usd"` // the sats above are at this price
+	Relay       string  `json:"relay"`   // the public relay that was asked, by host
 }
 
 func (s *Server) estimate(w http.ResponseWriter, r *http.Request) {
@@ -183,6 +192,10 @@ func (s *Server) estimate(w http.ResponseWriter, r *http.Request) {
 	storage := sats(billing.Profile{StoredBytes: g.StoredBytes})
 	download := sats(billing.Profile{Usage: billing.Usage{Served: g.Usage.Served}})
 	total := sats(g)
+	storageUSD := p.MonthUSD(billing.Profile{StoredBytes: g.StoredBytes})
+	downloadUSD := p.MonthUSD(billing.Profile{Usage: billing.Usage{Served: g.Usage.Served}})
+	totalUSD := p.MonthUSD(g)
+	grow := float64(billing.Period) / (float64(res.Days) * 24 * float64(time.Hour))
 	host := res.Relay
 	if u, err := url.Parse(res.Relay); err == nil && u.Host != "" {
 		host = u.Host
@@ -196,8 +209,10 @@ func (s *Server) estimate(w http.ResponseWriter, r *http.Request) {
 		Refetch: billing.Refetch, DownloadMB: mb(g.Usage.Served), StoredMB: mb(g.StoredBytes),
 		StorageSats: round(storage, 2), DownloadSats: round(download, 2), WorkSats: round(max(total-storage-download, 0), 2),
 		MonthSats:  round(total, 2),
-		GrowthSats: round(storage*float64(billing.Period)/(float64(res.Days)*24*float64(time.Hour)), 2),
-		Relay:      host,
+		GrowthSats: round(storage*grow, 2),
+		StorageUSD: round(storageUSD, 6), DownloadUSD: round(downloadUSD, 6), WorkUSD: round(max(totalUSD-storageUSD-downloadUSD, 0), 6),
+		MonthUSD: round(totalUSD, 6), GrowthUSD: round(storageUSD*grow, 6), BTCUSD: btc,
+		Relay: host,
 	})
 }
 

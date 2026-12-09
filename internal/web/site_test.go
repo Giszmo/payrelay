@@ -45,13 +45,16 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 		`href="https://pay.example/pay"`,
 		`<title>test: a paid Nostr relay`,
 		`up to 32 MB`, `up to 512 kB`, `up to 280 characters`, `after 7 days`, `older than 30 days`, `Everyone can read`,
-		`puts 500 on your balance, which lasts about 8 months`, // 500 of the 1,000 sat top-up are the member's
+		// 500 of the 1,000 sat top-up are the member's; at $60,000 they are 30 cents
+		`puts 500 on your balance. At today's Bitcoin price that is 30 cents and lasts about 8 months.`,
 		`50% goes into the member's sponsor pool`, `up to 10% of what the member put into the pool`,
 		`After a single 1,000 sat top-up, 500 sats sponsor the people you follow and nobody can take more than 50; further top-ups raise that limit.`,
-		`sats of balance a month`,
+		// what a month costs is said in dollars, as prices are set
+		`<output id="estCost">3.6</output><small id="estUnit">cents a month</small>`,
+		`typical member's use at about 3.6 cents a month`,
+		`<td>3.6 cents</td>`, // the median member's month: 59 sats at $60,000
 		`"sponsor_share":0.5`,
 		`16.67 sats`, // storage per MB-month at $60,000
-		`59 sats`,    // the median member's month
 		`NIP-01, 09, 42`,
 	} {
 		if !strings.Contains(body, want) {
@@ -137,9 +140,23 @@ func TestPayPageIsCanonicalOnThePayHost(t *testing.T) {
 		`href="https://relay.example/"`,
 		`id="payBtn"`, `id="key"`, `id="signin"`, `value="1000"`,
 		`16.667 sats`,
+		`typical member's use at about 3.6 cents a month`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("pay page lacks %q", want)
+		}
+	}
+	// what a month to come costs is not said in sats on either page: the
+	// script words it with money(), and no text of it ends on the unit
+	for _, page := range []string{"/", "/pay"} {
+		_, body := get(t, srv.URL+page)
+		for _, not := range []string{`sats a month`, `sats of balance`, "} sats ("} {
+			if strings.Contains(body, not) {
+				t.Errorf("%s still says %q", page, not)
+			}
+		}
+		if !strings.Contains(body, `function money(usd, fmt)`) {
+			t.Errorf("%s lacks the script's money()", page)
 		}
 	}
 }
@@ -322,6 +339,23 @@ func TestSpan(t *testing.T) {
 	}
 	if got := span(730.4); got != "2 years" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// An estimate's amounts are small: cents with digits enough to tell them
+// apart, dollars from one dollar up, and never a rounded "100 cents".
+func TestMoney(t *testing.T) {
+	for in, want := range map[float64]string{
+		0: "0 cents", 0.00004: "less than 0.01 cents", 0.00046: "0.05 cents", 0.0046: "0.46 cents",
+		0.00996: "1 cent", 0.0354: "3.5 cents", 0.0996: "10 cents", 0.242: "24 cents", 0.994: "99 cents",
+		0.996: "$1.00", 1.2: "$1.20", 12.345: "$12.35",
+	} {
+		if got := money(in); got != want {
+			t.Errorf("money(%v) = %q, want %q", in, got, want)
+		}
+	}
+	if amount, unit := moneyParts(1.5); amount != "$1.50" || unit != "" {
+		t.Errorf("dollars carry no unit: %q %q", amount, unit)
 	}
 }
 

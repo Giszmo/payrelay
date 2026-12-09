@@ -93,6 +93,30 @@ function estimateDays(balance, sats, growth) {
   if (growth > 0) return (Math.sqrt(sats * sats + 2 * growth * balance) - sats) / growth * 30;
   return sats > 0 ? balance / sats * 30 : Infinity;
 }
+// moneyParts words a dollar amount as number and unit, the way money in
+// site.go does: in cents below a dollar, with enough digits that a small
+// bill does not read as nothing. Dollars have no unit. Prices are set in
+// dollars, so what a month to come costs is said in them: its price in sats
+// depends on a BTC price nobody knows yet.
+function moneyParts(usd, fmt) {
+  var c = usd * 100, n;
+  if (usd >= 0.995) return ['$' + usd.toFixed(2), ''];
+  if (c >= 9.95) n = fmt(c, 0);
+  else if (c >= 0.995) n = fmt(c, 1);
+  else if (c >= 0.005) n = fmt(c, 2);
+  else return [c > 0 ? 'less than 0.01' : '0', 'cents'];
+  return [n, n === '1' ? 'cent' : 'cents'];
+}
+function money(usd, fmt) { return moneyParts(usd, fmt).join(' ').trim(); }
+// fetchEstimate asks /api/estimate/<key> and returns the response and its
+// JSON. An answer the browser kept from before estimates came in dollars is
+// asked for again.
+async function fetchEstimate(key) {
+  var url = '/api/estimate/' + encodeURIComponent(key);
+  var r = await fetch(url), e = await r.json();
+  if (r.ok && e.month_usd === undefined) { r = await fetch(url, { cache: 'reload' }); e = await r.json(); }
+  return [r, e];
+}
 // estimateLines words what /api/estimate/<key> found: where the number
 // comes from, and what it leaves out.
 function estimateLines(e, fmt) {
@@ -100,17 +124,17 @@ function estimateLines(e, fmt) {
     return ['We found nothing public for this npub on ' + e.relay + ', so there is nothing to estimate from. The examples are the better guide.'];
   }
   var mb = function (v) { return (v < 0.1 && v > 0 ? fmt(v, 3) : fmt(v, 1)) + ' MB'; };
-  var sats = function (v) { return (v < 10 ? fmt(v, 1) : fmt(v, 0)) + ' sats'; };
+  var cost = function (v) { return money(v, fmt); };
   var own = 'In the last ' + e.days + ' days this npub published ' + fmt(e.events, 0) + (e.events === 1 ? ' event' : ' events') + ', ' + mb(e.published_mb)
-    + (e.published_scaled ? ' (more than we read, so scaled up from the newest)' : '') + '. Kept here that costs ' + sats(e.storage_sats)
-    + ' a month, and every further month of publishing like this adds ' + sats(e.growth_sats_month) + ' to the monthly bill. Older events you bring along cost the same per MB.';
+    + (e.published_scaled ? ' (more than we read, so scaled up from the newest)' : '') + '. Kept here that costs ' + cost(e.storage_usd)
+    + ' a month, and every further month of publishing like this adds ' + cost(e.growth_usd_month) + ' to the monthly bill. Older events you bring along cost the same per MB.';
   var feed = e.follows
     ? 'It follows ' + fmt(e.follows, 0) + (e.follows === 1 ? ' key' : ' keys') + ', which publish about ' + mb(e.feed_mb_month) + ' a month'
       + (e.sampled < e.follows ? ' (measured on ' + e.sampled + ' of them)' : '') + ', counting everything they publish, which is more than most clients fetch.'
     : 'We found no follow list for it, so no feed to download.';
   feed += ' Notes, reactions, zaps and messages that tag it come to ' + mb(e.mentions_mb_month) + (e.mentions_more ? ' or more' : '') + ' a month.'
     + ' We assume you download all of that ' + e.refetch + ' times over, with several devices and clients that fetch things again: '
-    + mb(e.download_mb_month) + ', which is ' + sats(e.download_sats) + ', plus ' + sats(e.work_sats) + ' for the queries and connections that come with it.';
+    + mb(e.download_mb_month) + ', which is ' + cost(e.download_usd) + ', plus ' + cost(e.work_usd) + ' for the queries and connections that come with it.';
   return [own, feed, 'This is read from public data on ' + e.relay + '. Private messages you publish, and whatever that relay does not have, are not in it.'];
 }
 {{end}}

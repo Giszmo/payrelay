@@ -66,7 +66,7 @@ textarea { width: 100%; padding: .7rem .8rem; font: inherit; color: inherit; bac
     <tr><th scope="row">Download, per GB</th><td>{{num .Sheet.GB 2}} sats</td></tr>
     <tr><th scope="row">Query and connection work, per CPU second</th><td>{{num .Sheet.CPUSec 4}} sats</td></tr>
   {{else}}<tr><td>Prices are unavailable until the relay knows the BTC price.</td><td></td></tr>{{end}}</table>
-  <p id="examples" style="margin-top:1rem">{{if .Median}}We estimate a typical member's use at about {{num .Median 0}} sats a month.{{end}}</p>
+  <p id="examples" style="margin-top:1rem">{{if .Median}}We estimate a typical member's use at about {{money .MedianUSD}} a month.{{end}}</p>
 
   <h2>Top up</h2>
   <div class="row">
@@ -183,7 +183,7 @@ async function loadPrices() {
       ['Query and connection work, per CPU second', fmt(prices.sats_per_cpu_sec, 4) + ' sats'],
     ];
     $('prices').innerHTML = rows.map(([a, b]) => `<tr><th scope="row">${a}</th><td>${b}</td></tr>`).join('');
-    $('examples').textContent = 'Estimated month, from what active members of another paid relay store: ' + prices.examples.map(e => `${e.name} ${fmt(e.month_sats, 0)} sats (${fmt(e.stored_mb, 1)} MB stored, ${fmt(e.served_mb, 0)} MB downloaded)`).join('; ') + '.';
+    $('examples').textContent = 'Estimated month, from what active members of another paid relay store: ' + prices.examples.map(e => `${e.name} ${money(e.month_usd, fmt)} (${fmt(e.stored_mb, 1)} MB stored, ${fmt(e.served_mb, 0)} MB downloaded)`).join('; ') + '.';
   }
   $('sats').value = prices.default_topup_sats;
   $('sats').min = prices.min_sats;
@@ -202,17 +202,18 @@ async function estimate() {
   $('estBtn').disabled = true;
   say(['Reading what this npub did in public over the last three months. This takes a few seconds.']);
   try {
-    const r = await fetch('/api/estimate/' + encodeURIComponent(key));
-    const e = await r.json();
+    const [r, e] = await fetchEstimate(key);
     if (!r.ok) { say([e.error], 'err'); return; }
     const lines = estimateLines(e, fmt);
     if (lines.length > 1) {
       const sats = Number($('sats').value) || 0;
       const own = sats - Math.floor(sats * SHARE);
-      let head = `About ${fmt(e.month_sats, e.month_sats < 10 ? 1 : 0)} sats of balance a month.`;
+      // the month is said in dollars, as prices are set; the balance is held
+      // in sats, so how long it lasts holds at the BTC price of today only
+      let head = `About ${money(e.month_usd, fmt)} a month.`;
       if (e.month_sats > 0 && own > 0) {
         const days = estimateDays(own, e.month_sats, e.growth_sats_month);
-        head += ` A top-up of ${fmt(sats, 0)} sats puts ${fmt(own, 0)} on the balance, which would last about ${days >= 730 ? fmt(days / 365, 0) + ' years' : days >= 60 ? fmt(days / 30, 0) + ' months' : fmt(days, 0) + ' days'}${e.growth_sats_month > 0 ? ' if you keep publishing like this' : ''}.`;
+        head += ` A top-up of ${fmt(sats, 0)} sats puts ${fmt(own, 0)} on the balance. At today's Bitcoin price that is ${money(own / 1e8 * e.btc_usd, fmt)} and would last about ${days >= 730 ? fmt(days / 365, 0) + ' years' : days >= 60 ? fmt(days / 30, 0) + ' months' : fmt(days, 0) + ' days'}${e.growth_sats_month > 0 ? ' if you keep publishing like this' : ''}.`;
       }
       lines.unshift(head);
     }

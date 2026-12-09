@@ -83,7 +83,11 @@ It runs as **Mammut** at [mammut.nostr.info](https://mammut.nostr.info)
   what was not read to its end is scaled from the time the read part
   covers. A lookup is some thirty queries to a public relay, so answers
   are kept for six hours and fresh lookups are limited per minute, in all
-  and per address.
+  and per address. What a month to come costs is said in US cents on the
+  pages, here and for the example members, since prices are set in dollars
+  and nobody knows the sats price of next month; how long a top-up lasts
+  is said for today's Bitcoin price. The API answers carry both
+  (`month_usd` next to `month_sats`, with the `btc_usd` they hold at).
 - The relay serves its own website: a home page at `/` that explains the
   tiers and shows the live prices in sats with an estimator, and the pay
   page. Both are rendered on the server, so search engines and link

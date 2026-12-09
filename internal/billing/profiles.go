@@ -45,6 +45,13 @@ func Guess(stored, inflow int64) Profile {
 		Served: served, Queries: mix(lo.Queries, hi.Queries), Work: time.Duration(mix(int64(lo.Work), int64(hi.Work))), Conns: mix(lo.Conns, hi.Conns)}}
 }
 
+// MonthUSD is what pr costs over Period in dollars, the currency prices are
+// set in: what an estimate of months to come can say without guessing the
+// BTC price of those months.
+func (p Prices) MonthUSD(pr Profile) float64 {
+	return p.USD(pr.Usage, pr.StoredBytes, Period) * p.Markup
+}
+
 // MonthSats is what p costs over Period at btcUSD.
 func (p Prices) MonthSats(pr Profile, btcUSD float64) float64 {
 	return p.Msat(pr.Usage, pr.StoredBytes, Period, btcUSD) / 1000

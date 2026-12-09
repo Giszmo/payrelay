@@ -47,7 +47,7 @@ var signerPath = func() string {
 	return "/assets/signer.js?v=" + hex.EncodeToString(sum[:6])
 }()
 
-var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num, "size": size, "pct": pct}).ParseFS(pages, "*.html"))
+var tmpl = template.Must(template.New("").Funcs(template.FuncMap{"num": num, "size": size, "pct": pct, "money": money}).ParseFS(pages, "*.html"))
 
 // Source is where the relay software lives; the pages link it.
 const Source = "https://github.com/Giszmo/payrelay"
@@ -95,6 +95,7 @@ type example struct {
 	ServedMB  float64 `json:"served_mb"`
 	Queries   int64   `json:"queries"`
 	MonthSats float64 `json:"month_sats"`
+	MonthUSD  float64 `json:"month_usd"`
 }
 
 // sheet is the price sheet: /api/prices as JSON, and the same numbers in
@@ -142,7 +143,7 @@ func (s *Server) sheet() sheet {
 	}
 	var ex []example
 	for _, pr := range billing.Profiles() {
-		ex = append(ex, example{pr.Name, float64(pr.StoredBytes) / 1e6, float64(pr.Usage.Served) / 1e6, pr.Usage.Queries, round(p.MonthSats(pr, btc), 1)})
+		ex = append(ex, example{pr.Name, float64(pr.StoredBytes) / 1e6, float64(pr.Usage.Served) / 1e6, pr.Usage.Queries, round(p.MonthSats(pr, btc), 1), round(p.MonthUSD(pr), 6)})
 	}
 	return sheet{
 		Relay:    s.Name,
@@ -163,6 +164,40 @@ func (s *Server) sheet() sheet {
 		PoolRenews: s.Ledger.PoolLife > 0 && s.Ledger.PoolRenews, EvenSplit: s.Ledger.EvenSplit,
 		Estimate: s.Estimates != nil,
 	}
+}
+
+// money words a dollar amount the way an estimate is read: in cents below a
+// dollar, with enough digits that a small bill does not read as nothing.
+// The pages' script has the same function for what it works out itself.
+func money(usd float64) string {
+	amount, unit := moneyParts(usd)
+	if unit == "" {
+		return amount
+	}
+	return amount + " " + unit
+}
+
+// moneyParts is money as number and unit; dollars have no unit.
+func moneyParts(usd float64) (amount, unit string) {
+	c := usd * 100
+	switch {
+	case usd >= 0.995:
+		return "$" + strconv.FormatFloat(usd, 'f', 2, 64), ""
+	case c >= 9.95:
+		amount = num(c, 0)
+	case c >= 0.995:
+		amount = num(c, 1)
+	case c >= 0.005:
+		amount = num(c, 2)
+	case c > 0:
+		return "less than 0.01", "cents"
+	default:
+		return "0", "cents"
+	}
+	if amount == "1" {
+		return amount, "cent"
+	}
+	return amount, "cents"
 }
 
 // pct prints a share as a percentage.
@@ -301,16 +336,20 @@ type view struct {
 	Card      string // twitter card type
 	Source    string
 	Sheet     sheet
-	Median    float64 // sats a month the median example member uses
-	Own       float64 // sats of the suggested top-up that reach the balance
-	Pool      float64 // sats of it that go to the sponsor pool
-	Lasts     string  // how long the suggested top-up's balance lasts that member
-	LaneFor   string  // how long a stranger's reply is kept
-	PoolFor   string  // how long the pool share of a top-up can be drawn on; "": without end
-	Few       int     // fewer follows than this share a pool evenly; 0: never
-	Favours   string  // the terms' sentence on what nobody pays for
-	Own1      float64 // the share of a top-up that reaches the balance
-	TermsDate string
+	Median    float64 // sats a month the median example member uses, at the current BTC price
+	MedianUSD float64 // the same in dollars, as the pages say it: prices are set in dollars
+	// MedianAmount and MedianUnit are MedianUSD as the estimator's headline.
+	MedianAmount, MedianUnit string
+	Own                      float64 // sats of the suggested top-up that reach the balance
+	OwnUSD                   float64 // what they are worth at the current BTC price
+	Pool                     float64 // sats of it that go to the sponsor pool
+	Lasts                    string  // how long the suggested top-up's balance lasts that member
+	LaneFor                  string  // how long a stranger's reply is kept
+	PoolFor                  string  // how long the pool share of a top-up can be drawn on; "": without end
+	Few                      int     // fewer follows than this share a pool evenly; 0: never
+	Favours                  string  // the terms' sentence on what nobody pays for
+	Own1                     float64 // the share of a top-up that reaches the balance
+	TermsDate                string
 	// ContactURL is Contact as a link, when it is an email address or a URL.
 	ContactURL string
 	FAQ        []qa
@@ -373,7 +412,10 @@ func (s *Server) view(r *http.Request) view {
 	v.Pool = float64(int64(v.Sheet.Share * float64(v.Sheet.Default)))
 	v.Own = float64(v.Sheet.Default) - v.Pool
 	if len(v.Sheet.Ex) > 0 {
-		v.Median = v.Sheet.Ex[0].MonthSats
+		v.Median, v.MedianUSD = v.Sheet.Ex[0].MonthSats, v.Sheet.Ex[0].MonthUSD
+		v.OwnUSD = v.Own / 1e8 * v.Sheet.BTCUSD
+		amount, unit := moneyParts(v.MedianUSD)
+		v.MedianAmount, v.MedianUnit = amount, strings.TrimSpace(unit+" a month")
 		if v.Median > 0 {
 			v.Lasts = span(v.Own / v.Median * 30)
 		}
@@ -457,7 +499,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	v.Title = v.Name + ": a paid Nostr relay, billed by use in sats"
 	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning, and your balance is charged only for what you store, download and query."
 	if v.Median > 0 {
-		v.Desc += fmt.Sprintf(" We estimate a typical member's use at about %s sats a month.", num(v.Median, 0))
+		v.Desc += fmt.Sprintf(" We estimate a typical member's use at about %s a month.", money(v.MedianUSD))
 	}
 	v.FAQ = v.faq()
 	var qs []any

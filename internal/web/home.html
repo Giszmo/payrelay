@@ -93,7 +93,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
   <div class="wrap hero-grid">
     <div>
       <h1>The Nostr relay you pay for by use</h1>
-      <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance in sats over Lightning, and it is charged for what you store, download and query.{{if .Median}} We estimate a typical member's use at about {{num .Median 0}} sats a month.{{end}}{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} sponsors the people you follow, so they can publish here too.{{end}}</p>
+      <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance in sats over Lightning, and it is charged for what you store, download and query.{{if .Median}} We estimate a typical member's use at about {{money .MedianUSD}} a month.{{end}}{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} sponsors the people you follow, so they can publish here too.{{end}}</p>
       <div class="addr"><code id="relay">{{.RelayURL}}</code><button type="button" id="copy">Copy address</button></div>
       <p class="actions"><a class="btn" href="{{.PayURL}}">Become a member</a> <span>From {{num .Sheet.Min 0}} sats. No subscription.</span></p>
     </div>
@@ -132,8 +132,8 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
   <div class="cost">
     <div class="est">
       <h3>Estimate your month</h3>
-      <p class="est-out"><output id="estSats">{{num .Median 0}}</output><small>sats of balance a month</small></p>
-      <p class="est-sub" id="estSub">{{if .Lasts}}A top-up of {{num .Sheet.Default 0}} sats puts {{num .Own 0}} on your balance, which lasts about {{.Lasts}}.{{end}}</p>
+      <p class="est-out"><output id="estCost">{{.MedianAmount}}</output><small id="estUnit">{{.MedianUnit}}</small></p>
+      <p class="est-sub" id="estSub">{{if .Lasts}}A top-up of {{num .Sheet.Default 0}} sats puts {{num .Own 0}} on your balance. At today's Bitcoin price that is {{money .OwnUSD}} and lasts about {{.Lasts}}.{{end}}</p>
       <div id="estControls" hidden>
         <label for="st">Stored <output id="stOut"></output></label>
         <input type="range" id="st" min="0" max="100" step="0.1">
@@ -158,7 +158,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
       <table>
         <caption>Estimated month for active members of another paid relay. We measured what they store; downloads and query work are estimates.</caption>
         <tr><th scope="col">Member</th><th scope="col">Stored</th><th scope="col">Downloaded</th><th scope="col">A month</th></tr>
-        {{range .Sheet.Ex}}<tr><th scope="row">{{.Name}}</th><td>{{num .StoredMB 1}} MB</td><td>{{num .ServedMB 0}} MB</td><td>{{num .MonthSats 0}} sats</td></tr>
+        {{range .Sheet.Ex}}<tr><th scope="row">{{.Name}}</th><td>{{num .StoredMB 1}} MB</td><td>{{num .ServedMB 0}} MB</td><td>{{money .MonthUSD}}</td></tr>
         {{end}}
       </table>
     </div>
@@ -221,9 +221,13 @@ if (P.btc_usd && $('estControls')) {
     const sats = st * P.sats_per_mb_month + dl / 1000 * P.sats_per_gb_served + work(dl);
     $('stOut').textContent = fmt(st, st < 1 ? 2 : 1) + ' MB';
     $('dlOut').textContent = fmt(dl, dl < 10 ? 1 : 0) + ' MB';
-    $('estSats').textContent = fmt(sats, sats < 10 ? 1 : 0);
+    // the month is said in dollars, as prices are set; the balance is held
+    // in sats, so how long it lasts holds at the BTC price of today only
+    const [amount, per] = moneyParts(sats / 1e8 * P.btc_usd, fmt);
+    $('estCost').textContent = amount;
+    $('estUnit').textContent = (per + ' a month').trim();
     $('estSub').textContent = sats >= 0.05
-      ? `${sats / 1e8 * P.btc_usd >= 0.01 ? 'About $' + (sats / 1e8 * P.btc_usd).toFixed(2) : 'Less than a cent'}. A top-up of ${fmt(P.default_topup_sats)} sats puts ${fmt(own)} on your balance, which lasts about ${span(estimateDays(own, sats, exact ? exact.growth : 0))}${exact && exact.growth > 0 ? ' if you keep publishing like this' : ''}.`
+      ? `A top-up of ${fmt(P.default_topup_sats)} sats puts ${fmt(own)} on your balance. At today's Bitcoin price that is ${money(own / 1e8 * P.btc_usd, fmt)} and lasts about ${span(estimateDays(own, sats, exact ? exact.growth : 0))}${exact && exact.growth > 0 ? ' if you keep publishing like this' : ''}.`
       : 'Next to nothing.';
     document.querySelectorAll('.presets button').forEach(b => {
       const e = P.examples[b.dataset.i];
@@ -251,8 +255,7 @@ if (P.btc_usd && $('estControls')) {
       $('estGo').disabled = true;
       say(['Reading what this npub did in public over the last three months. This takes a few seconds.']);
       try {
-        const r = await fetch('/api/estimate/' + encodeURIComponent(key));
-        const e = await r.json();
+        const [r, e] = await fetchEstimate(key);
         if (!r.ok) { say([e.error], true); return; }
         for (const [id, v] of [['st', e.stored_mb], ['dl', e.download_mb_month]]) {
           if (v > +$(id).max) $(id).max = Math.ceil(v);
