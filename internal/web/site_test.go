@@ -50,8 +50,10 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 		`A top-up of $1.00 puts $0.50 on your balance. That lasts about 14 months.`,
 		`<span>From $0.01. No subscription.</span>`, `for any amount from $0.01.`, `with any amount from $0.01.`,
 		`I pay in sats. Why is my balance in dollars?`,
-		`50% goes into the member's sponsor pool`, `up to 10% of what the member put into the pool`,
-		`After a single $1.00 top-up, $0.50 sponsors the people you follow and nobody can take more than $0.05; further top-ups raise that limit.`,
+		`50% goes into the member's sponsor pool`, `One person can use at most 10% of what the member put into the pool.`,
+		`After a single $1.00 top-up, $0.50 sponsors the people you follow and nobody can use more than $0.05; further top-ups raise that limit.`,
+		`and query. Your balance does not expire.`,
+		`<summary>Does my balance expire?</summary><p>No. It stays until you have used it up.`,
 		// what a month costs is said in dollars, as prices are set
 		`<output id="estCost">3.6</output><small id="estUnit">cents a month</small>`,
 		`typical member's use at about 3.6 cents a month`,
@@ -112,7 +114,7 @@ func TestHomePageDefaults(t *testing.T) {
 	if regexp.MustCompile(`(?i)sponsor[^_]|vouch`).MatchString(plain) || !strings.Contains(plain, "A top-up of $1.00 puts $1.00 on your balance. That lasts about 2 years.") {
 		t.Error("with no sponsor share the page still talks of sponsoring, or the top-up is not all balance")
 	}
-	if _, pay := get(t, srv.URL+"/member"); strings.Contains(pay, "sponsor pool instead") {
+	if _, pay := get(t, srv.URL+"/member"); strings.Contains(pay, `id="poolRules"`) || strings.Contains(pay, "goes into your sponsor pool") {
 		t.Error("with no sponsor share the member page still splits the top-up")
 	}
 	if !strings.Contains(body, "up to 500 kB") || !strings.Contains(body, "up to 64 kB") {
@@ -230,6 +232,7 @@ func TestTermsPage(t *testing.T) {
 		`It is not a deposit.`,
 		`50% becomes the key's balance and 50% goes into its sponsor pool`,
 		`up to 10% of everything that was put into the pool`,
+		`<p>A balance has no time limit: time alone takes nothing off it. What comes off it are the charges for use named above.</p>`,
 		`Last changed on ` + TermsDate,
 	} {
 		if !strings.Contains(body, want) {
@@ -293,20 +296,40 @@ func TestPoolCopyFollowsThePoolLife(t *testing.T) {
 			}
 		}
 	}
+	// The balance has no time limit in every setting. What the tests below
+	// must not find is the same promise for a pool, so the sentences on the
+	// balance are taken out before they look.
+	balance := strings.NewReplacer(
+		"Your balance does not expire.", "", "There is no subscription, and your balance does not expire.", "", "what you store, download and query. It does not expire.", "",
+		"Your balance is not part of this: it does not expire.", "",
+		"There is no fixed fee and no time limit", "", "A balance has no time limit: time alone", "")
+	all := func(home, pay, terms string) map[string]string {
+		m := map[string]string{"home": home, "pay": pay, "terms": terms}
+		for name, page := range m {
+			// "starts over" said what the ledger does and was read as "the
+			// money is gone": no page says it, whatever the setting
+			lacks(name, page, "starts over", "start over", "starts it over", "A larger top-up", "every sat")
+			m[name] = balance.Replace(page)
+			if m[name] == page {
+				t.Errorf("%s does not say that the balance has no time limit", name)
+			}
+		}
+		return m
+	}
 	home, pay, terms := pages()
 	has("home", home,
-		"What nobody draws stays with the relay. <b>Introductory offer:</b> a pool has no time limit. It stays open to the people the member follows until they have used it.",
-		"Each of them can draw up to 10% of what the member put into the pool.",
-		"As an introductory offer the pool has no time limit, and it keeps working when your own balance is empty. What the people you follow never use stays with the relay.",
-		"nobody can take more than $0.05; further top-ups raise that limit.")
-	has("pay", pay, "each drawing up to 10% of what you put in. What they never use stays with the relay. As an introductory offer the pool has no time limit.",
+		"One person can use at most 10% of what the member put into the pool. What nobody ever uses stays with the relay. <b>Introductory offer:</b> a pool has no time limit. Once the offer ends, the relay may limit how long the pool share of a new top-up can be used.",
+		"One person can use at most 10% of what you put into the pool. After a single $1.00 top-up, $0.50 sponsors the people you follow and nobody can use more than $0.05; further top-ups raise that limit.",
+		"It has no time limit, and it keeps working when your own balance is empty. That is an introductory offer. Once it ends, we may limit how long the pool share of a new top-up can be used, as the terms say (",
+		"What the people you follow never use stays with the relay.")
+	has("pay", pay, "One person can use at most 10% of what you put into the pool. The pool has no time limit. What nobody ever uses stays with the relay.",
 		"It has no time limit, and it starts working when a list shows up.")
 	has("terms", terms,
 		"up to 10% of everything that was put into the pool. What they never draw stays with us.",
 		"For now a sponsor pool has no time limit. That is an introductory offer. For later top-ups we may limit how long a pool can be drawn on, for example to 30 days after the payment, and keep what is left.",
 		"Access that a member sponsors, free reading and visitors&#39; replies are favours. Nobody has a claim to them, and what was published that way can be deleted at any time.")
-	for name, page := range map[string]string{"home": home, "pay": pay, "terms": terms} {
-		lacks(name, page, "does not expire", "every sat")
+	for name, page := range all(home, pay, terms) {
+		lacks(name, page, "does not expire")
 		if name != "terms" { // the terms name 30 days as what may come
 			lacks(name, page, "after the payment")
 		}
@@ -315,44 +338,54 @@ func TestPoolCopyFollowsThePoolLife(t *testing.T) {
 	l.PoolLife = 30 * 24 * time.Hour
 	home, pay, terms = pages()
 	has("home", home,
-		"Each of them can draw up to 10% of the pool share of each top-up, for 30 days after the payment.",
-		"What nobody draws in that time stays with the relay.",
-		"One person can draw at most 10% of the pool share of each top-up.",
-		"can be drawn on for 30 days after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay.")
-	has("pay", pay, "each drawing up to 10% of each top-up's share, for 30 days after the payment. What they have not used by then stays with the relay.",
-		"and the 30 days it can be drawn on count from the payment.")
+		"One person can use at most 10% of the pool share of each top-up, for 30 days after the payment. What nobody uses in that time stays with the relay.",
+		"After a $1.00 top-up, $0.50 sponsors the people you follow and nobody can use more than $0.05 of it.",
+		"can be used for 30 days after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay.")
+	has("pay", pay, "One person can use at most 10% of the pool share of each top-up, for 30 days after the payment. What nobody uses in that time stays with the relay.",
+		"and the 30 days it can be used count from the payment.")
 	has("terms", terms,
 		"The pool share of a top-up can be drawn on for 30 days after the payment, by each of them up to 10% of it. What is left of it then stays with us.",
 		"Pools from top-ups made before this limit applied have no time limit",
 		"are favours.")
-	for name, page := range map[string]string{"home": home, "pay": pay, "terms": terms} {
-		lacks(name, page, "ntroductory offer", "does not expire", "It has no time limit", "For now a sponsor pool")
+	for name, page := range all(home, pay, terms) {
+		lacks(name, page, "ntroductory offer", "does not expire", "It has no time limit", "The pool has no time limit", "For now a sponsor pool", "stays in the pool")
 	}
 
-	// as the relay runs: what is left starts over every 30 days, nothing
-	// goes to the relay, and fewer than ten follows share a pool evenly
+	// as the relay runs: what is left stays in the pool, every 30 days the
+	// limits count from zero, nothing goes to the relay, and fewer than ten
+	// follows share a pool evenly
 	l.PoolRenews, l.EvenSplit = true, true
 	home, pay, terms = pages()
 	has("home", home,
-		"Each of them can draw up to 10% of the pool in 30 days, or an even share when the member follows fewer than 10.",
-		"<b>Introductory offer:</b> nothing in a pool goes to the relay. Every 30 days the pool starts over, and everyone the member follows can draw their share of what is in it again. A larger top-up starts it over at once.",
-		"One person can draw at most 10% of the pool in 30 days, or an even share of it if you follow fewer than 10 people. After a first $1.00 top-up, $0.50 sponsors the people you follow and in the first 30 days nobody can take more than $0.05 of it if you follow 10 or more.",
-		"Every 30 days the pool starts over: each of the people you follow can then draw their share of what is in it again, whatever they drew before, also when your own balance is empty. A top-up starts it over at once, with the 30 days counted from there, unless its pool share is smaller than what one person can draw of the pool; such a top-up is added to the pool as it is. As an introductory offer nothing of a pool goes to the relay. For later top-ups we may keep what is left after 30 days.")
-	has("pay", pay, "each drawing up to 10% of it in 30 days, or an even share if you follow fewer than 10. As an introductory offer nothing of it goes to the relay: every 30 days the pool starts over and each of them can draw their share of what is in it again. A larger top-up starts it over at once.",
+		"without paying anything. Of every top-up, 50% goes into the member's sponsor pool, which pays for them.</p>",
+		"<b>Who pays</b> The sponsor pools of the members who follow them. One person can use at most 10% of a pool in 30 days. If the member follows fewer than 10 people, each of them can use an even share instead. <b>Introductory offer:</b> what nobody uses stays in the pool. Once the offer ends, the relay may keep what is left of a new top-up's pool share after 30 days.</p>",
+		"One person can use at most 10% of the pool in 30 days. If you follow fewer than 10 people, each of them can use an even share instead. After a first $1.00 top-up the pool holds $0.50, and in the first 30 days nobody can use more than $0.05 of it if you follow 10 or more.",
+		"<summary>How long does my sponsor pool last?</summary><p>Until the people you follow have used it up, also when your own balance is empty. What they have not used after 30 days stays in the pool. Then each person&#39;s limit counts from zero again, measured on what the pool holds at that time. A top-up begins a new 30 days at once, unless it is small: a pool share below one person&#39;s share of what the pool still holds is just added to the pool. That nothing leaves the pool is an introductory offer. Once it ends, we may keep what is left of a new top-up&#39;s pool share after 30 days, as the terms say (")
+	has("pay", pay, `<p>Of every top-up, 50% is your balance and 50% goes into your sponsor pool, which pays for what the people you follow use here. One person can use at most 10% of the pool in 30 days. If you follow fewer than 10 people, each of them can use an even share instead. What nobody uses stays in the pool. <a href=`,
 		"Nothing of it is lost meanwhile, and it starts working when a list shows up.")
 	has("terms", terms,
-		"Each of them can draw up to 10% of the pool in 30 days, or an even share of it when the key follows fewer than 10. Every 30 days the pool starts over: each of them can then draw their share of what is in it at that time, whatever they drew before. A top-up starts the pool over at once, and the 30 days count from there, unless the top-up's pool share is smaller than what one of them can draw of the pool at most: such a top-up is added to the pool as it is.",
+		"Each of them can draw up to 10% of the pool in 30 days, or an even share of it when the key follows fewer than 10. What is left in the pool after those 30 days stays in it, and the next 30 days begin: each of them can then draw up to their share of what the pool holds at that time, whatever they drew before. A top-up begins a new 30 days at once, counted from the payment, unless the top-up's pool share is smaller than the share one of them could draw of what the pool holds at the payment: such a top-up is added to the pool, and what was drawn before stays counted.",
 		"For now nothing of a sponsor pool goes to us. That is an introductory offer. For later top-ups we may keep what is left of a top-up's pool share 30 days after the payment.",
 		"are favours.")
-	for name, page := range map[string]string{"home": home, "pay": pay, "terms": terms} {
-		lacks(name, page, "stays with the relay", "stays with us", "does not expire", "no time limit", "every sat", "can be drawn on for", "Pools from top-ups made before")
+	for name, page := range all(home, pay, terms) {
+		lacks(name, page, "stays with the relay", "stays with us", "does not expire", "no time limit", "can be drawn on for", "can be used for", "Pools from top-ups made before")
+	}
+	// the member page says what a top-up is before it asks who pays, and
+	// leaves the pool to the place where the amount is chosen
+	lede := pay[strings.Index(pay, `<p class="lede"`):]
+	lede = lede[:strings.Index(lede, "</p>")]
+	if strings.Contains(lede, "pool") || !strings.Contains(lede, "Your first top-up makes you a member. There is no subscription, and your balance does not expire.") || len(strings.Fields(lede)) > 60 {
+		t.Errorf("the member page opens with: %s", lede)
+	}
+	if rules := strings.Index(pay, `id="poolRules"`); rules < strings.Index(pay, `id="amount"`) || rules > strings.Index(pay, `id="costs"`) {
+		t.Error("the rules of the sponsor pool are not said where the amount is chosen")
 	}
 	// starting over without a life is nothing: the pages say what holds
 	l.PoolLife = 0
 	home, _, terms = pages()
-	has("home", home, "a pool has no time limit", "or an even share when the member follows fewer than 10.")
+	has("home", home, "a pool has no time limit", "put into the pool. If the member follows fewer than 10 people, each of them can use an even share instead.")
 	has("terms", terms, "For now a sponsor pool has no time limit.", "or an even share of it when the key follows fewer than 10. What they never draw stays with us.")
-	lacks("home", home, "starts over")
+	lacks("home", home, "stays in the pool")
 	l.PoolLife, l.PoolRenews, l.EvenSplit = 30*24*time.Hour, false, false
 
 	// no lane, no sponsor share: the favours are what is left of them
@@ -362,6 +395,64 @@ func TestPoolCopyFollowsThePoolLife(t *testing.T) {
 	l.Share = 0.5
 	_, _, terms = pages()
 	has("terms", terms, "<p>Access that a member sponsors and free reading are favours. Nobody")
+}
+
+// A reader asked whether a balance expires when "the pool resets", and
+// another why to pay at all: the questions answer both for the member, no
+// answer packs more rules than can be read, and no title says prices are in
+// sats when they are set in dollars.
+func TestQuestionsAnswerTheMember(t *testing.T) {
+	srv, l, _, s := newSite(t)
+	s.Site = Site{T1Bytes: 32_000_000, MaxBytes: 512_000, Strangers: true, LaneChars: 280, LaneKeep: 24 * time.Hour,
+		FreeAge: 30 * 24 * time.Hour, PublicReads: true, PublicShare: 0.05, Views: true}
+	l.PoolLife, l.PoolRenews, l.EvenSplit = 30*24*time.Hour, true, true
+	_, home := get(t, srv.URL+"/")
+	for _, want := range []string{
+		"<summary>Why pay for a Nostr relay?</summary><p>A free relay pays for its storage and traffic out of someone&#39;s pocket. Here you pay for your own use, without a fixed fee: we estimate a typical member&#39;s use at about 3.6 cents a month. As a member you can publish any kind of event up to 32 MB and ask for as many results as you want, and when the relay gets busy, members are served first. Everyone who writes here is a paying member, someone members sponsor by following them, or a visitor sending a short reply to a member, so spam has no cheap way in. The people you follow can publish here too, paid for by your sponsor pool.</p>",
+		"<summary>Does my balance expire?</summary><p>No. It stays until you have used it up. There is no fixed fee and no time limit: only use takes anything off the balance. Storing is use, so the events you keep here cost a little every month.</p>",
+		"<summary>How do the people I follow get access?</summary>", "<summary>How much of my sponsor pool can one person use?</summary>", "<summary>How long does my sponsor pool last?</summary>",
+		"<title>test: a paid Nostr relay, billed by use</title>",
+	} {
+		if !strings.Contains(home, want) {
+			t.Errorf("home page lacks %q", want)
+		}
+	}
+	answers := regexp.MustCompile(`<details><summary>(.*?)</summary><p>(.*?)</p></details>`).FindAllStringSubmatch(home, -1)
+	if len(answers) < 10 {
+		t.Fatalf("%d questions found", len(answers))
+	}
+	for _, m := range answers {
+		if n := len(strings.Fields(m[2])); n > 120 {
+			t.Errorf("%q is answered in %d words", m[1], n)
+		}
+	}
+	_, pay := get(t, srv.URL+"/member")
+	for name, page := range map[string]string{"home": home, "pay": pay} {
+		title := regexp.MustCompile(`<title>.*?</title>`).FindString(page)
+		desc := regexp.MustCompile(`<meta name="description" content=".*?">`).FindString(page)
+		if title == "" || desc == "" || strings.Contains(title, "in sats") || strings.Contains(desc, "prices in sats") || strings.Contains(page, "bills it in sats") {
+			t.Errorf("%s: prices are set in dollars, and it says: %s %s", name, title, desc)
+		}
+		// how long a top-up lasts is said with its reason: the bill grows
+		if !strings.Contains(page, "function lastsWhy(growthUsd, fmt)") || strings.Count(page, "lastsWhy(") < 2 || strings.Contains(page, "' if you keep publishing like this'") {
+			t.Errorf("%s: an estimate says how long a top-up lasts without saying that the bill grows", name)
+		}
+	}
+	// a relay that turns visitors away has nobody to serve members before,
+	// and no visitor replies either, whatever the lane is set to
+	s.Site.Strangers = false
+	_, plain := get(t, srv.URL+"/")
+	if strings.Contains(plain, "served first") || strings.Contains(plain, "a visitor sending") || !strings.Contains(plain, "Everyone who writes here is a paying member or someone members sponsor by following them, so spam") {
+		t.Error("with visitors turned away the answer on why to pay still names them")
+	}
+	if !strings.Contains(plain, "paid for by your sponsor pool.") {
+		t.Error("sponsoring is on and the answer on why to pay does not say so")
+	}
+	l.Share = 0
+	_, plain = get(t, srv.URL+"/")
+	if strings.Contains(plain, "sponsor pool") || !strings.Contains(plain, "Everyone who writes here is a paying member, so spam") || !strings.Contains(plain, "Does my balance expire?") {
+		t.Error("with no sponsor share the questions still talk of a pool, or the balance question is gone")
+	}
 }
 
 func TestRobotsAndSitemap(t *testing.T) {

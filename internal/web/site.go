@@ -341,32 +341,63 @@ func few(sh sheet) int {
 	return int(math.Ceil(1/sh.MaxDraw - 1e-9))
 }
 
-// poolRule says how much one follow can draw, and poolEnd how long a pool
-// lasts: both depend on whether the pool share of a top-up has a life.
-func poolRule(v view) string {
-	even, many := "", ""
+// The home page, the member page and the questions say the rules of a sponsor
+// pool in the same words, so they are worded here once. All three depend on
+// whether the pool share of a top-up has a life, and on what happens to
+// what is left of it then.
+
+// poolLimit is the sentence on how much of a pool one follow can use. you:
+// it is said to the member; otherwise about "the member".
+func poolLimit(v view, you bool) string {
+	of, put, follows := "a pool", "the member", "the member follows"
+	if you {
+		of, put, follows = "the pool", "you", "you follow"
+	}
+	s := "One person can use at most " + pct(v.Sheet.MaxDraw) + " of "
+	switch {
+	case v.PoolFor != "" && v.Sheet.PoolRenews:
+		s += of + " in " + v.PoolFor
+	case v.PoolFor != "":
+		s += "the pool share of each top-up, for " + v.PoolFor + " after the payment"
+	default:
+		s += "what " + put + " put into the pool"
+	}
+	s += "."
 	if v.Few > 1 {
-		even = ", or an even share of it if you follow fewer than " + num(float64(v.Few), 0) + " people"
+		// an even share is more than MaxDraw, so it is not said as one more
+		// limit on the same sentence
+		s += " If " + follows + " fewer than " + num(float64(v.Few), 0) + " people, each of them can use an even share instead."
+	}
+	return s
+}
+
+// poolExample is that limit in dollars after the suggested top-up.
+func poolExample(v view) string {
+	many := ""
+	if v.Few > 1 {
 		many = " if you follow " + num(float64(v.Few), 0) + " or more"
 	}
 	top, pool, most := dollars(v.TopUSD), dollars(v.PoolUSD), dollars(v.Sheet.MaxDraw*v.PoolUSD)
 	if v.PoolFor != "" && v.Sheet.PoolRenews {
-		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool in " + v.PoolFor + even + ". After a first " + top + " top-up, " + pool + " sponsors the people you follow and in the first " + v.PoolFor + " nobody can take more than " + most + " of it" + many + "."
+		return "After a first " + top + " top-up the pool holds " + pool + ", and in the first " + v.PoolFor + " nobody can use more than " + most + " of it" + many + "."
 	}
 	if v.PoolFor != "" {
-		return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of the pool share of each top-up" + even + ". After a " + top + " top-up, " + pool + " sponsors the people you follow and nobody can take more than " + most + " of it" + many + "."
+		return "After a " + top + " top-up, " + pool + " sponsors the people you follow and nobody can use more than " + most + " of it" + many + "."
 	}
-	return "One person can draw at most " + pct(v.Sheet.MaxDraw) + " of everything you have put into the pool" + even + ". After a single " + top + " top-up, " + pool + " sponsors the people you follow and nobody can take more than " + most + many + "; further top-ups raise that limit."
+	return "After a single " + top + " top-up, " + pool + " sponsors the people you follow and nobody can use more than " + most + many + "; further top-ups raise that limit."
 }
 
-func poolEnd(v view) string {
+// poolLasts answers how long a sponsor pool lasts. It says what happens to
+// the money, not what the ledger does with its counters: "the pool starts
+// over" was read as "the pool is emptied".
+func poolLasts(v view) string {
 	if v.PoolFor != "" && v.Sheet.PoolRenews {
-		return "Every " + v.PoolFor + " the pool starts over: each of the people you follow can then draw their share of what is in it again, whatever they drew before, also when your own balance is empty. A top-up starts it over at once, with the " + v.PoolFor + " counted from there, unless its pool share is smaller than what one person can draw of the pool; such a top-up is added to the pool as it is. As an introductory offer nothing of a pool goes to the relay. For later top-ups we may keep what is left after " + v.PoolFor + "."
+		return "Until the people you follow have used it up, also when your own balance is empty. What they have not used after " + v.PoolFor + " stays in the pool. Then each person's limit counts from zero again, measured on what the pool holds at that time. A top-up begins a new " + v.PoolFor + " at once, unless it is small: a pool share below one person's share of what the pool still holds is just added to the pool. That nothing leaves the pool is an introductory offer. Once it ends, we may keep what is left of a new top-up's pool share after " + v.PoolFor + ", as the terms say (" + v.TermsURL + "). Your balance is never part of that."
 	}
 	if v.PoolFor != "" {
-		return "The pool share of a top-up can be drawn on for " + v.PoolFor + " after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay. Pools from top-ups made before this limit have no end."
+		return "The pool share of a top-up can be used for " + v.PoolFor + " after the payment, also when your own balance is empty. What the people you follow have not used by then stays with the relay. Pools from top-ups made before this limit have no end. Your balance is not part of this: it does not expire."
 	}
-	return "As an introductory offer the pool has no time limit, and it keeps working when your own balance is empty. What the people you follow never use stays with the relay. For later top-ups we may limit how long a pool can be drawn on."
+	return "It has no time limit, and it keeps working when your own balance is empty. That is an introductory offer. Once it ends, we may limit how long the pool share of a new top-up can be used, as the terms say (" + v.TermsURL + "). What the people you follow never use stays with the relay."
 }
 
 type view struct {
@@ -392,9 +423,12 @@ type view struct {
 	LaneFor                  string  // how long a stranger's reply is kept
 	PoolFor                  string  // how long the pool share of a top-up can be drawn on; "": without end
 	Few                      int     // fewer follows than this share a pool evenly; 0: never
-	Favours                  string  // the terms' sentence on what nobody pays for
-	Own1                     float64 // the share of a top-up that reaches the balance
-	TermsDate                string
+	// PoolLimit is how much of a pool one follow can use, said about "the
+	// member"; PoolLimitYou the same said to the member.
+	PoolLimit, PoolLimitYou string
+	Favours                 string  // the terms' sentence on what nobody pays for
+	Own1                    float64 // the share of a top-up that reaches the balance
+	TermsDate               string
 	// ContactURL is Contact as a link, when it is an email address or a URL.
 	ContactURL string
 	FAQ        []qa
@@ -451,6 +485,7 @@ func (s *Server) view(r *http.Request) view {
 		v.PoolFor = Span(v.Sheet.PoolLife)
 	}
 	v.Few = few(v.Sheet)
+	v.PoolLimit, v.PoolLimitYou = poolLimit(v, false), poolLimit(v, true)
 	v.Favours = favours(v.Sheet.Share > 0, v.Strangers && v.LaneChars > 0)
 	v.TermsDate = TermsDate
 	if c := v.Contact; strings.HasPrefix(c, "https://") {
@@ -480,7 +515,7 @@ func (v view) faq() []qa {
 	if v.Sheet.Share > 0 {
 		who = append(who, "someone members sponsor by following them")
 	}
-	if v.LaneChars > 0 {
+	if v.Strangers && v.LaneChars > 0 {
 		who = append(who, "a visitor sending a short reply to a member")
 	}
 	writers := who[0]
@@ -505,15 +540,34 @@ func (v view) faq() []qa {
 	} else {
 		left += " until you top up"
 	}
+	// what a member gets, not what the relay gains: the reader asks why they
+	// should pay
+	why := "A free relay pays for its storage and traffic out of someone's pocket. Here you pay for your own use, without a fixed fee"
+	if v.MedianUSD > 0 {
+		why += ": we estimate a typical member's use at about " + money(v.MedianUSD) + " a month"
+	}
+	why += ". As a member you can publish any kind of event up to " + size(v.T1Bytes) + " and ask for as many results as you want"
+	if v.Strangers {
+		why += ", and when the relay gets busy, members are served first"
+	}
+	why += ". Everyone who writes here is " + writers + ", so spam has no cheap way in."
+	if v.Sheet.Share > 0 {
+		why += " The people you follow can publish here too, paid for by your sponsor pool."
+	}
 	out := []qa{
-		{"Why pay for a Nostr relay?", "A free relay pays for its storage and traffic out of someone's pocket and keeps spam out with filters. On " + n + " everyone who writes is " + writers + ". Spam has no cheap way in, and the relay's income grows with its load."},
+		{"Why pay for a Nostr relay?", why},
 		{"Is it a subscription?", "No. You prepay a balance over Lightning, and what you use is charged to it as you go. Top up whenever you like, with " + amount + "."},
+		{"Does my balance expire?", "No. It stays until you have used it up. There is no fixed fee and no time limit: only use takes anything off the balance. Storing is use, so the events you keep here cost a little every month."},
 		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + ". If you picked a notification on the member page, the relay messages you when your balance is running low and again when it is empty."},
 		{"Can I pay for someone else?", "Yes. The member page takes any npub, so you can top up a friend as easily as yourself. The payment is the friend's then, split like any other."},
 		{"I pay in sats. Why is my balance in dollars?", "The server is paid for in dollars, so prices are set in dollars and do not move with the Bitcoin price. A Lightning payment is in sats: the invoice asks for the sats your dollar amount costs at that moment, and the dollars go on your balance when it is paid. From then on the Bitcoin price does not change what your balance buys."},
 	}
 	if sh := v.Sheet.Share; sh > 0 {
-		out = slices.Insert(out, 4, qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. " + poolRule(v) + " Follow lists are read again every few minutes, so a first top-up or a new follow takes that long to count. " + poolEnd(v)})
+		// one rule to an answer: all of them in one was 219 words
+		out = slices.Insert(out, 5,
+			qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. Follow lists are read again every few minutes, so a first top-up or a new follow takes that long to count."},
+			qa{"How much of my sponsor pool can one person use?", poolLimit(v, true) + " " + poolExample(v)},
+			qa{"How long does my sponsor pool last?", poolLasts(v)})
 	}
 	if v.FreeAge > 0 {
 		out = append(out, qa{"Do I pay forever for a note that many people read?", "No. Once an event is older than " + span(v.FreeAge.Hours()/24) + " and members still read it often, the download fees of its readers cover it and it costs you nothing to keep."})
@@ -548,7 +602,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	v := s.view(r)
 	v.Canonical = v.HomeURL + "/"
 	v.Title = v.Name + ": a paid Nostr relay, billed by use"
-	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning, and your balance is charged only for what you store, download and query."
+	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning, and your balance is charged only for what you store, download and query. It does not expire."
 	if v.MedianUSD > 0 {
 		v.Desc += fmt.Sprintf(" We estimate a typical member's use at about %s a month.", money(v.MedianUSD))
 	}

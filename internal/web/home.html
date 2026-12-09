@@ -93,7 +93,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
   <div class="wrap hero-grid">
     <div>
       <h1>The Nostr relay you pay for by use</h1>
-      <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance over Lightning, and it is charged for what you store, download and query.{{if .MedianUSD}} We estimate a typical member's use at about {{money .MedianUSD}} a month.{{end}}{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} sponsors the people you follow, so they can publish here too.{{end}}</p>
+      <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance over Lightning, and it is charged for what you store, download and query. Your balance does not expire.{{if .MedianUSD}} We estimate a typical member's use at about {{money .MedianUSD}} a month.{{end}}{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} sponsors the people you follow, so they can publish here too.{{end}}</p>
       <div class="addr"><code id="relay">{{.RelayURL}}</code><button type="button" id="copy">Copy address</button></div>
       <p class="actions"><a class="btn" href="{{.MemberURL}}">Become a member</a> <span>From {{if .Sheet.MinUSD}}{{dollars .Sheet.MinUSD}}{{else}}{{num .Sheet.Min 0}} sats{{end}}. No subscription.</span></p>
     </div>
@@ -114,8 +114,8 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
     </div>
     {{if .Sheet.Share}}<div class="tier">
       <h3>People members follow</h3>
-      <p>Of every top-up, {{pct .Sheet.Share}} goes into the member's sponsor pool. Everyone the member follows can publish events up to {{size .MaxBytes}} without paying anything. Each of them can draw up to {{pct .Sheet.MaxDraw}} of {{if and .PoolFor .Sheet.PoolRenews}}the pool in {{.PoolFor}}{{else if .PoolFor}}the pool share of each top-up, for {{.PoolFor}} after the payment{{else}}what the member put into the pool{{end}}{{if gt .Few 1}}, or an even share when the member follows fewer than {{.Few}}{{end}}.</p>
-      <p class="pays"><b>Who pays</b> The pools of the members following them. {{if and .PoolFor .Sheet.PoolRenews}}<b>Introductory offer:</b> nothing in a pool goes to the relay. Every {{.PoolFor}} the pool starts over, and everyone the member follows can draw their share of what is in it again. A larger top-up starts it over at once.{{else if .PoolFor}}What nobody draws in that time stays with the relay.{{else}}What nobody draws stays with the relay. <b>Introductory offer:</b> a pool has no time limit. It stays open to the people the member follows until they have used it.{{end}}</p>
+      <p>Everyone a member follows can publish events up to {{size .MaxBytes}} without paying anything. Of every top-up, {{pct .Sheet.Share}} goes into the member's sponsor pool, which pays for them.</p>
+      <p class="pays"><b>Who pays</b> The sponsor pools of the members who follow them. {{.PoolLimit}} {{if and .PoolFor .Sheet.PoolRenews}}<b>Introductory offer:</b> what nobody uses stays in the pool. Once the offer ends, the relay may keep what is left of a new top-up's pool share after {{.PoolFor}}.{{else if .PoolFor}}What nobody uses in that time stays with the relay.{{else}}What nobody ever uses stays with the relay. <b>Introductory offer:</b> a pool has no time limit. Once the offer ends, the relay may limit how long the pool share of a new top-up can be used.{{end}}</p>
     </div>{{end}}
     {{if .Strangers}}<div class="tier">
       <h3>Everyone else</h3>
@@ -225,7 +225,7 @@ if ($('estControls')) {
     $('estCost').textContent = amount;
     $('estUnit').textContent = (per + ' a month').trim();
     $('estSub').textContent = usd >= 0.00005
-      ? `A top-up of ${dollars(P.default_topup_usd)} puts ${dollars(own)} on your balance. That lasts about ${span(estimateDays(own, usd, exact ? exact.growth : 0))}${exact && exact.growth > 0 ? ' if you keep publishing like this' : ''}.`
+      ? `A top-up of ${dollars(P.default_topup_usd)} puts ${dollars(own)} on your balance. That lasts about ${span(estimateDays(own, usd, exact ? exact.growth : 0))}${exact ? lastsWhy(exact.growth, fmt) : ''}.`
       : 'Next to nothing.';
     document.querySelectorAll('.presets button').forEach(b => {
       const e = P.examples[b.dataset.i];
