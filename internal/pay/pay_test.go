@@ -2,6 +2,7 @@ package pay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+
+	"github.com/Giszmo/payrelay/internal/billing"
 )
 
 type ledger struct {
@@ -18,9 +21,9 @@ type ledger struct {
 	hashes  map[string]bool
 }
 
-func (l *ledger) Credit(pk nostr.PubKey, msat int64) { l.CreditInvoice(pk, msat, "") }
+func (l *ledger) Credit(pk nostr.PubKey, value int64) { l.CreditInvoice(pk, value, "") }
 
-func (l *ledger) CreditInvoice(pk nostr.PubKey, msat int64, hash string) bool {
+func (l *ledger) CreditInvoice(pk nostr.PubKey, value int64, hash string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.credits == nil {
@@ -30,7 +33,7 @@ func (l *ledger) CreditInvoice(pk nostr.PubKey, msat int64, hash string) bool {
 		return false
 	}
 	l.hashes[hash] = true
-	l.credits[pk] += msat
+	l.credits[pk] += value
 	return true
 }
 
@@ -74,11 +77,11 @@ func TestPaymentCreditsOnce(t *testing.T) {
 	defer cancel()
 	go b.Run(ctx, time.Hour)
 	pk := nostr.GetPublicKey(nostr.Generate())
-	inv, err := b.Invoice(ctx, pk, 1000)
+	inv, err := b.Invoice(ctx, pk, 1000, 1000*1000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again, _ := b.Invoice(ctx, pk, 1000); again.Hash != inv.Hash {
+	if again, _ := b.Invoice(ctx, pk, 1000, 1000*1000); again.Hash != inv.Hash {
 		t.Fatal("an open invoice for the same key and amount was not reused")
 	}
 	waitFor(t, "watcher", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.watches) > 0 })
@@ -96,7 +99,7 @@ func TestPaymentCreditsOnce(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	if got := l.get(pk); got != 1_000_000 {
-		t.Fatalf("credited %d msat, want 1000000", got)
+		t.Fatalf("credited %d, want the invoice's value of 1000000", got)
 	}
 }
 
@@ -104,7 +107,7 @@ func TestUnpaidOrForeignPushCreditsNothing(t *testing.T) {
 	b, f, l := newBook(t)
 	ctx := context.Background()
 	pk := nostr.GetPublicKey(nostr.Generate())
-	inv, _ := b.Invoice(ctx, pk, 500)
+	inv, _ := b.Invoice(ctx, pk, 500, 500*1000)
 	// a push the node did not confirm (forged webhook, early poll)
 	if ok, _ := b.Settle(ctx, inv.Hash); ok || l.get(pk) != 0 {
 		t.Fatal("credited an unpaid invoice")
@@ -123,7 +126,7 @@ func TestPollingCatchesAMissedPush(t *testing.T) {
 	b, f, l := newBook(t)
 	ctx := context.Background()
 	pk := nostr.GetPublicKey(nostr.Generate())
-	inv, _ := b.Invoice(ctx, pk, 200)
+	inv, _ := b.Invoice(ctx, pk, 200, 200*1000)
 	f.mu.Lock()
 	f.paid[inv.Hash] = true // paid while nobody watched
 	f.mu.Unlock()
@@ -139,10 +142,10 @@ func TestClosedSignupsStillTakeTopUps(t *testing.T) {
 	ctx := context.Background()
 	member, stranger := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
 	l.Credit(member, 1)
-	if _, err := b.Invoice(ctx, stranger, 1000); !errors.Is(err, ErrClosed) {
+	if _, err := b.Invoice(ctx, stranger, 1000, 1000*1000); !errors.Is(err, ErrClosed) {
 		t.Fatalf("new key while closed: %v", err)
 	}
-	if _, err := b.Invoice(ctx, member, 1000); err != nil {
+	if _, err := b.Invoice(ctx, member, 1000, 1000*1000); err != nil {
 		t.Fatalf("member top-up while closed: %v", err)
 	}
 }
@@ -151,19 +154,19 @@ func TestInvoiceLimits(t *testing.T) {
 	b, _, _ := newBook(t)
 	ctx := context.Background()
 	pk := nostr.GetPublicKey(nostr.Generate())
-	if _, err := b.Invoice(ctx, pk, 5); !errors.Is(err, ErrAmount) {
+	if _, err := b.Invoice(ctx, pk, 5, 5*1000); !errors.Is(err, ErrAmount) {
 		t.Fatalf("below min: %v", err)
 	}
-	if _, err := b.Invoice(ctx, pk, 200_000); !errors.Is(err, ErrAmount) {
+	if _, err := b.Invoice(ctx, pk, 200_000, 200_000*1000); !errors.Is(err, ErrAmount) {
 		t.Fatalf("above max: %v", err)
 	}
 	b.PerMinute = 3
 	for i := range 3 {
-		if _, err := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100); err != nil {
+		if _, err := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100, 100*1000); err != nil {
 			t.Fatalf("invoice %d: %v", i, err)
 		}
 	}
-	if _, err := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100); !errors.Is(err, ErrBusy) {
+	if _, err := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100, 100*1000); !errors.Is(err, ErrBusy) {
 		t.Fatalf("over the per-minute cap: %v", err)
 	}
 }
@@ -172,8 +175,8 @@ func TestBookFileSurvivesATornLine(t *testing.T) {
 	b, f, l := newBook(t)
 	ctx := context.Background()
 	pk := nostr.GetPublicKey(nostr.Generate())
-	inv, _ := b.Invoice(ctx, pk, 300)
-	open2, _ := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 400)
+	inv, _ := b.Invoice(ctx, pk, 300, 300*1000)
+	open2, _ := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 400, 400*1000)
 	f.Settle(inv.Hash)
 	b.Settle(ctx, inv.Hash)
 	// a crash mid-append leaves half a line
@@ -203,7 +206,7 @@ func TestBookThatForgotACreditDoesNotCreditTwice(t *testing.T) {
 	b, f, l := newBook(t)
 	ctx := context.Background()
 	pk := nostr.GetPublicKey(nostr.Generate())
-	inv, _ := b.Invoice(ctx, pk, 700)
+	inv, _ := b.Invoice(ctx, pk, 700, 700*1000)
 	f.Settle(inv.Hash)
 	b.Settle(ctx, inv.Hash)
 	// the book file as it was before the credited line reached it
@@ -222,7 +225,7 @@ func TestCommitFailureLeavesItOpen(t *testing.T) {
 	b, f, l := newBook(t)
 	ctx := context.Background()
 	pk := nostr.GetPublicKey(nostr.Generate())
-	inv, _ := b.Invoice(ctx, pk, 100)
+	inv, _ := b.Invoice(ctx, pk, 100, 100*1000)
 	f.Settle(inv.Hash)
 	fail := true
 	b.Commit = func() error {
@@ -247,9 +250,9 @@ func TestInviteFloodDoesNotStarveThePayPage(t *testing.T) {
 	b.PerMinute, b.InvitePerMinute = 5, 3
 	ctx := context.Background()
 	for range 10 {
-		b.InviteInvoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100)
+		b.InviteInvoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100, 100*1000)
 	}
-	if _, err := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100); err != nil {
+	if _, err := b.Invoice(ctx, nostr.GetPublicKey(nostr.Generate()), 100, 100*1000); err != nil {
 		t.Fatalf("member page after an invite flood: %v", err)
 	}
 }
@@ -259,7 +262,7 @@ func TestInviteFloodDoesNotStarveThePayPage(t *testing.T) {
 func TestCreditRemembersWhoAndWhen(t *testing.T) {
 	b, f, _ := newBook(t)
 	pk := nostr.GetPublicKey(nostr.Generate())
-	inv, err := b.Invoice(context.Background(), pk, 1000)
+	inv, err := b.Invoice(context.Background(), pk, 1000, 1000*1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,21 +308,21 @@ func TestStatsSayWhereAPaidInvoiceWasAskedFor(t *testing.T) {
 			t.Fatalf("settle: %v %v", ok, err)
 		}
 	}
-	inv, err := b.Invoice(ctx, page, 1000)
+	inv, err := b.Invoice(ctx, page, 1000, 1000*1000)
 	pay(b, inv, err)
-	inv, err = b.InviteInvoice(ctx, invited, 2000)
+	inv, err = b.InviteInvoice(ctx, invited, 2000, 2000*1000)
 	pay(b, inv, err)
-	first, err := b.InviteInvoice(ctx, both, 300)
+	first, err := b.InviteInvoice(ctx, both, 300, 300*1000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	inv, err = b.Invoice(ctx, both, 300)
+	inv, err = b.Invoice(ctx, both, 300, 300*1000)
 	if inv.Hash != first.Hash {
 		t.Fatal("the page did not get the invitation's open invoice")
 	}
 	pay(b, inv, err)
 	// one more invitation nobody pays, yet
-	unpaid, err := b.InviteInvoice(ctx, open, 500)
+	unpaid, err := b.InviteInvoice(ctx, open, 500, 500*1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,5 +347,81 @@ func TestStatsSayWhereAPaidInvoiceWasAskedFor(t *testing.T) {
 	pay(b2, unpaid, nil)
 	if b2.Stats.Paid[1].Load() != 1 || b2.Stats.Paid[0].Load() != 0 {
 		t.Fatalf("after a restart: page %d invitation %d, want 0 and 1", b2.Stats.Paid[0].Load(), b2.Stats.Paid[1].Load())
+	}
+}
+
+// An invoice credits the dollars it was made for, whatever its sats are
+// worth by the time it is paid: the value is kept with the invoice, across
+// a restart too.
+func TestInvoiceCreditsItsValue(t *testing.T) {
+	b, f, l := newBook(t)
+	price := 60_000.0
+	b.BTCUSD = func() float64 { return price }
+	var told [][2]int64
+	b.Paid = func(_ nostr.PubKey, sats, value int64) { told = append(told, [2]int64{sats, value}) }
+	ctx := context.Background()
+	pk := nostr.GetPublicKey(nostr.Generate())
+	inv, err := b.Invoice(ctx, pk, 1667, billing.PerUSD) // a dollar at $60,000
+	if err != nil || inv.Value != billing.PerUSD || inv.Sats != 1667 {
+		t.Fatalf("%+v %v", inv, err)
+	}
+	// the same sats for another value are another invoice
+	if other, _ := b.Invoice(ctx, pk, 1667, billing.PerUSD+1); other.Hash == inv.Hash {
+		t.Fatal("an invoice with another value was handed out again")
+	}
+	if _, err := b.Invoice(ctx, pk, 1667, 0); !errors.Is(err, ErrAmount) {
+		t.Fatalf("an invoice worth nothing: %v", err)
+	}
+	price = 30_000 // the BTC price halves before the payment arrives
+	b2 := &Book{Backend: f, Ledger: l, Path: b.Path, BTCUSD: b.BTCUSD, Paid: b.Paid}
+	if err := b2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	f.Settle(inv.Hash)
+	if ok, err := b2.Settle(ctx, inv.Hash); !ok || err != nil {
+		t.Fatalf("%v %v", ok, err)
+	}
+	if got := l.get(pk); got != billing.PerUSD {
+		t.Fatalf("credited %d, want a dollar", got)
+	}
+	if len(told) != 1 || told[0] != [2]int64{1667, billing.PerUSD} {
+		t.Fatalf("told %v", told)
+	}
+}
+
+// An invoice saved before invoices had a value (by a relay that counted in
+// millisats, and not given one by cmd/todollars) is credited with what its
+// sats are worth when it is paid, and not at all while nobody knows that.
+func TestInvoiceWithoutAValue(t *testing.T) {
+	b, f, l := newBook(t)
+	ctx := context.Background()
+	pk := nostr.GetPublicKey(nostr.Generate())
+	inv, err := f.Create(ctx, 1000, "", pk.Hex(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _ := json.Marshal(map[string]any{"hash": inv.Hash, "key": pk.Hex(), "created": time.Now(),
+		"invoice": map[string]any{"bolt11": inv.Bolt11, "hash": inv.Hash, "sats": 1000, "expires": inv.Expires}})
+	if err := os.WriteFile(b.Path, append(line, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Load(); err != nil {
+		t.Fatal(err)
+	}
+	f.Settle(inv.Hash)
+	if ok, err := b.Settle(ctx, inv.Hash); ok || !errors.Is(err, ErrNoValue) || l.get(pk) != 0 {
+		t.Fatalf("without a price: %v %v, credited %d", ok, err, l.get(pk))
+	}
+	price := 0.0
+	b.BTCUSD = func() float64 { return price }
+	if ok, err := b.Settle(ctx, inv.Hash); ok || !errors.Is(err, ErrNoValue) {
+		t.Fatalf("with a price of 0: %v %v", ok, err)
+	}
+	price = 60_000
+	if ok, err := b.Settle(ctx, inv.Hash); !ok || err != nil {
+		t.Fatalf("%v %v", ok, err)
+	}
+	if got := l.get(pk); got != 600_000_000 { // 1000 sats at $60,000 are 60 cents
+		t.Fatalf("credited %d", got)
 	}
 }

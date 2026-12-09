@@ -16,7 +16,7 @@ import (
 
 const month = 30 * 24 * time.Hour
 
-// lifeLedger is a test ledger whose pools last a month: 1000 msat paid are
+// lifeLedger is a test ledger whose pools last a month: 1000 units paid are
 // 500 for the payer and a part of 500 for its follows, 50 for each.
 func lifeLedger() (*Ledger, *time.Time, *[]lapse) {
 	l, now := newTestLedger()
@@ -26,8 +26,8 @@ func lifeLedger() (*Ledger, *time.Time, *[]lapse) {
 	return l, now, &lapsed
 }
 
-// queries makes pk use msat millisats at the test prices (10 a query).
-func queries(l *Ledger, pk nostr.PubKey, msat int64) { l.Use(pk, Usage{Queries: msat / 10}) }
+// queries makes pk use units units at the test prices (10 a query).
+func queries(l *Ledger, pk nostr.PubKey, amt int64) { l.Use(pk, Usage{Queries: amt / 10}) }
 
 func TestPoolShareWithALifeIsAPartOfItsOwn(t *testing.T) {
 	l, now, _ := lifeLedger()
@@ -273,19 +273,6 @@ func TestPartThatEndedBeforeTheFlushIsNotDrawnOn(t *testing.T) {
 	}
 }
 
-// parts end whatever the price feed does
-func TestPartLapsesWithoutAPrice(t *testing.T) {
-	l, now, lapsed := lifeLedger()
-	alice := key()
-	l.Credit(alice, 1_000_000)
-	l.BTCUSD = func() float64 { return 0 }
-	*now = now.Add(month)
-	l.Flush()
-	if a, _ := l.Account(alice); a.Lapsed != 500_000 || len(a.Parts) != 0 || len(*lapsed) != 1 {
-		t.Fatalf("%+v", a)
-	}
-}
-
 func TestSaveLoadKeepsParts(t *testing.T) {
 	l, now, _ := lifeLedger()
 	alice, f := key(), key()
@@ -303,10 +290,10 @@ func TestSaveLoadKeepsParts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// what the trust job reads: nothing without a life, 47 in parts
-	if got := string(file[alice.Hex()]["pool_parts_left_msat"]); got != "47000" || file[alice.Hex()]["pool_msat"] != nil {
-		t.Fatalf("pool_parts_left_msat %q pool_msat %q in %s", got, file[alice.Hex()]["pool_msat"], b)
+	if got := string(file[alice.Hex()]["pool_parts_left_nusd"]); got != "47000" || file[alice.Hex()]["pool_nusd"] != nil {
+		t.Fatalf("pool_parts_left_nusd %q pool_nusd %q in %s", got, file[alice.Hex()]["pool_nusd"], b)
 	}
-	if file[f.Hex()]["pool_parts_left_msat"] != nil {
+	if file[f.Hex()]["pool_parts_left_nusd"] != nil {
 		t.Fatalf("the follow has a pool in the file: %s", b)
 	}
 	l2, now2, _ := lifeLedger()
@@ -334,7 +321,7 @@ func TestSaveLoadKeepsParts(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ = os.ReadFile(path)
-	if strings.Contains(string(b), "pool_parts_left_msat") || !strings.Contains(string(b), `"pool_parts"`) {
+	if strings.Contains(string(b), "pool_parts_left_nusd") || !strings.Contains(string(b), `"pool_parts"`) {
 		t.Fatalf("an ended part counts in the file: %s", b)
 	}
 	// and the copy handed out is no window into the ledger
@@ -492,9 +479,9 @@ func TestPoolLifeLosesNoMillisat(t *testing.T) {
 	for step := range 3000 {
 		switch rng.Intn(10) {
 		case 0:
-			msat := int64(rng.Intn(400_000) + 1)
-			l.Credit(payers[rng.Intn(len(payers))], msat)
-			paidIn += msat
+			amt := int64(rng.Intn(400_000) + 1)
+			l.Credit(payers[rng.Intn(len(payers))], amt)
+			paidIn += amt
 		case 1:
 			*now = now.Add(time.Duration(rng.Intn(5*24)) * time.Hour)
 		case 2:
@@ -509,7 +496,7 @@ func TestPoolLifeLosesNoMillisat(t *testing.T) {
 		*lapsed = (*lapsed)[:0]
 		var charged, paidBy, unpaid int64
 		for _, c := range l.Flush() {
-			charged += c.Msat
+			charged += c.Amount
 			unpaid += c.Unpaid
 			for _, m := range c.Paid {
 				paidBy += m

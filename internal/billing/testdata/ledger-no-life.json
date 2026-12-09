@@ -1,17 +1,17 @@
 {
  "2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4": {
-  "balance_msat": 0,
+  "balance_nusd": 0,
   "drawn_from": {
    "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5": 9000
   },
-  "spent_msat": 0,
-  "paid_msat": 0
+  "spent_nusd": 0,
+  "paid_nusd": 0
  },
  "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798": {
-  "balance_msat": 549556,
-  "pool_msat": 499000,
-  "pool_in_msat": 625000,
-  "spent_msat": 74444,
+  "balance_nusd": 549556,
+  "pool_nusd": 499000,
+  "pool_in_nusd": 625000,
+  "spent_nusd": 74444,
   "used": {
    "20839": 60000
   },
@@ -20,33 +20,33 @@
    "aa",
    "bb"
   ],
-  "paid_msat": 0
+  "paid_nusd": 0
  },
  "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5": {
-  "balance_msat": -133333,
-  "pool_msat": 141000,
-  "pool_in_msat": 166666,
+  "balance_nusd": -133333,
+  "pool_nusd": 141000,
+  "pool_in_nusd": 166666,
   "drawn_from": {
    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798": 1000
   },
-  "spent_msat": 400000,
-  "paid_msat": 0
+  "spent_nusd": 400000,
+  "paid_nusd": 0
  },
  "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13": {
-  "balance_msat": 0,
+  "balance_nusd": 0,
   "drawn_from": {
    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798": 62500
   },
-  "spent_msat": 0,
-  "paid_msat": 0
+  "spent_nusd": 0,
+  "paid_nusd": 0
  },
  "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9": {
-  "balance_msat": 0,
+  "balance_nusd": 0,
   "drawn_from": {
    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798": 62500,
    "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5": 16666
   },
-  "spent_msat": 0,
-  "paid_msat": 0
+  "spent_nusd": 0,
+  "paid_nusd": 0
  }
 }

@@ -38,7 +38,7 @@ h1 { font-size: clamp(2.1rem, 5.4vw, 3.4rem); line-height: 1.05; color: var(--tu
 #tier { margin: 1.5rem 0 0; color: var(--tusk); }
 .hero .fine { color: var(--on-night); max-width: 44rem; }
 .hero .box .fine { color: var(--slate); }
-#acctPool, #held { margin: .5rem 0 0; }
+#acctPool { margin: .5rem 0 0; }
 
 .rows { margin-top: .5rem; }
 .row { display: grid; grid-template-columns: 15rem minmax(0, 40rem); gap: 1rem 2.5rem; padding: 2.5rem 0; border-top: 1px solid var(--line); }
@@ -186,7 +186,6 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
       <dl class="stats" id="acctTable"></dl>
       <p id="tier"></p>
       <p class="fine" id="acctPool" hidden></p>
-      <p class="fine" id="held"></p>
     </div>
   </div>
   {{template "shelf"}}
@@ -197,7 +196,7 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
     <div class="body">
       <p id="payFor" role="status"></p>
       <div class="amounts" id="amounts" role="group" aria-label="Amount">
-        <label class="other" for="amount"><span id="amountLabel">Other amount</span> <span class="cur" id="amountCur">$</span><input id="amount" type="number" step="0.01" inputmode="decimal"></label>
+        <label class="other" for="amount"><span id="amountLabel">Other amount</span> <span class="cur">$</span><input id="amount" type="number" step="0.01" inputmode="decimal"></label>
       </div>
       <p id="split"></p>
       <button class="btn" id="payBtn" type="button">Get invoice</button>
@@ -319,55 +318,42 @@ function span(days) {
   return days >= 730 ? unit(days / 365, 'year', 'years') : days >= 60 ? unit(days / 30, 'month', 'months') : days >= 2 ? unit(days, 'day', 'days') : unit(days * 24, 'hour', 'hours');
 }
 
-// The amount is asked for in dollars, as prices are in dollars. USD is false
-// while the relay does not know the Bitcoin price: then it can only be asked
-// for in sats, which is what a Lightning invoice is made for.
-const USD = P.btc_usd > 0;
+// The amount is asked for in dollars: prices and balances are in dollars. The
+// invoice asks for the sats that cost, which the relay can only tell while it
+// knows the Bitcoin price (P.btc_usd).
 function setUp() {
   const a = $('amount');
-  if (!USD) {
-    $('amountLabel').textContent = 'Amount in sats';
-    $('amountCur').hidden = true;
-    a.step = 1; a.min = P.min_sats; a.value = P.default_topup_sats;
-    if (P.max_sats) a.max = P.max_sats;
-  } else {
-    a.min = P.min_usd;
-    if (P.max_usd) a.max = P.max_usd;
-    const sums = [1, 2, 5, 10].filter(v => v >= P.min_usd && (!P.max_usd || v <= P.max_usd));
-    sums.forEach(v => {
-      const b = document.createElement('button');
-      b.type = 'button'; b.dataset.usd = v; b.textContent = '$' + v;
-      b.onclick = () => { a.value = v; amountChanged(); };
-      $('amounts').insertBefore(b, $('amounts').lastElementChild);
-    });
-    a.value = P.default_topup_usd;
-  }
+  a.min = P.min_usd || 0.01;
+  if (P.max_usd) a.max = P.max_usd;
+  const sums = [1, 2, 5, 10].filter(v => v >= P.min_usd && (!P.max_usd || v <= P.max_usd));
+  sums.forEach(v => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.dataset.usd = v; b.textContent = '$' + v;
+    b.onclick = () => { a.value = v; amountChanged(); };
+    $('amounts').insertBefore(b, $('amounts').lastElementChild);
+  });
+  a.value = P.default_topup_usd;
   a.oninput = amountChanged;
   amountChanged();
   if (!P.email) $('emailOpt').hidden = true;
-  $('est').hidden = !P.estimate || !USD;
+  $('est').hidden = !P.estimate;
 }
-// amount is what the field asks for: {usd} or, without a Bitcoin price, {sats}.
+// amount is what the field asks for, in dollars and whole cents; null for none.
 function amount() {
   const v = Number($('amount').value);
   if (!(v > 0)) return null;
-  const a = USD ? { usd: Math.round(v * 100) / 100 } : { sats: Math.round(v) };
-  return (USD ? a.usd : a.sats) > 0 ? a : null; // less than a cent, or than a sat, is no amount
+  const usd = Math.round(v * 100) / 100;
+  return usd > 0 ? { usd } : null; // less than a cent is no amount
 }
 // amountChanged says under the field what the amount in it buys.
 function amountChanged() {
   const a = amount();
   document.querySelectorAll('#amounts button').forEach(b => b.setAttribute('aria-pressed', !!a && a.usd === Number(b.dataset.usd)));
   if (!a) { $('split').textContent = ''; return; }
-  if (!USD) {
-    const pool = Math.floor(a.sats * SHARE);
-    $('split').textContent = SHARE ? `${fmt(a.sats - pool, 0)} sats go on your balance and ${fmt(pool, 0)} into your sponsor pool, which pays for the people you follow.` : '';
-    return;
-  }
   // in whole cents, the pool's rounded down, so that the two add up to the amount
   const cents = Math.round(a.usd * 100), pool = Math.floor(cents * SHARE) / 100;
   $('split').textContent = (SHARE ? `${dollars(a.usd - pool)} goes on your balance and ${dollars(pool)} into your sponsor pool, which pays for the people you follow. ` : '')
-    + `You pay about ${fmt(a.usd / P.btc_usd * 1e8, 0)} sats over Lightning.`;
+    + (P.btc_usd > 0 ? `You pay about ${fmt(Math.ceil(a.usd / P.btc_usd * 1e8 - 1e-9), 0)} sats over Lightning.` : '');
 }
 
 {{template "estjs"}}
@@ -386,12 +372,10 @@ async function estimate() {
     if (lines.length > 1) {
       const a = amount();
       const own = a ? a.usd * (1 - SHARE) : 0; // of the top-up in the field, what reaches the balance
-      // the month is said in dollars, as prices are set; the balance is held
-      // in sats, so how long it lasts holds at the BTC price of today only
       let head = (e.month_usd < 0.00005 ? 'Less than 0.01 cents' : 'About ' + money(e.month_usd, fmt)) + ' a month.';
       if (e.month_usd > 0 && own > 0) {
         const days = estimateDays(own, e.month_usd, e.growth_usd_month);
-        head += ` A top-up of ${dollars(a.usd)} puts ${dollars(own)} on the balance, which at today's Bitcoin price would last about ${span(days)}${e.growth_usd_month > 0 ? ' if you keep publishing like this' : ''}.`;
+        head += ` A top-up of ${dollars(a.usd)} puts ${dollars(own)} on the balance, which would last about ${span(days)}${e.growth_usd_month > 0 ? ' if you keep publishing like this' : ''}.`;
       }
       lines.unshift(head);
     }
@@ -406,7 +390,7 @@ async function getInvoice() {
   const key = await need((t) => { $('payErr').textContent = t; });
   if (!key) return;
   const a = amount();
-  if (!a) { $('payErr').textContent = USD ? `Choose an amount first, from ${dollars(P.min_usd)}.` : 'Choose an amount first.'; return; }
+  if (!a) { $('payErr').textContent = P.min_usd ? `Choose an amount first, from ${dollars(P.min_usd)}.` : 'Choose an amount first.'; return; }
   const r = await fetch('/api/invoice', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ pubkey: key, ...a }) });
   const j = await r.json();
@@ -418,7 +402,7 @@ async function getInvoice() {
   }
   if ($('key').value.trim() !== key) return; // the field moved on while the invoice was made
   invoiceKey = key;
-  $('invAmount').textContent = j.usd > 0 ? `${dollars(j.usd)}, which is ${fmt(j.sats, 0)} sats at today's Bitcoin price.` : `${fmt(j.sats, 0)} sats.`;
+  $('invAmount').textContent = `${dollars(j.usd)}, which is ${fmt(j.sats, 0)} sats at today's Bitcoin price.`;
   $('invFor').textContent = 'This invoice tops up ' + key + '.';
   $('invoice').hidden = false;
   $('qr').src = j.qr;
@@ -434,9 +418,9 @@ async function getInvoice() {
     if (s.paid) {
       clearInterval(pollTimer);
       watchPool(j.hash, s.pool);
-      // the relay counts in millisats, and evens out an overdrawn balance first
-      const cents = j.usd > 0 ? Math.round(j.usd * 100) : 0, poolCents = Math.floor(cents * SHARE);
-      const say = (pool) => cents > 0 ? dollars((pool ? poolCents : cents - poolCents) / 100) : fmt((pool ? SHARE : 1 - SHARE) * j.sats, 1) + ' sats';
+      // "about": the relay evens out an overdrawn balance first
+      const cents = Math.round(j.usd * 100), poolCents = Math.floor(cents * SHARE);
+      const say = (pool) => dollars((pool ? poolCents : cents - poolCents) / 100);
       $('payState').textContent = (SHARE ? `Paid. About ${say(false)} went to the balance and ${say(true)} to the sponsor pool.` : `Paid. ${say(false)} is on the balance.`) + ' Next, below: make sure the relay is in your client\'s relay list.' + (me ? '' : ' Then sign in at the top to choose how we tell you when the balance runs low.');
       $('payState').className = 'ok';
       if ($('listBtn')) checkList(true);
@@ -858,18 +842,15 @@ async function account(quiet) {
   $('acctHint').textContent = '';
   $('acct').hidden = $('notify').hidden = false;
   $('signin').hidden = true;
-  // the ledger counts in sats; without a Bitcoin price that is all there is to say
-  const usd = a.btc_usd > 0;
-  const held = (v, sats) => usd ? dollars(v) : fmt(sats, 0) + ' sats';
   // how long the balance lasts is only said when there is one, and use to tell from
-  const lasts = a.balance_sats <= 0 ? null
+  const lasts = a.balance_usd <= 0 ? null
     : a.days_left < 0 ? ['Lasts: nothing to tell from', 'No use this week']
     : ['Lasts, at this week’s use', a.days_left >= 2 ? span(a.days_left) : fmt(a.days_left, 1) + (fmt(a.days_left, 1) === '1' ? ' day' : ' days')];
   const stats = [
-    ['Balance', held(a.balance_usd, a.balance_sats), 'main'], lasts,
-    ['Sponsor pool, for the people you follow', held(a.pool_usd, a.pool_sats), 'pool'],
-    ['Spent in the last 30 days', usd ? (a.spent_30d_usd > 0 ? money(a.spent_30d_usd, fmt) : '$0.00') : fmt(a.spent_30d, 1) + ' sats'], ['Stored', fmt(a.stored_mb, 2) + ' MB'],
-  ].filter(x => x && (x[2] !== 'pool' || a.pool_sats > 0 || SHARE > 0));
+    ['Balance', a.balance_usd <= -0.005 ? '-' + dollars(-a.balance_usd) : dollars(Math.max(a.balance_usd, 0)), 'main'], lasts,
+    ['Sponsor pool, for the people you follow', dollars(a.pool_usd), 'pool'],
+    ['Spent in the last 30 days', a.spent_30d_usd > 0 ? money(a.spent_30d_usd, fmt) : '$0.00'], ['Stored', fmt(a.stored_mb, 2) + ' MB'],
+  ].filter(x => x && (x[2] !== 'pool' || a.pool_usd > 0 || SHARE > 0));
   $('acctTable').replaceChildren(...stats.map(([k, v, c]) => {
     const d = document.createElement('div'), dt = document.createElement('dt'), dd = document.createElement('dd');
     if (c) d.className = c;
@@ -881,8 +862,6 @@ async function account(quiet) {
   $('tier').textContent = a.tier === 't1' ? 'You are a member: what you use is charged to your balance.'
     : a.tier === 't2' ? 'Members who follow you sponsor your use here. With a balance of your own you publish larger events and do not depend on their pools.'
     : 'You have no balance, so you are a visitor here. A top-up makes you a member.';
-  $('held').textContent = usd && (a.balance_sats > 0 || a.pool_sats > 0)
-    ? `Held in sats: ${fmt(Math.floor(a.balance_sats), 0)} on the balance${a.pool_sats > 0 ? ' and ' + fmt(Math.floor(a.pool_sats), 0) + ' in the pool' : ''}. The dollar figures are what they are worth at today's Bitcoin price.` : '';
   $('acctPool').textContent = poolText(a.pool);
   $('acctPool').hidden = !a.pool;
   showTell(a.pool);
@@ -897,27 +876,22 @@ async function account(quiet) {
 function showPublic(p, saved) {
   $('public').hidden = !p;
   if (!p) return;
-  const usd = p.btc_usd > 0; // without a Bitcoin price the budget can only be said in sats
   $('publicKinds').value = p.kinds.join(', ');
-  $('publicBudgetLabel').textContent = `At most per day, in ${usd ? 'dollars' : 'sats'} (0 turns it off)`;
-  $('publicBudget').step = usd ? 'any' : 1;
-  // The budget is kept in sats. Saving the form without touching the field
-  // must not change it, so the field remembers what it showed and what is
-  // kept; a small budget gets the digits it takes not to read as nothing.
-  const shown = usd ? String(+p.day_usd.toFixed(p.day_usd < 1 ? 4 : 2)) : String(p.day_sats);
+  // Saving the form without touching the budget must not change it, so the
+  // field remembers what it showed and is only sent when it differs; a small
+  // budget gets the digits it takes not to read as nothing.
+  const shown = String(+p.day_usd.toFixed(p.day_usd < 1 ? 4 : 2));
   $('publicBudget').value = $('publicBudget').dataset.shown = shown;
-  $('publicBudget').dataset.sats = p.day_sats;
-  $('publicBudget').max = usd ? Math.floor(p.max_day_usd * 100) / 100 : p.max_day_sats;
-  $('publicBudget').dataset.usd = usd ? '1' : '';
+  $('publicBudget').step = 'any';
+  $('publicBudget').max = p.max_day_usd;
   $('publicShare').textContent = p.address_share > 0 && p.address_share < 1 ? `One address can use at most ${fmt(p.address_share * 100, 1)}% of a day's budget. ` : '';
   if (P.usd_per_cpu_hour > 0) { // a filter and the bytes of one small event
     const read = P.query_cpu_ms / 1000 / 3600 * P.usd_per_cpu_hour + P.usd_per_gb_served / 1e6;
     $('publicShare').textContent += `One cent pays for about ${fmt(Math.round(0.01 / read / 1000) * 1000, 0)} requests that each return one event of 1 kB. `;
   }
-  const cost = (v, sats) => usd ? money(v, fmt) : fmt(sats, 3) + ' sats';
-  const used = `Used today: ${cost(p.used_today_usd, p.used_today_sats)} of ${usd ? (p.day_usd < 0.01 ? money(p.day_usd, fmt) : dollars(p.day_usd)) : fmt(p.day_sats, 0) + ' sats'}. Ever: ${cost(p.used_total_usd, p.used_total_sats)}.`;
-  const on = p.kinds.length && p.day_sats > 0;
-  $('publicState').textContent = (saved ? 'Saved. ' : '') + (on ? used + (usd ? ' The budget is held in sats, so its dollar figure moves with the Bitcoin price.' : '') : 'Public reads are off.' + (p.used_total_sats ? ` Ever used: ${cost(p.used_total_usd, p.used_total_sats)}.` : ''));
+  const used = `Used today: ${money(p.used_today_usd, fmt)} of ${p.day_usd < 0.01 ? money(p.day_usd, fmt) : dollars(p.day_usd)}. Ever: ${money(p.used_total_usd, fmt)}.`;
+  const on = p.kinds.length && p.day_usd > 0;
+  $('publicState').textContent = (saved ? 'Saved. ' : '') + (on ? used : 'Public reads are off.' + (p.used_total_usd ? ` Ever used: ${money(p.used_total_usd, fmt)}.` : ''));
   $('publicState').className = saved ? 'ok' : '';
 }
 
@@ -928,9 +902,8 @@ async function savePublic() {
     $('publicState').className = 'err';
     return;
   }
-  const f = $('publicBudget'), budget = Number(f.value) || 0;
-  const amt = f.value === f.dataset.shown ? { day_sats: Number(f.dataset.sats) } : f.dataset.usd ? { day_usd: budget } : { day_sats: budget };
-  const body = JSON.stringify({ kinds: parts.map(Number), ...amt });
+  const f = $('publicBudget');
+  const body = JSON.stringify({ kinds: parts.map(Number), ...(f.value === f.dataset.shown ? {} : { day_usd: Number(f.value) || 0 }) });
   const [r, j] = await authed('PUT', '/api/public-reads', body, acctKey);
   if (r.ok) return showPublic(j, true);
   $('publicState').textContent = j.error;

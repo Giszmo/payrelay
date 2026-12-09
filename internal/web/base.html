@@ -86,18 +86,16 @@ caption { text-align: left; color: var(--slate); padding-bottom: .4rem; }
 {{end}}
 
 {{define "estjs"}}
-// estimateDays is how long a balance lasts a key whose month costs sats now
+// estimateDays is how long a balance lasts a key whose month costs month now
 // and growth more with every month it goes on publishing: the events it
-// keeps add up, so the bill does not stay what it is.
-function estimateDays(balance, sats, growth) {
-  if (growth > 0) return (Math.sqrt(sats * sats + 2 * growth * balance) - sats) / growth * 30;
-  return sats > 0 ? balance / sats * 30 : Infinity;
+// keeps add up, so the bill does not stay what it is. All three in dollars.
+function estimateDays(balance, month, growth) {
+  if (growth > 0) return (Math.sqrt(month * month + 2 * growth * balance) - month) / growth * 30;
+  return month > 0 ? balance / month * 30 : Infinity;
 }
 // moneyParts words a dollar amount as number and unit, the way money in
 // site.go does: in cents below a dollar, with enough digits that a small
-// bill does not read as nothing. Dollars have no unit. Prices are set in
-// dollars, so what a month to come costs is said in them: its price in sats
-// depends on a BTC price nobody knows yet.
+// bill does not read as nothing. Dollars have no unit.
 function moneyParts(usd, fmt) {
   if (!(usd > 0)) return ['0', 'cents'];
   // in whole millionths of a dollar, as the server counts, so that both

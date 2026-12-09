@@ -35,13 +35,12 @@ func newServer(t *testing.T) (*httptest.Server, *billing.Ledger, *pay.Book) {
 func newSite(t *testing.T) (*httptest.Server, *billing.Ledger, *pay.Book, *Server) {
 	dir := t.TempDir()
 	l := billing.NewLedger(billing.DefaultPrices())
-	l.BTCUSD = func() float64 { return 60_000 }
 	f := &pay.Fake{}
 	b := &pay.Book{Backend: f, Ledger: l, Path: filepath.Join(dir, "inv.json"), MinSats: 10, MaxSats: 1e6, Expiry: time.Hour}
 	b.Load()
 	n := &notify.Notifier{Path: filepath.Join(dir, "notify.json")}
 	n.Load()
-	s := &Server{Book: b, Ledger: l, Notifier: n, BTCUSD: l.BTCUSD, Name: "test", Default: 1000, Fake: f}
+	s := &Server{Book: b, Ledger: l, Notifier: n, BTCUSD: func() float64 { return 60_000 }, Name: "test", Fake: f}
 	mux := http.NewServeMux()
 	s.Register(mux)
 	srv := httptest.NewServer(mux)
@@ -98,20 +97,26 @@ func TestPayFlowCreditsAndAccountShowsIt(t *testing.T) {
 	if _, st := do(t, req); st["paid"] != true {
 		t.Fatalf("paid status %v", st)
 	}
-	// half of a payment is the payer's balance, half its sponsor pool
-	if a, _ := l.Account(pk); a.Balance != 1_000_000 || a.Pool != 1_000_000 {
+	// 2,000 sats at $60,000 are $1.20, in nano-dollars: half of a payment
+	// is the payer's balance, half its sponsor pool
+	if a, _ := l.Account(pk); a.Balance != 600_000_000 || a.Pool != 600_000_000 {
 		t.Fatalf("balance %d, pool %d", a.Balance, a.Pool)
 	}
 	code, acct := do(t, signed(t, sk, "GET", srv.URL+"/api/account", nil, nil))
-	if code != 200 || acct["balance_sats"] != 1000.0 || acct["pool_sats"] != 1000.0 || acct["tier"] != "t1" {
+	if code != 200 || acct["tier"] != "t1" {
 		t.Fatalf("account: %d %v", code, acct)
 	}
-	// the page says dollars: 1,000 sats at $60,000, and the invoice's 2,000
-	if acct["balance_usd"] != 0.6 || acct["pool_usd"] != 0.6 || acct["spent_30d_usd"] != 0.0 || acct["btc_usd"] != 60000.0 || inv["usd"] != 1.2 {
+	// the account is in dollars, and nothing in it is in sats or depends on the BTC price
+	if acct["balance_usd"] != 0.6 || acct["pool_usd"] != 0.6 || acct["spent_30d_usd"] != 0.0 || inv["usd"] != 1.2 {
 		t.Fatalf("dollars: account %v, invoice %v", acct, inv["usd"])
 	}
+	for k := range acct {
+		if strings.Contains(k, "sats") || strings.Contains(k, "btc") {
+			t.Errorf("the account has a field %q", k)
+		}
+	}
 	// each figure is its own: a correction comes off the balance alone and leaves the pool's
-	l.Credit(pk, -500_000)
+	l.Credit(pk, -300_000_000)
 	_, acct = do(t, signed(t, sk, "GET", srv.URL+"/api/account", nil, func(e *nostr.Event) { e.Tags = append(e.Tags, nostr.Tag{"nonce", "2"}) }))
 	if acct["balance_usd"] != 0.3 || acct["pool_usd"] != 0.6 {
 		t.Fatalf("after a credit: balance %v, pool %v", acct["balance_usd"], acct["pool_usd"])
@@ -129,25 +134,38 @@ func TestPayFlowCreditsAndAccountShowsIt(t *testing.T) {
 	}
 }
 
-// The member page asks for an invoice in dollars: it is made for the sats
-// they are worth now, within the limits said in dollars. Sats still work,
-// and are all that works while the BTC price is unknown.
+// The member page asks for an invoice in dollars: it asks for the sats that
+// pay for them now, rounded up to a whole one, and credits the dollars,
+// within the limits said in dollars. An amount in sats still works, and is
+// credited as what it is worth now. Without a BTC price there is no invoice.
 func TestInvoiceForADollarAmount(t *testing.T) {
-	srv, _, b, s := newSite(t)
-	pk := nostr.GetPublicKey(nostr.Generate()).Hex()
+	srv, l, b, s := newSite(t)
+	key := nostr.GetPublicKey(nostr.Generate())
+	pk := key.Hex()
 	ask := func(amount string) (int, map[string]any) {
 		req, _ := http.NewRequest("POST", srv.URL+"/api/invoice", strings.NewReader(`{"pubkey":"`+pk+`",`+amount+`}`))
 		return do(t, req)
 	}
-	// $1 at $60,000 is 1,666.67 sats: the invoice is for whole sats and says what they are worth
-	if code, m := ask(`"usd":1`); code != 200 || m["sats"] != 1667.0 || m["usd"] != 1.0002 || m["bolt11"] == nil {
+	// $1 at $60,000 is 1,666.67 sats: the invoice is for 1,667, and for a dollar
+	code, m := ask(`"usd":1`)
+	if code != 200 || m["sats"] != 1667.0 || m["usd"] != 1.0 || m["nusd"] != 1e9 || m["bolt11"] == nil {
 		t.Fatalf("$1: %d %v", code, m)
 	}
+	// paid after the BTC price fell by half, it still credits the dollar
+	s.BTCUSD = func() float64 { return 30_000 }
+	s.Fake.Settle(m["hash"].(string))
+	if paid, err := b.Settle(t.Context(), m["hash"].(string)); !paid || err != nil {
+		t.Fatalf("settle: %v %v", paid, err)
+	}
+	if a, _ := l.Account(key); a.Balance+a.PoolLeft(time.Now()) != billing.PerUSD {
+		t.Fatalf("a dollar paid: balance %d, pool %d", a.Balance, a.Pool)
+	}
+	s.BTCUSD = func() float64 { return 60_000 }
 	// the limits are 10 and 1,000,000 sats: 1 cent and $600 in whole cents
-	if code, m := ask(`"usd":0.01`); code != 200 || m["sats"] != 17.0 {
+	if code, m := ask(`"usd":0.01`); code != 200 || m["sats"] != 17.0 || m["usd"] != 0.01 {
 		t.Errorf("the smallest: %d %v", code, m)
 	}
-	if code, m := ask(`"usd":600`); code != 200 || m["sats"] != 1e6 {
+	if code, m := ask(`"usd":600`); code != 200 || m["sats"] != 1e6 || m["usd"] != 600.0 {
 		t.Errorf("the largest: %d %v", code, m)
 	}
 	for _, amount := range []string{`"usd":0.004`, `"usd":600.01`, `"usd":-1`, `"usd":1e300`, `"usd":0`} {
@@ -159,29 +177,29 @@ func TestInvoiceForADollarAmount(t *testing.T) {
 		t.Errorf("sats: %d %v", code, m)
 	}
 	// sats win when both are named: an invoice is made for sats
-	if code, m := ask(`"sats":1000,"usd":5`); code != 200 || m["sats"] != 1000.0 {
+	if code, m := ask(`"sats":1000,"usd":5`); code != 200 || m["sats"] != 1000.0 || m["usd"] != 0.6 {
 		t.Errorf("both: %d %v", code, m)
 	}
 	// a page made a moment ago, at a slightly other BTC price, named 6 cents as the smallest: 99.98 sats are 100
 	b.MinSats = 100
 	s.BTCUSD = func() float64 { return 60_010 }
-	if code, m := ask(`"usd":0.06`); code != 200 || m["sats"] != 100.0 {
+	if code, m := ask(`"usd":0.06`); code != 200 || m["sats"] != 100.0 || m["usd"] != 0.06 {
 		t.Errorf("the smallest of a moment ago: %d %v", code, m)
 	}
 	// no largest top-up
 	b.MaxSats = 0
-	if code, m := ask(`"usd":50000`); code != 200 || m["sats"] != 83319447.0 {
+	if code, m := ask(`"usd":50000`); code != 200 || m["sats"] != 83319447.0 || m["usd"] != 50000.0 {
 		t.Errorf("without a largest: %d %v", code, m)
 	}
 	if code, m := ask(`"usd":0.01`); code != 400 || m["error"] != "a top-up is from $0.07" {
 		t.Errorf("too little without a largest: %d %v", code, m)
 	}
+	// an invoice asks for sats and credits dollars: without a BTC price there is none, however it is asked for
 	s.BTCUSD = func() float64 { return 0 }
-	if code, m := ask(`"usd":1`); code != http.StatusServiceUnavailable || !strings.Contains(m["error"].(string), "does not know the Bitcoin price") {
-		t.Errorf("without a BTC price: %d %v", code, m)
-	}
-	if code, m := ask(`"sats":1000`); code != 200 || m["usd"] != 0.0 {
-		t.Errorf("sats without a BTC price: %d %v", code, m)
+	for _, amount := range []string{`"usd":1`, `"sats":1000`} {
+		if code, m := ask(amount); code != http.StatusServiceUnavailable || !strings.Contains(m["error"].(string), "does not know the Bitcoin price") {
+			t.Errorf("%s without a BTC price: %d %v", amount, code, m)
+		}
 	}
 }
 
@@ -256,7 +274,7 @@ func TestPricesSheet(t *testing.T) {
 	req, _ := http.NewRequest("GET", srv.URL+"/api/prices", nil)
 	_, p := do(t, req)
 	ex := p["examples"].([]any)
-	if len(ex) != 3 || ex[1].(map[string]any)["month_sats"].(float64) <= 0 {
+	if len(ex) != 3 || ex[1].(map[string]any)["month_usd"].(float64) <= 0 || p["sats_per_mb_month"] != nil {
 		t.Fatalf("prices: %v", p)
 	}
 }
@@ -307,7 +325,7 @@ func TestNIP98ReplayAndHost(t *testing.T) {
 // white image, too small to scan.
 func TestQRFillsItsImage(t *testing.T) {
 	srv, _, b := newServer(t)
-	inv, err := b.Invoice(t.Context(), nostr.Generate().Public(), 1000)
+	inv, err := b.Invoice(t.Context(), nostr.Generate().Public(), 1000, 600_000_000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +405,7 @@ func TestPaidInvoiceAndAccountSayWhomThePoolSponsors(t *testing.T) {
 	if paid, err := b.Settle(t.Context(), hash); !paid || err != nil {
 		t.Fatalf("settle: %v %v", paid, err)
 	}
-	if a, _ := l.Account(pk); a.Pool != 1_000_000 {
+	if a, _ := l.Account(pk); a.Pool != 600_000_000 {
 		t.Fatalf("pool %d", a.Pool)
 	}
 	want := func(got any, checked, list bool, sponsored, invalid float64) {
@@ -452,78 +470,82 @@ func TestPublicReadsSetting(t *testing.T) {
 		}))
 	}
 	// no balance, nothing to pay readers with
-	if code, m := put(`{"kinds":[1],"day_sats":50}`); code != http.StatusPaymentRequired {
+	if code, m := put(`{"kinds":[1],"day_usd":0.05}`); code != http.StatusPaymentRequired {
 		t.Fatalf("without a balance: %d %v", code, m)
 	}
-	l.Credit(pk, 1_000_000)
-	code, m := put(`{"kinds":[30023,1,1],"day_sats":50}`)
-	if code != 200 || m["day_sats"] != 50.0 || len(m["kinds"].([]any)) != 2 || m["used_today_sats"] != 0.0 || m["address_share"] != 0.05 {
+	l.Credit(pk, billing.PerUSD)
+	code, m := put(`{"kinds":[30023,1,1],"day_usd":0.05}`)
+	if code != 200 || m["day_usd"] != 0.05 || len(m["kinds"].([]any)) != 2 || m["used_today_usd"] != 0.0 || m["address_share"] != 0.05 || m["max_day_usd"] != 50.0 {
 		t.Fatalf("set: %d %v", code, m)
 	}
-	if f := pub.Get(pk); f.DayMsat != 50_000 || len(f.Kinds) != 2 {
+	for k := range m {
+		if strings.Contains(k, "sats") || strings.Contains(k, "btc") {
+			t.Errorf("the setting has a field %q", k)
+		}
+	}
+	if f := pub.Get(pk); f.Budget != 50_000_000 || len(f.Kinds) != 2 {
 		t.Fatalf("stored: %+v", f)
 	}
-	for name, body := range map[string]string{
-		"gift wraps":      `{"kinds":[1059],"day_sats":50}`,
-		"no kind number":  `{"kinds":[70000],"day_sats":50}`,
-		"a negative kind": `{"kinds":[-1],"day_sats":50}`,
-		"under a sat":     `{"kinds":[1],"day_sats":0.5}`,
-		"over the most":   `{"kinds":[1],"day_sats":1e9}`,
-		"not json":        `kinds=1`,
+	for body, want := range map[string]string{
+		`{"kinds":[1059],"day_usd":0.05}`:    "gift wraps (kind 1059) are only served to their recipient",
+		`{"kinds":[70000],"day_usd":0.05}`:   "kinds are numbers from 0 to 65535",
+		`{"kinds":[-1],"day_usd":0.05}`:      "kinds are numbers from 0 to 65535",
+		`{"kinds":[1],"day_usd":0.00009}`:    "the daily budget is at least 0.01 cents",
+		`{"kinds":[1],"day_usd":50.01}`:      "the daily budget is from $0.00 to $50.00",
+		`{"kinds":[1],"day_usd":1e300}`:      "the daily budget is from $0.00 to $50.00",
+		`{"kinds":[1],"day_usd":-1}`:         "the daily budget is from $0.00 to $50.00",
+		`{"kinds":[1],"day_usd":-0.0000001}`: "the daily budget is from $0.00 to $50.00",
+		`kinds=1`:                            "expected {kinds, day_usd}",
 	} {
-		if code, m := put(body); code != 400 {
-			t.Errorf("%s: %d %v", name, code, m)
+		if code, m := put(body); code != 400 || m["error"] != want {
+			t.Errorf("%s: %d %v", body, code, m)
 		}
 	}
-	if f := pub.Get(pk); f.DayMsat != 50_000 {
+	if f := pub.Get(pk); f.Budget != 50_000_000 {
 		t.Fatalf("a refused setting changed the stored one: %+v", f)
 	}
-	// the page sets the budget in dollars: kept as the sats it is worth now, $0.06 = 100 sats at $60,000
-	if code, m := put(`{"kinds":[1],"day_usd":0.06}`); code != 200 || m["day_sats"] != 100.0 || m["day_usd"] != 0.06 || m["max_day_usd"] != 60.0 || m["btc_usd"] != 60000.0 {
-		t.Fatalf("set in dollars: %d %v", code, m)
+	// the smallest and the largest
+	if code, m := put(`{"kinds":[1],"day_usd":0.0001}`); code != 200 || m["day_usd"] != 0.0001 {
+		t.Fatalf("the smallest: %d %v", code, m)
 	}
-	for name, want := range map[string]string{
-		`{"kinds":[1],"day_usd":0.0001}`: "the daily budget is at least 0.06 cents",
-		`{"kinds":[1],"day_usd":60.01}`:  "the daily budget is from $0.00 to $60.00",
-		`{"kinds":[1],"day_usd":-1}`:     "the daily budget is from $0.00 to $60.00",
-	} {
-		if code, m := put(name); code != 400 || (want != "" && m["error"] != want) {
-			t.Errorf("%s: %d %v", name, code, m)
-		}
+	if code, m := put(`{"kinds":[1],"day_usd":50}`); code != 200 || m["day_usd"] != 50.0 {
+		t.Fatalf("the largest: %d %v", code, m)
 	}
-	if f := pub.Get(pk); f.DayMsat != 100_000 {
-		t.Fatalf("a refused dollar setting changed the stored one: %+v", f)
+	if code, m := put(`{"kinds":[1],"day_usd":0.06}`); code != 200 || m["day_usd"] != 0.06 {
+		t.Fatalf("six cents: %d %v", code, m)
 	}
-	// without a BTC price a budget in dollars cannot be kept; one in sats can, and 0 turns it off either way
+	// without a budget in the request it stays what it is: the page sends
+	// none when its field was not touched
+	if code, m := put(`{"kinds":[30023,1]}`); code != 200 || m["day_usd"] != 0.06 || len(m["kinds"].([]any)) != 2 {
+		t.Fatalf("kinds alone: %d %v", code, m)
+	}
+	if f := pub.Get(pk); f.Budget != 60_000_000 {
+		t.Fatalf("kinds alone changed the budget: %+v", f)
+	}
+	// a budget is dollars: the BTC price has no say in it
 	s.BTCUSD = func() float64 { return 0 }
-	if code, m := put(`{"kinds":[1],"day_usd":0.06}`); code != http.StatusServiceUnavailable {
-		t.Fatalf("dollars without a price: %d %v", code, m)
-	}
-	if f := pub.Get(pk); f.DayMsat != 100_000 {
-		t.Fatalf("a refused dollar setting changed the stored one: %+v", f)
-	}
-	if code, m := put(`{"kinds":[1],"day_sats":70}`); code != 200 || m["day_sats"] != 70.0 || m["day_usd"] != 0.0 || m["btc_usd"] != 0.0 {
-		t.Fatalf("sats without a price: %d %v", code, m)
+	if code, m := put(`{"kinds":[30023,1],"day_usd":0.05}`); code != 200 || m["day_usd"] != 0.05 {
+		t.Fatalf("without a BTC price: %d %v", code, m)
 	}
 	s.BTCUSD = func() float64 { return 60_000 }
-	if code, m := put(`{"kinds":[30023,1],"day_sats":50}`); code != 200 || m["day_sats"] != 50.0 || m["day_usd"] != 0.03 {
-		t.Fatalf("set back in sats: %d %v", code, m)
-	}
 	n++
 	_, acct := do(t, signed(t, sk, "GET", srv2.URL+"/api/account", nil, func(e *nostr.Event) {
 		e.Tags = append(e.Tags, nostr.Tag{"nonce", strconv.Itoa(n)})
 	}))
-	if p, _ := acct["public_reads"].(map[string]any); p == nil || p["day_sats"] != 50.0 {
+	if p, _ := acct["public_reads"].(map[string]any); p == nil || p["day_usd"] != 0.05 {
 		t.Fatalf("account: %v", acct["public_reads"])
 	}
 	// somebody else's signature sets somebody else's
-	if f := pub.Get(nostr.GetPublicKey(nostr.Generate())); f.DayMsat != 0 {
+	if f := pub.Get(nostr.GetPublicKey(nostr.Generate())); f.Budget != 0 {
 		t.Fatalf("a stranger has a setting: %+v", f)
 	}
-	// off again, which needs no balance
-	l.Credit(pk, -1_000_000)
-	if code, m := put(`{"kinds":[],"day_sats":50}`); code != 200 || m["day_sats"] != 0.0 || len(m["kinds"].([]any)) != 0 {
+	// off again, which needs no balance: by no kinds, or by a budget of 0
+	l.Credit(pk, -billing.PerUSD)
+	if code, m := put(`{"kinds":[]}`); code != 200 || m["day_usd"] != 0.0 || len(m["kinds"].([]any)) != 0 {
 		t.Fatalf("off: %d %v", code, m)
+	}
+	if code, m := put(`{"kinds":[1],"day_usd":0}`); code != 200 || m["day_usd"] != 0.0 || len(m["kinds"].([]any)) != 0 {
+		t.Fatalf("off by a budget of 0: %d %v", code, m)
 	}
 	// the home page and the terms say so only where it is offered
 	for _, path := range []string{"/", "/terms"} {
@@ -556,7 +578,7 @@ func TestAccountAndSheetShowPoolLife(t *testing.T) {
 	pk := nostr.GetPublicKey(sk)
 	now := time.Now()
 	l.Now = func() time.Time { return now }
-	l.Credit(pk, 400_000) // 200 sats without end
+	l.Credit(pk, 400_000_000) // 20 cents without end
 	n := 0
 	account := func() map[string]any { // each request signed anew: one event is taken once
 		n++
@@ -574,14 +596,14 @@ func TestAccountAndSheetShowPoolLife(t *testing.T) {
 		t.Fatal("the sheet names a pool life though there is none")
 	}
 	acct := account()
-	if _, has := acct["pool_parts"]; has || acct["pool_sats"] != 200.0 {
+	if _, has := acct["pool_parts"]; has || acct["pool_usd"] != 0.2 {
 		t.Fatalf("account without a pool life: %v", acct)
 	}
 	l.PoolLife = 30 * 24 * time.Hour
-	l.Credit(pk, 1_000_000) // 500 sats for 30 days
+	l.Credit(pk, 1_000_000_000) // 50 cents for 30 days
 	paid := now
 	now = now.Add(24 * time.Hour)
-	l.Credit(pk, 100_000) // 50 sats, a day later
+	l.Credit(pk, 100_000_000) // 5 cents, a day later
 	if got := getSheet()["sponsor_pool_life_s"]; got != 2592000.0 {
 		t.Fatalf("sheet: sponsor_pool_life_s %v", got)
 	}
@@ -593,12 +615,12 @@ func TestAccountAndSheetShowPoolLife(t *testing.T) {
 	}
 	acct = account()
 	parts, _ := acct["pool_parts"].([]any)
-	if acct["pool_sats"] != 750.0 || len(parts) != 2 {
+	if acct["pool_usd"] != 0.75 || len(parts) != 2 {
 		t.Fatalf("account: %v", acct)
 	}
 	first, second := parts[0].(map[string]any), parts[1].(map[string]any)
-	if first["left_sats"] != 500.0 || first["in_sats"] != 500.0 || first["ends"] != float64(paid.Unix()+2592000) ||
-		second["left_sats"] != 50.0 || second["ends"] != float64(paid.Unix()+86400+2592000) {
+	if first["left_usd"] != 0.5 || first["in_usd"] != 0.5 || first["ends"] != float64(paid.Unix()+2592000) ||
+		second["left_usd"] != 0.05 || second["ends"] != float64(paid.Unix()+86400+2592000) {
 		t.Fatalf("parts: %v", parts)
 	}
 	if _, has := first["renews"]; has {
@@ -610,12 +632,12 @@ func TestAccountAndSheetShowPoolLife(t *testing.T) {
 	// the first part's life is over: the account counts it for nothing
 	now = paid.Add(30 * 24 * time.Hour)
 	acct = account()
-	if parts, _ = acct["pool_parts"].([]any); acct["pool_sats"] != 250.0 || len(parts) != 1 {
+	if parts, _ = acct["pool_parts"].([]any); acct["pool_usd"] != 0.25 || len(parts) != 1 {
 		t.Fatalf("account after the first part's life: %v", acct)
 	}
 	// a part paid to start over says so, and so does the sheet
 	l.PoolRenews, l.EvenSplit = true, true
-	l.Credit(pk, 200_000)
+	l.Credit(pk, 200_000_000)
 	acct = account()
 	parts, _ = acct["pool_parts"].([]any)
 	if len(parts) < 2 {
@@ -625,8 +647,8 @@ func TestAccountAndSheetShowPoolLife(t *testing.T) {
 	for _, p := range parts {
 		if p.(map[string]any)["renews"] == true {
 			renews++
-			// the payment's 100 and the 200 from before pools had a life
-			if p.(map[string]any)["in_sats"] != 300.0 || acct["pool_sats"] != 350.0 {
+			// the payment's 10 cents and the 20 from before pools had a life
+			if p.(map[string]any)["in_usd"] != 0.3 || acct["pool_usd"] != 0.35 {
 				t.Fatalf("the part that starts over: %v", p)
 			}
 		}

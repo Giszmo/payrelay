@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -51,47 +52,36 @@ func TestEstimatePricesWhatWasFound(t *testing.T) {
 	}
 	// the median example of the price sheet, by the same arithmetic
 	_, sheet := getJSON(t, url+"/api/prices")
-	median := sheet["examples"].([]any)[0].(map[string]any)["month_sats"].(float64)
-	if got := e["month_sats"].(float64); math.Abs(got-median) > 0.2 {
-		t.Errorf("month %v sats, the median example is %v", got, median)
-	}
-	sum := e["storage_sats"].(float64) + e["download_sats"].(float64) + e["work_sats"].(float64)
-	if math.Abs(sum-e["month_sats"].(float64)) > 0.02 {
-		t.Errorf("parts %v do not add up to %v", sum, e["month_sats"])
+	median := sheet["examples"].([]any)[0].(map[string]any)["month_usd"].(float64)
+	if got := e["month_usd"].(float64); median <= 0 || math.Abs(got-median) > 0.0002 {
+		t.Errorf("month $%v, the median example is $%v", got, median)
 	}
 	if e["stored_mb"] != 2.8 || e["download_mb_month"] != 86.0 || e["refetch"] != 3.0 || e["relay"] != "relay.example" || e["mentions_more"] != true || e["pubkey"] != pk.Hex() {
 		t.Errorf("found: %v", e)
 	}
-	// three months of publishing cost storage_sats a month, so one more month adds a third
-	if g := e["growth_sats_month"].(float64); math.Abs(g-e["storage_sats"].(float64)/3) > 0.01 {
-		t.Errorf("growth %v with storage %v", g, e["storage_sats"])
-	}
-	// the same in dollars, which is what the pages say: each figure is its
-	// sats at the BTC price the answer names, and the parts add up
-	btc := e["btc_usd"].(float64)
-	if btc != sheet["btc_usd"] || btc <= 0 {
-		t.Errorf("btc_usd %v, the sheet says %v", btc, sheet["btc_usd"])
-	}
+	// everything is in dollars, and the parts add up
 	for _, f := range []string{"storage", "download", "work", "month"} {
-		usd, sats := e[f+"_usd"].(float64), e[f+"_sats"].(float64)
-		if usd <= 0 || math.Abs(usd-sats/1e8*btc) > 0.006/1e8*btc { // sats are rounded to hundredths
-			t.Errorf("%s: $%v for %v sats at $%v", f, usd, sats, btc)
+		if usd := e[f+"_usd"].(float64); usd <= 0 {
+			t.Errorf("%s: $%v", f, usd)
+		}
+	}
+	for k := range e {
+		if strings.Contains(k, "sats") || strings.Contains(k, "btc") {
+			t.Errorf("the estimate has a field %q", k)
 		}
 	}
 	if sum := e["storage_usd"].(float64) + e["download_usd"].(float64) + e["work_usd"].(float64); math.Abs(sum-e["month_usd"].(float64)) > 2e-6 {
 		t.Errorf("dollar parts %v do not add up to %v", sum, e["month_usd"])
 	}
+	// three months of publishing cost storage_usd a month, so one more month adds a third
 	if g := e["growth_usd_month"].(float64); math.Abs(g-e["storage_usd"].(float64)/3) > 1e-6 {
 		t.Errorf("growth $%v with storage $%v", g, e["storage_usd"])
-	}
-	if usd := sheet["examples"].([]any)[0].(map[string]any)["month_usd"].(float64); math.Abs(usd-median/1e8*btc) > 0.06/1e8*btc {
-		t.Errorf("the median example: $%v for %v sats", usd, median)
 	}
 	if sheet["estimate"] != true {
 		t.Error("the price sheet does not offer the estimate")
 	}
 	// the answer is kept: asked again, by hex this time, nobody is looked up
-	if code, again := getJSON(t, url+"/api/estimate/"+pk.Hex()); code != 200 || again["month_sats"] != e["month_sats"] || asked.Load() != 1 {
+	if code, again := getJSON(t, url+"/api/estimate/"+pk.Hex()); code != 200 || again["month_usd"] != e["month_usd"] || asked.Load() != 1 {
 		t.Errorf("second ask: %d, %d lookups", code, asked.Load())
 	}
 	if code, _ := getJSON(t, url+"/api/estimate/nsec1notakey"); code != 400 {
@@ -179,7 +169,7 @@ func TestEstimateFailureIsNotKept(t *testing.T) {
 	}
 	fail = false
 	// a key nobody knows is an answer of zeros, not an error
-	if code, m := getJSON(t, url+"/api/estimate/"+k); code != 200 || m["month_sats"] != 0.0 || m["events"] != 0.0 {
+	if code, m := getJSON(t, url+"/api/estimate/"+k); code != 200 || m["month_usd"] != 0.0 || m["events"] != 0.0 {
 		t.Fatalf("after the relays came back: %d %v", code, m)
 	}
 }

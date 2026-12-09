@@ -67,10 +67,10 @@ func TestBooks(t *testing.T) {
 	hex := func(sk nostr.SecretKey) string { return nostr.GetPublicKey(sk).Hex() }
 	ledgerPath := filepath.Join(dir, "ledger.json")
 	ledger := fmt.Sprintf(`{
- %q: {"balance_msat": 1234567890123456789, "stored_bytes": %d, "payments": {"20000": 5}},
- %q: {"balance_msat": 77, "stored_bytes": %d, "warned": "low"},
- %q: {"stored_bytes": %d, "pool_msat": 9},
- %q: {"balance_msat": 3}
+ %q: {"balance_nusd": 1234567890123456789, "stored_bytes": %d, "payments": {"20000": 5}},
+ %q: {"balance_nusd": 77, "stored_bytes": %d, "warned": "low"},
+ %q: {"stored_bytes": %d, "pool_nusd": 9},
+ %q: {"balance_nusd": 3}
 }`, hex(even), evenBytes, hex(over), overBytes, hex(emptied), emptiedBytes, hex(nostr.Generate()))
 	if err := os.WriteFile(ledgerPath, []byte(ledger), 0o600); err != nil {
 		t.Fatal(err)
@@ -110,9 +110,9 @@ func TestBooks(t *testing.T) {
 		t.Fatalf("%d accounts after the fix, want 4", len(got))
 	}
 	for sk, want := range map[nostr.SecretKey]string{
-		even:    fmt.Sprintf(`{"balance_msat":1234567890123456789,"payments":{"20000":5},"stored_bytes":%d}`, evenBytes),
-		over:    fmt.Sprintf(`{"balance_msat":77,"stored_bytes":%d,"warned":"low"}`, overBytes-goneBytes),
-		emptied: `{"pool_msat":9}`,
+		even:    fmt.Sprintf(`{"balance_nusd":1234567890123456789,"payments":{"20000":5},"stored_bytes":%d}`, evenBytes),
+		over:    fmt.Sprintf(`{"balance_nusd":77,"stored_bytes":%d,"warned":"low"}`, overBytes-goneBytes),
+		emptied: `{"pool_nusd":9}`,
 	} {
 		var compact bytes.Buffer
 		acct, _ := json.Marshal(got[hex(sk)])

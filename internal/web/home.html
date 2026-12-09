@@ -132,7 +132,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
     <div class="est">
       <h3>Estimate your month</h3>
       <p class="est-out"><output id="estCost">{{.MedianAmount}}</output><small id="estUnit">{{.MedianUnit}}</small></p>
-      <p class="est-sub" id="estSub">{{if .Lasts}}A top-up of {{dollars .TopUSD}} puts {{dollars .OwnUSD}} on your balance. At today's Bitcoin price that lasts about {{.Lasts}}.{{end}}</p>
+      <p class="est-sub" id="estSub">{{if .Lasts}}A top-up of {{dollars .TopUSD}} puts {{dollars .OwnUSD}} on your balance. That lasts about {{.Lasts}}.{{end}}</p>
       <div id="estControls" hidden>
         <label for="st">Stored <output id="stOut"></output></label>
         <input type="range" id="st" min="0" max="100" step="0.1">
@@ -221,13 +221,11 @@ if ($('estControls')) {
     const usd = exact ? exact.usd : st * P.usd_per_mb_month + dl / 1000 * P.usd_per_gb_served + work(dl);
     $('stOut').textContent = fmt(st, st < 1 ? 2 : 1) + ' MB';
     $('dlOut').textContent = fmt(dl, dl < 10 ? 1 : 0) + ' MB';
-    // the balance is held in sats, so how long it lasts holds at the BTC
-    // price of today only
     const [amount, per] = moneyParts(usd, fmt);
     $('estCost').textContent = amount;
     $('estUnit').textContent = (per + ' a month').trim();
     $('estSub').textContent = usd >= 0.00005
-      ? `A top-up of ${dollars(P.default_topup_usd)} puts ${dollars(own)} on your balance. At today's Bitcoin price that lasts about ${span(estimateDays(own, usd, exact ? exact.growth : 0))}${exact && exact.growth > 0 ? ' if you keep publishing like this' : ''}.`
+      ? `A top-up of ${dollars(P.default_topup_usd)} puts ${dollars(own)} on your balance. That lasts about ${span(estimateDays(own, usd, exact ? exact.growth : 0))}${exact && exact.growth > 0 ? ' if you keep publishing like this' : ''}.`
       : 'Next to nothing.';
     document.querySelectorAll('.presets button').forEach(b => {
       const e = P.examples[b.dataset.i];

@@ -24,9 +24,14 @@ import (
 
 // Invoice is one bolt11 invoice the backend issued.
 type Invoice struct {
-	Bolt11  string    `json:"bolt11"`
-	Hash    string    `json:"hash"`
-	Sats    int64     `json:"sats"`
+	Bolt11 string `json:"bolt11"`
+	Hash   string `json:"hash"`
+	Sats   int64  `json:"sats"`
+	// Value is what the ledger credits when the invoice is paid, in
+	// nano-dollars (billing.PerUSD): set by the book when the invoice is
+	// made, so the payer gets the dollars it was shown, whatever the BTC
+	// price does until the payment arrives.
+	Value   int64     `json:"nusd,omitempty"`
 	Expires time.Time `json:"expires"`
 }
 
@@ -42,15 +47,19 @@ type Backend interface {
 
 // Crediter is the ledger's side of a payment.
 type Crediter interface {
-	// CreditInvoice credits once per hash; false if it was before.
-	CreditInvoice(pk nostr.PubKey, msat int64, hash string) bool
+	// CreditInvoice credits value nano-dollars once per hash; false if it
+	// was before.
+	CreditInvoice(pk nostr.PubKey, value int64, hash string) bool
 	Known(pk nostr.PubKey) bool
 }
 
 var (
 	ErrClosed = errors.New("the relay is full and takes no new members right now; existing members can still top up")
 	ErrAmount = errors.New("amount out of range")
-	ErrBusy   = errors.New("too many invoices requested; try again in a minute")
+	// ErrNoValue: an invoice from before invoices had a dollar value was
+	// paid while the BTC price is not known. The next poll tries again.
+	ErrNoValue = errors.New("no BTC price to value the payment with")
+	ErrBusy    = errors.New("too many invoices requested; try again in a minute")
 	// ErrCapacity: the node could not receive the payment now, or made no
 	// invoice. Book.Full heard why.
 	ErrCapacity = errors.New("the lightning node cannot receive this payment right now")
@@ -101,8 +110,12 @@ type Book struct {
 	// node could not receive its payment or made no invoice; why is worded
 	// for the operator.
 	Full func(sats int64, why string)
-	// Paid, when set, is told about each credited payment.
-	Paid func(pk nostr.PubKey, sats int64)
+	// Paid, when set, is told about each credited payment: the sats that
+	// arrived and the nano-dollars credited for them.
+	Paid func(pk nostr.PubKey, sats, value int64)
+	// BTCUSD, when set, is the BTC price in USD now: an invoice saved
+	// without a value (made before invoices had one) is credited at it.
+	BTCUSD func() float64
 	// Name, when set, looks up pk's profile name for the invoice
 	// description; ctx ends after NameTimeout. "" falls back to a short npub.
 	Name func(ctx context.Context, pk nostr.PubKey) string
@@ -194,21 +207,22 @@ func (b *Book) compactLocked() error {
 	return billing.WriteAtomic(b.Path, buf.Bytes())
 }
 
-// Invoice returns an invoice for sats to credit pk, for the member page. An
-// open invoice for the same key and amount with at least half its time left
-// is handed out again. A backend that is a Receiver is asked first whether
-// the payment would arrive; if not, the answer is ErrCapacity.
-func (b *Book) Invoice(ctx context.Context, pk nostr.PubKey, sats int64) (Invoice, error) {
-	return b.invoice(ctx, pk, sats, 0, b.PerMinute)
+// Invoice returns an invoice for sats that credits pk value nano-dollars
+// when it is paid, for the member page. An open invoice for the same key,
+// amount and value with at least half its time left is handed out again. A
+// backend that is a Receiver is asked first whether the payment would
+// arrive; if not, the answer is ErrCapacity.
+func (b *Book) Invoice(ctx context.Context, pk nostr.PubKey, sats, value int64) (Invoice, error) {
+	return b.invoice(ctx, pk, sats, value, 0, b.PerMinute)
 }
 
 // InviteInvoice is Invoice for a NOTIFY invitation, on its own budget.
-func (b *Book) InviteInvoice(ctx context.Context, pk nostr.PubKey, sats int64) (Invoice, error) {
-	return b.invoice(ctx, pk, sats, 1, b.InvitePerMinute)
+func (b *Book) InviteInvoice(ctx context.Context, pk nostr.PubKey, sats, value int64) (Invoice, error) {
+	return b.invoice(ctx, pk, sats, value, 1, b.InvitePerMinute)
 }
 
-func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget, perMinute int) (Invoice, error) {
-	if sats < b.MinSats || (b.MaxSats > 0 && sats > b.MaxSats) {
+func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats, value int64, budget, perMinute int) (Invoice, error) {
+	if sats < b.MinSats || (b.MaxSats > 0 && sats > b.MaxSats) || value <= 0 {
 		return Invoice{}, fmt.Errorf("%w: %d to %d sats", ErrAmount, b.MinSats, b.MaxSats)
 	}
 	now := b.now()
@@ -223,7 +237,7 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 	}
 	var open *entry
 	for _, e := range b.entries {
-		if e.Key == pk.Hex() && e.Invoice.Sats == sats && !e.Credited && e.Invoice.Expires.Sub(now) > b.Expiry/2 {
+		if e.Key == pk.Hex() && e.Invoice.Sats == sats && e.Invoice.Value == value && !e.Credited && e.Invoice.Expires.Sub(now) > b.Expiry/2 {
 			open = e
 			break
 		}
@@ -259,11 +273,12 @@ func (b *Book) invoice(ctx context.Context, pk nostr.PubKey, sats int64, budget,
 		b.Stats.Asked[budget].Add(1)
 		return inv, nil
 	}
-	desc := fmt.Sprintf("%s: %d sats prepaid for %s", b.Relay, sats, b.label(ctx, pk))
+	desc := fmt.Sprintf("%s: $%.2f prepaid for %s", b.Relay, billing.USD(value), b.label(ctx, pk))
 	inv, err := b.Backend.Create(ctx, sats, desc, pk.Hex(), b.Expiry)
 	if err != nil {
 		return Invoice{}, b.full(ctx, sats, fmt.Errorf("the lightning node made no invoice: %w", err))
 	}
+	inv.Value = value
 	b.mu.Lock()
 	e := &entry{Hash: inv.Hash, Key: pk.Hex(), Invoice: inv, Created: now, Invite: budget == 1}
 	b.entries[inv.Hash] = e
@@ -338,8 +353,18 @@ func (b *Book) Settle(ctx context.Context, hash string) (bool, error) {
 		b.mu.Unlock()
 		return true, nil
 	}
-	// the invoiced amount: the node's receive fees are the operator's cost
-	fresh := b.Ledger.CreditInvoice(pk, e.Invoice.Sats*1000, hash)
+	// what the invoice was worth when it was made: the node's receive fees
+	// and what the BTC price did since are the operator's
+	value := e.Invoice.Value
+	if value <= 0 && b.BTCUSD != nil {
+		value = billing.FromSats(e.Invoice.Sats, b.BTCUSD())
+	}
+	if value <= 0 {
+		b.mu.Unlock()
+		return false, ErrNoValue
+	}
+	e.Invoice.Value = value
+	fresh := b.Ledger.CreditInvoice(pk, value, hash)
 	if b.Commit != nil {
 		if err := b.Commit(); err != nil {
 			b.mu.Unlock()
@@ -356,9 +381,9 @@ func (b *Book) Settle(ctx context.Context, hash string) (bool, error) {
 	if fresh {
 		b.Stats.Paid[from].Add(1)
 		b.Stats.PaidSats[from].Add(e.Invoice.Sats)
-		log.Printf("pay: credited %d sats to %s (%s)", e.Invoice.Sats, e.Key, hash)
+		log.Printf("pay: credited $%.4f for %d sats to %s (%s)", billing.USD(value), e.Invoice.Sats, e.Key, hash)
 		if b.Paid != nil {
-			b.Paid(pk, e.Invoice.Sats)
+			b.Paid(pk, e.Invoice.Sats, value)
 		}
 	}
 	return true, nil

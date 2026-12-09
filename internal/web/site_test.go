@@ -47,15 +47,15 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 		`<title>test: a paid Nostr relay`,
 		`up to 32 MB`, `up to 512 kB`, `up to 280 characters`, `after 7 days`, `older than 30 days`, `Everyone can read`,
 		// half of the suggested $1 is the member's, and the median month costs 3.6 cents
-		`A top-up of $1.00 puts $0.50 on your balance. At today's Bitcoin price that lasts about 14 months.`,
+		`A top-up of $1.00 puts $0.50 on your balance. That lasts about 14 months.`,
 		`<span>From $0.01. No subscription.</span>`, `for any amount from $0.01.`, `with any amount from $0.01.`,
-		`Prices are in dollars. Why is my balance held in sats?`,
+		`I pay in sats. Why is my balance in dollars?`,
 		`50% goes into the member's sponsor pool`, `up to 10% of what the member put into the pool`,
 		`After a single $1.00 top-up, $0.50 sponsors the people you follow and nobody can take more than $0.05; further top-ups raise that limit.`,
 		// what a month costs is said in dollars, as prices are set
 		`<output id="estCost">3.6</output><small id="estUnit">cents a month</small>`,
 		`typical member's use at about 3.6 cents a month`,
-		`<td>3.6 cents</td>`, // the median member's month: 59 sats at $60,000
+		`<td>3.6 cents</td>`, // the median member's month
 		`"sponsor_share":0.5`,
 		// the price list is in dollars, which the BTC price does not move
 		`<th scope="row">Storage, per MB a month</th><td>1 cent</td>`,
@@ -109,7 +109,7 @@ func TestHomePageDefaults(t *testing.T) {
 	}
 	l.Share = 0
 	_, plain := get(t, srv.URL+"/")
-	if regexp.MustCompile(`(?i)sponsor[^_]|vouch`).MatchString(plain) || !strings.Contains(plain, "A top-up of $1.00 puts $1.00 on your balance. At today's Bitcoin price that lasts about 2 years.") {
+	if regexp.MustCompile(`(?i)sponsor[^_]|vouch`).MatchString(plain) || !strings.Contains(plain, "A top-up of $1.00 puts $1.00 on your balance. That lasts about 2 years.") {
 		t.Error("with no sponsor share the page still talks of sponsoring, or the top-up is not all balance")
 	}
 	if _, pay := get(t, srv.URL+"/member"); strings.Contains(pay, "sponsor pool instead") {
@@ -124,9 +124,8 @@ func TestHomePageDefaults(t *testing.T) {
 }
 
 func TestPagesWithoutBTCPrice(t *testing.T) {
-	srv, l, _, s := newSite(t)
-	l.BTCUSD = func() float64 { return 0 }
-	s.BTCUSD = l.BTCUSD
+	srv, _, _, s := newSite(t)
+	s.BTCUSD = func() float64 { return 0 }
 	for _, p := range []string{"/", "/member"} {
 		resp, body := get(t, srv.URL+p)
 		if resp.StatusCode != 200 || regexp.MustCompile(`\b0 sats`).MatchString(body) || !strings.Contains(body, "</html>") {
@@ -526,9 +525,8 @@ func TestSuggestedTopUpIsWithinTheLimits(t *testing.T) {
 
 // The price list is in dollars and needs no BTC price.
 func TestPricesShowWithoutBTCPrice(t *testing.T) {
-	srv, l, _, s := newSite(t)
-	l.BTCUSD = func() float64 { return 0 }
-	s.BTCUSD = l.BTCUSD
+	srv, _, _, s := newSite(t)
+	s.BTCUSD = func() float64 { return 0 }
 	for _, p := range []string{"/", "/member"} {
 		_, body := get(t, srv.URL+p)
 		for _, want := range []string{`per MB a month</th><td>1 cent</td>`, `per CPU hour</th><td>$1.60</td>`, `3.6 cents`} {

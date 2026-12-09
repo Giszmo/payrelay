@@ -84,19 +84,27 @@ It runs as **Mammut** at [mammut.nostr.info](https://mammut.nostr.info)
   what was not read to its end is scaled from the time the read part
   covers. A lookup is some thirty queries to a public relay, so answers
   are kept for six hours and fresh lookups are limited per minute, in all
-  and per address. What a month to come costs is said in US cents on the
-  pages, here and for the example members, since prices are set in dollars
-  and nobody knows the sats price of next month; how long a top-up lasts
-  is said for today's Bitcoin price. The API answers carry both
-  (`month_usd` next to `month_sats`, with the `btc_usd` they hold at).
-- **The pages speak dollars.** The price list is in US dollars per MB a
-  month, per GB and per CPU hour, and does not move with the Bitcoin
-  price. A top-up is asked for in dollars (`POST /api/invoice` with `usd`;
-  `sats` still works) and its invoice is made for the sats that is worth
-  at that moment. The ledger counts in millisats: a member's balance and
-  pool are the sats that were paid, each charge takes the sats its dollar
-  price is worth when it is made, and the member page shows what the
-  balance is worth at today's Bitcoin price, with the sats in small print.
+  and per address. What a month costs is said in US cents on the pages,
+  here and for the example members, and so is how long a top-up lasts.
+- **Prices and balances are in dollars.** The price list is in US dollars
+  per MB a month, per GB and per CPU hour. A top-up is asked for in
+  dollars (`POST /api/invoice` with `usd`): its invoice asks for the sats
+  that amount costs at the BTC price of that moment, rounded up to a whole
+  one, and credits the dollars when it is paid, whatever the price did in
+  between (`sats` still works, and credits what they are worth when the
+  invoice is made). From there nothing moves with the BTC price: the
+  ledger counts in nano-dollars (a billionth of a dollar; `*_nusd` in
+  `ledger.json`), use is charged in them, and the relay holds the sats and
+  their price risk. Only an invoice needs the BTC price; billing does not.
+- **Coming from a ledger in millisats**: a relay from before balances were
+  in dollars saved `*_msat` fields, which this one refuses to load. Stop
+  the relay and the trust job and run `todollars -dir <data dir> -btc-usd
+  <price>` once: it turns the ledger, the public-reads settings, what the
+  notes to sponsored keys remember and the open invoices into dollars, at
+  a whole number of nano-dollars per millisat (the price divided by 100,
+  rounded up), so that every sum in the ledger stays what it was.
+  `todollars -back -rate <that number>` is the way back for an older
+  binary.
 - The relay serves its own website: a home page at `/` that explains the
   tiers and shows the prices with an estimator, and the member page at
   `/member`: sign in, top up, the account and its settings. (`/pay`, where
@@ -148,8 +156,8 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-phoenixd-auto-liquidity`, `-phoenixd-max-fee-credit`, `-phoenixd-max-mining-fee` | phoenixd's defaults | set them if phoenixd runs with other values than its defaults: the relay uses them to tell whether a payment can be received |
 | `-full-alert-every` | 1h | how often the admin is told at most that invoices are being refused |
 | `-tier-views` | true | serve the read-only `/tier1` and `/tier2` addresses |
-| `-topup-sats`, `-min-sats`, `-max-sats` | 1000, 100, 1000000 | the invitation's invoice amount and the bounds of a top-up, which the pages say in dollars at the current BTC price |
-| `-topup-usd` | 1 | the top-up the pages suggest and reckon their examples with, in dollars |
+| `-min-sats`, `-max-sats` | 100, 1000000 | the bounds of a top-up, which are the lightning node's and so in sats; the pages say them in dollars at the current BTC price |
+| `-topup-usd`, `-invite-usd` | 1, 0.5 | the top-up the pages suggest and reckon their examples with, and the invoice amount in the NOTIFY invitation, in dollars |
 | `-invoices-per-minute`, `-invite-invoices-per-minute` | 30, 10 | separate caps for the member page and for NOTIFY invitations, which any key can trigger |
 | `-cost-*`, `-markup` | Hetzner costs, 50 | prices, see PRICING.md |
 | `-btc-usd` / `-price-feed` | mempool.space | fixed BTC price, or a feed answering `{"USD": price}` every 10 min |
@@ -169,7 +177,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-free-reads`, `-read-age` | 0 (from the prices), 720h | an event stored longer than `-read-age` and sent to members this often in 7 days costs its payer nothing; `-1` turns it off |
 | `-capacity-cpu`, `-capacity-window`, `-capacity-cooldown` | 90%, 15 min, 24 h | when new signups close |
 | `-public-reads` | `public-reads.json` | members' settings for paid public reads and what was spent of each day's budget; `""` turns them off |
-| `-public-ip-share`, `-public-max-day-sats` | 0.05, 100000 | the share of a member's daily budget one address may use, and the largest budget a member may set |
+| `-public-ip-share`, `-public-max-day-usd` | 0.05, 50 | the share of a member's daily budget one address may use, and the largest budget a member may set, in dollars |
 | `-public-queries`, `-public-conns`, `-public-conns-per-ip`, `-public-idle` | a quarter of the cores, 2000, 20, 10m | paid queries running at once; connections that read on members' budgets without a stranger slot, in all and per address; how long one keeps its place without a paid read |
 | `-estimate-relays`, `-estimates-per-minute` | relay.primal.net, nos.lol, relay.damus.io; 10 | public relays the "estimate" on the home and member pages reads a key's last 90 days from (the first that answers, so an aggregator first), and how many fresh lookups a minute; `""` offers no estimate |
 | `-member-ips`, `-member-ips-keep` | off, 10m | file of the addresses members are signed in from, for the firewall: see Operations |
@@ -202,7 +210,8 @@ payments made from then on; each payment keeps what it was paid with.
   older) is safe for one `-sponsor-pool-life` after the first start of a newer
   one: those binaries read the ledger, but give what is left of a part at its
   end to the relay, and no part written here ends sooner. Later, fold each
-  part's `left_msat` back into `pool_msat` first.
+  part's `left_msat` back into `pool_msat` first. Either way such a binary
+  needs the ledger in millisats: `todollars -back` (above) comes first.
 
 State lives in the working directory (paths are flags):
 
@@ -287,9 +296,10 @@ State lives in the working directory (paths are flags):
 - **Storage format**: events with more than 64 KB of content are stored with
   a flag in the record's first byte. Relay builds from before 2026-11-29
   misread them, so rolling back past that needs those records deleted first.
-- **No BTC price**: until the feed answers, nothing is debited and the meter
-  keeps counting; a price older than 6 h is dropped. Use `-btc-usd` if the
-  relay cannot reach the feed.
+- **No BTC price**: until the feed answers no invoice is made, on the member
+  page or in an invitation; a price older than 6 h is dropped. Billing goes
+  on, as it is in dollars. Use `-btc-usd` if the relay cannot reach the
+  feed.
 
 ## Clients
 

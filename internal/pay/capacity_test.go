@@ -178,19 +178,19 @@ func TestBookRefusesWithoutCapacity(t *testing.T) {
 	pk := nostr.Generate().Public()
 	ctx := context.Background()
 
-	open, err := b.Invoice(ctx, pk, 1000)
+	open, err := b.Invoice(ctx, pk, 1000, 1000*1000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.Refuse("no inbound liquidity")
-	if _, err := b.Invoice(ctx, pk, 2000); !errors.Is(err, ErrCapacity) {
+	if _, err := b.Invoice(ctx, pk, 2000, 2000*1000); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("a new invoice without capacity: %v", err)
 	}
 	// the invoice that is still open is not handed out again either
-	if _, err := b.Invoice(ctx, pk, 1000); !errors.Is(err, ErrCapacity) {
+	if _, err := b.Invoice(ctx, pk, 1000, 1000*1000); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("the open invoice without capacity: %v", err)
 	}
-	if _, err := b.InviteInvoice(ctx, pk, 1000); !errors.Is(err, ErrCapacity) {
+	if _, err := b.InviteInvoice(ctx, pk, 1000, 1000*1000); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("an invitation invoice without capacity: %v", err)
 	}
 	if len(told) != 3 || told[0] != "2000: no inbound liquidity" {
@@ -199,12 +199,12 @@ func TestBookRefusesWithoutCapacity(t *testing.T) {
 	// a request its caller gave up on is no news about the node
 	gone, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := b.Invoice(gone, pk, 3000); errors.Is(err, ErrCapacity) || err == nil || len(told) != 3 {
+	if _, err := b.Invoice(gone, pk, 3000, 3000*1000); errors.Is(err, ErrCapacity) || err == nil || len(told) != 3 {
 		t.Fatalf("a cancelled request: %v, Full heard %d", err, len(told))
 	}
 	// capacity back: the open invoice is handed out again
 	f.Refuse("")
-	again, err := b.Invoice(ctx, pk, 1000)
+	again, err := b.Invoice(ctx, pk, 1000, 1000*1000)
 	if err != nil || again.Hash != open.Hash {
 		t.Fatalf("after capacity came back: %v, same invoice %v", err, again.Hash == open.Hash)
 	}
@@ -233,7 +233,7 @@ func TestBookReportsNodeWithoutInvoice(t *testing.T) {
 	b.Backend = &failing{}
 	var told []string
 	b.Full = func(sats int64, why string) { told = append(told, why) }
-	_, err := b.Invoice(context.Background(), nostr.Generate().Public(), 1000)
+	_, err := b.Invoice(context.Background(), nostr.Generate().Public(), 1000, 1000*1000)
 	if !errors.Is(err, ErrCapacity) || len(told) != 1 || !strings.Contains(told[0], "connection refused") {
 		t.Fatalf("err %v, Full heard %q", err, told)
 	}
@@ -241,7 +241,7 @@ func TestBookReportsNodeWithoutInvoice(t *testing.T) {
 	b.Backend = &failing{hang: true}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err = b.Invoice(ctx, nostr.Generate().Public(), 1000)
+	_, err = b.Invoice(ctx, nostr.Generate().Public(), 1000, 1000*1000)
 	if !errors.Is(err, ErrCapacity) || len(told) != 2 || !strings.Contains(told[1], "deadline exceeded") {
 		t.Fatalf("a node that hangs: err %v, Full heard %q", err, told)
 	}

@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,8 +43,9 @@ import (
 //     connections that only read this way are bounded (Conns, ConnsPerIP),
 //     so no amount of them takes the store from members.
 //
-// The budget is counted here at the price of the moment; the ledger debits
-// the same use at its next flush. A publisher must have a balance of its
+// Budgets and what is spent on them are in nano-dollars (a billionth of a US
+// dollar), the unit the ledger counts in. The budget is counted here as the
+// use happens; the ledger debits the same use at its next flush. A publisher must have a balance of its
 // own: use metered just before a balance ran out could otherwise be drawn
 // from the publisher's sponsors, and is, for one flush interval at most.
 type PublicConfig struct {
@@ -54,8 +56,8 @@ type PublicConfig struct {
 	IPShare float64
 	// MaxKinds is how many kinds a publisher may list.
 	MaxKinds int
-	// MaxDayMsat is the largest daily budget a publisher may set.
-	MaxDayMsat int64
+	// MaxDay is the largest daily budget a publisher may set.
+	MaxDay int64
 	// Limit caps the events one paid filter returns (0: 500).
 	Limit int
 	// Queries caps paid queries running at once.
@@ -72,7 +74,7 @@ type PublicConfig struct {
 }
 
 func DefaultPublicConfig() PublicConfig {
-	return PublicConfig{IPShare: 0.05, MaxKinds: 20, MaxDayMsat: 100_000_000, Limit: 500,
+	return PublicConfig{IPShare: 0.05, MaxKinds: 20, MaxDay: 50_000_000_000, Limit: 500,
 		Queries: max(runtime.GOMAXPROCS(0)/4, 1), Conns: 2000, ConnsPerIP: 20, Idle: 10 * time.Minute}
 }
 
@@ -82,11 +84,11 @@ const maxPublicIPs = 20000
 
 // PublicFund is one publisher's setting and what was spent on it.
 type PublicFund struct {
-	Kinds   []nostr.Kind `json:"kinds"`
-	DayMsat int64        `json:"day_msat"`             // the daily budget
-	Day     int64        `json:"day,omitempty"`        // the UTC day Spent counts
-	Spent   float64      `json:"spent_msat,omitempty"` // that day
-	Total   float64      `json:"total_msat,omitempty"` // ever
+	Kinds  []nostr.Kind `json:"kinds"`
+	Budget int64        `json:"day_nusd"`             // the daily budget
+	Day    int64        `json:"day,omitempty"`        // the UTC day Spent counts
+	Spent  float64      `json:"spent_nusd,omitempty"` // that day
+	Total  float64      `json:"total_nusd,omitempty"` // ever
 
 	ips map[string]float64 // spent per address, that day
 }
@@ -102,8 +104,8 @@ type PublicStats struct {
 type Public struct {
 	Cfg  PublicConfig
 	Path string
-	// Price is what use costs in millisats right now. While it gives 0 (no
-	// BTC price), nothing is served on a budget: it could not be bounded.
+	// Price is what use costs in nano-dollars. While it gives 0, nothing is
+	// served on a budget: it could not be bounded.
 	Price func(served, queries int64, work time.Duration, conns int64) float64
 	// Funded reports whether pk can pay: a balance of its own, not banned.
 	Funded func(pk nostr.PubKey) bool
@@ -137,6 +139,9 @@ func (p *Public) Load() error {
 	}
 	if err != nil {
 		return err
+	}
+	if bytes.Contains(b, []byte(`"day_msat"`)) {
+		return fmt.Errorf("%s counts in millisats: turn it into dollars with cmd/todollars first", p.Path)
 	}
 	var m map[string]*PublicFund
 	if err := json.Unmarshal(b, &m); err != nil {
@@ -205,7 +210,7 @@ func writeFileAtomic(path string, b []byte) error {
 // cost, and the most that may cost a day. No kinds or no budget turns it
 // off. What was spent today stays counted, so setting it again is not a new
 // budget.
-func (p *Public) Set(pk nostr.PubKey, kinds []nostr.Kind, dayMsat int64) error {
+func (p *Public) Set(pk nostr.PubKey, kinds []nostr.Kind, budget int64) error {
 	kinds = slices.Clone(kinds)
 	slices.Sort(kinds)
 	kinds = slices.Compact(kinds)
@@ -215,11 +220,11 @@ func (p *Public) Set(pk nostr.PubKey, kinds []nostr.Kind, dayMsat int64) error {
 	if slices.Contains(kinds, nostr.KindGiftWrap) {
 		return errors.New("gift wraps (kind 1059) are only served to their recipient")
 	}
-	if dayMsat < 0 || dayMsat > p.Cfg.MaxDayMsat {
-		return fmt.Errorf("the daily budget can be up to %d sats", p.Cfg.MaxDayMsat/1000)
+	if budget < 0 || budget > p.Cfg.MaxDay {
+		return fmt.Errorf("the daily budget is from $0.00 to $%.2f", float64(p.Cfg.MaxDay)/1e9)
 	}
-	if len(kinds) == 0 || dayMsat == 0 {
-		kinds, dayMsat = nil, 0
+	if len(kinds) == 0 || budget == 0 {
+		kinds, budget = nil, 0
 	}
 	p.mu.Lock()
 	if p.funds == nil {
@@ -230,7 +235,7 @@ func (p *Public) Set(pk nostr.PubKey, kinds []nostr.Kind, dayMsat int64) error {
 		f = &PublicFund{}
 		p.funds[pk] = f
 	}
-	f.Kinds, f.DayMsat = kinds, dayMsat
+	f.Kinds, f.Budget = kinds, budget
 	p.dirty = true
 	p.mu.Unlock()
 	return p.Save()
@@ -276,7 +281,7 @@ func (p *Public) payers(f nostr.Filter) []nostr.PubKey {
 	defer p.mu.Unlock()
 	for _, a := range f.Authors {
 		fund := p.funds[a]
-		if fund == nil || fund.DayMsat <= 0 {
+		if fund == nil || fund.Budget <= 0 {
 			return nil
 		}
 		for _, k := range f.Kinds {
@@ -308,15 +313,15 @@ func ipKey(ip string) string {
 	return ip
 }
 
-// left is how many millisats a read from ip may still take from f today:
+// left is how many nano-dollars a read from ip may still take from f today:
 // what is left of the budget and of ip's share of it, whichever is less.
 // short is the count of whichever that was, for when it is not enough.
 // Callers hold the lock.
-func (p *Public) left(f *PublicFund, ip string) (msat float64, short *atomic.Int64) {
+func (p *Public) left(f *PublicFund, ip string) (amt float64, short *atomic.Int64) {
 	p.roll(f)
-	budget := float64(f.DayMsat) - f.Spent
+	budget := float64(f.Budget) - f.Spent
 	used, known := f.ips[ip]
-	share := p.Cfg.IPShare*float64(f.DayMsat) - used
+	share := p.Cfg.IPShare*float64(f.Budget) - used
 	if !known && len(f.ips) >= maxPublicIPs {
 		share = 0
 	}
@@ -326,16 +331,16 @@ func (p *Public) left(f *PublicFund, ip string) (msat float64, short *atomic.Int
 	return budget, &p.Stats.NoBudget
 }
 
-func (p *Public) add(f *PublicFund, ip string, msat float64) {
-	if msat <= 0 {
+func (p *Public) add(f *PublicFund, ip string, amt float64) {
+	if amt <= 0 {
 		return
 	}
 	if f.ips == nil {
 		f.ips = map[string]float64{}
 	}
-	f.Spent += msat
-	f.Total += msat
-	f.ips[ip] += msat
+	f.Spent += amt
+	f.Total += amt
+	f.ips[ip] += amt
 	p.dirty = true
 }
 
@@ -357,7 +362,7 @@ func (p *Public) open(pks []nostr.PubKey, ip string) bool {
 	defer p.mu.Unlock()
 	for _, pk := range pks {
 		f := p.funds[pk]
-		if f == nil || f.DayMsat <= 0 {
+		if f == nil || f.Budget <= 0 {
 			return false
 		}
 		if left, short := p.left(f, ip); left < fee {
@@ -368,33 +373,33 @@ func (p *Public) open(pks []nostr.PubKey, ip string) bool {
 	return true
 }
 
-// spend takes msat from pk's budget for a read from ip, if the budget and
+// spend takes amt from pk's budget for a read from ip, if the budget and
 // ip's share have that much left and pk can still pay. It is asked before
 // an event is sent, so a budget is never overdrawn by more than a query's
 // own work.
-func (p *Public) spend(pk nostr.PubKey, ip string, msat float64) bool {
-	if msat <= 0 || (p.Funded != nil && !p.Funded(pk)) {
+func (p *Public) spend(pk nostr.PubKey, ip string, amt float64) bool {
+	if amt <= 0 || (p.Funded != nil && !p.Funded(pk)) {
 		return false
 	}
 	ip = ipKey(ip)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	f := p.funds[pk]
-	if f == nil || f.DayMsat <= 0 {
+	if f == nil || f.Budget <= 0 {
 		return false
 	}
-	if left, short := p.left(f, ip); left < msat {
+	if left, short := p.left(f, ip); left < amt {
 		short.Add(1)
 		return false
 	}
-	p.add(f, ip, msat)
+	p.add(f, ip, amt)
 	return true
 }
 
-// reserve takes msat from the budget of each of pks for a read from ip, from
+// reserve takes amt from the budget of each of pks for a read from ip, from
 // all of them or from none.
-func (p *Public) reserve(pks []nostr.PubKey, ip string, msat float64) bool {
-	if msat <= 0 {
+func (p *Public) reserve(pks []nostr.PubKey, ip string, amt float64) bool {
+	if amt <= 0 {
 		return false
 	}
 	for _, pk := range pks {
@@ -407,28 +412,28 @@ func (p *Public) reserve(pks []nostr.PubKey, ip string, msat float64) bool {
 	defer p.mu.Unlock()
 	for _, pk := range pks {
 		f := p.funds[pk]
-		if f == nil || f.DayMsat <= 0 {
+		if f == nil || f.Budget <= 0 {
 			return false
 		}
-		if left, short := p.left(f, ip); left < msat {
+		if left, short := p.left(f, ip); left < amt {
 			short.Add(1)
 			return false
 		}
 	}
 	for _, pk := range pks {
-		p.add(p.funds[pk], ip, msat)
+		p.add(p.funds[pk], ip, amt)
 	}
 	return true
 }
 
-// charge counts msat that was used already, whatever is left.
-func (p *Public) charge(pk nostr.PubKey, ip string, msat float64) {
+// charge counts amt that was used already, whatever is left.
+func (p *Public) charge(pk nostr.PubKey, ip string, amt float64) {
 	ip = ipKey(ip)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if f := p.funds[pk]; f != nil {
 		p.roll(f)
-		p.add(f, ip, msat)
+		p.add(f, ip, amt)
 	}
 }
 

@@ -63,11 +63,11 @@ func TestAdminDMToARelayThatWantsAuth(t *testing.T) {
 
 func TestSponsoredTextNamesSponsorsRoomAndTheStep(t *testing.T) {
 	week := 7 * 24 * time.Hour
-	subject, one := sponsoredText("Mammut", "wss://mammut.example/", "https://mammut.example", noteNew, []string{"nostr:npub1a"}, 1, 50_400, week, true, 0)
+	subject, one := sponsoredText("Mammut", "wss://mammut.example/", "https://mammut.example", noteNew, []string{"nostr:npub1a"}, 1, 30_240_000, week, true)
 	if subject != "Mammut: you are sponsored" {
 		t.Errorf("subject %q", subject)
 	}
-	want := "nostr:npub1a sponsors your use of the Mammut Nostr relay. You can publish on Mammut without paying, for up to 50 sats of use.\n\n" +
+	want := "nostr:npub1a sponsors your use of the Mammut Nostr relay. You can publish on Mammut without paying, for up to 3 cents of use.\n\n" +
 		"To use it, open the relay settings of your client and add wss://mammut.example as a relay you write to and read from.\n" +
 		"Rates, conditions and how it works: https://mammut.example\n\n" +
 		"Mammut writes to you about your sponsors at most once a week. Answer \"stop\" and it stops."
@@ -89,14 +89,14 @@ func TestSponsoredTextNamesSponsorsRoomAndTheStep(t *testing.T) {
 		{noteReminder, 1, 1, "A still sponsors your use of the Mammut Nostr relay."},
 		{noteReminder, 3, 9, "A, B, C and 6 more members still sponsor your use of the Mammut Nostr relay."},
 	} {
-		_, text := sponsoredText("Mammut", "wss://mammut.example/", "", c.what, abc[:c.named], c.total, 999, 30*24*time.Hour, false, 0)
+		_, text := sponsoredText("Mammut", "wss://mammut.example/", "", c.what, abc[:c.named], c.total, minRoom-1, 30*24*time.Hour, false)
 		if !strings.HasPrefix(text, c.start+" You can publish on Mammut without paying.\n\n") || strings.Contains(text, "how it works") ||
 			!strings.HasSuffix(text, "Mammut writes to you about your sponsors at most once a month.") {
-			t.Errorf("kind %d, %d of %d sponsors named, less than a sat of room, no home, monthly, no stop:\n%s", c.what, c.named, c.total, text)
+			t.Errorf("kind %d, %d of %d sponsors named, too little room to name, no home, monthly, no stop:\n%s", c.what, c.named, c.total, text)
 		}
 	}
 	for every, often := range map[time.Duration]string{3 * 24 * time.Hour: "once in 3 days.", 90 * time.Minute: "once in 1h30m0s.", 6 * time.Second: "once in 6s.", 14 * 24 * time.Hour: "once in 14 days.", 36 * time.Hour: "once in 36 hours.", 31 * 24 * time.Hour: "once in 31 days."} {
-		if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, abc[:1], 1, 5000, every, false, 0); !strings.HasSuffix(text, "at most "+often) {
+		if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, abc[:1], 1, 5_000_000, every, false); !strings.HasSuffix(text, "at most "+often) {
 			t.Errorf("every %s:\n%s", every, text)
 		}
 	}
@@ -122,15 +122,15 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 		want   notify.Outcome
 		told   bool // Tell was called
 	}{
-		"a list without the relay":         {relaylist.Found{List: &list, Looked: true}, 50_000, 2, 0, nil, notify.Sent, true},
-		"no list at all":                   {relaylist.Found{Looked: true}, 50_000, 1, 0, nil, notify.Sent, true},
-		"the list names the relay":         {relaylist.Found{List: &list, Looked: true, Listed: true}, 50_000, 2, 0, nil, notify.NoNeed, false},
-		"the lookup relays did not answer": {relaylist.Found{}, 50_000, 2, 0, nil, notify.NotSent, false},
-		"an old list, lookup failed":       {relaylist.Found{List: &list, Listed: true}, 50_000, 2, 0, nil, notify.NotSent, false},
-		"less than a sat of room":          {relaylist.Found{List: &list, Looked: true}, 999, 2, 0, nil, notify.NotSent, false},
-		"every relay said no":              {relaylist.Found{List: &list, Looked: true}, 50_000, 0, 0, nil, notify.NotSent, true},
-		"sent, and no relay answered":      {relaylist.Found{List: &list, Looked: true}, 50_000, 0, 1, nil, notify.Sent, true},
-		"sending failed":                   {relaylist.Found{List: &list, Looked: true}, 50_000, 0, 0, stop, notify.NotSent, true},
+		"a list without the relay":         {relaylist.Found{List: &list, Looked: true}, 30_000_000, 2, 0, nil, notify.Sent, true},
+		"no list at all":                   {relaylist.Found{Looked: true}, 30_000_000, 1, 0, nil, notify.Sent, true},
+		"the list names the relay":         {relaylist.Found{List: &list, Looked: true, Listed: true}, 30_000_000, 2, 0, nil, notify.NoNeed, false},
+		"the lookup relays did not answer": {relaylist.Found{}, 30_000_000, 2, 0, nil, notify.NotSent, false},
+		"an old list, lookup failed":       {relaylist.Found{List: &list, Listed: true}, 30_000_000, 2, 0, nil, notify.NotSent, false},
+		"too little room to tell of":       {relaylist.Found{List: &list, Looked: true}, minRoom - 1, 2, 0, nil, notify.NotSent, false},
+		"every relay said no":              {relaylist.Found{List: &list, Looked: true}, 30_000_000, 0, 0, nil, notify.NotSent, true},
+		"sent, and no relay answered":      {relaylist.Found{List: &list, Looked: true}, 30_000_000, 0, 1, nil, notify.Sent, true},
+		"sending failed":                   {relaylist.Found{List: &list, Looked: true}, 30_000_000, 0, 0, stop, notify.NotSent, true},
 	} {
 		var inbox []string
 		var text string
@@ -170,7 +170,7 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 	// a record that cannot be written: nothing is sent
 	n := &sponsorNote{Relay: "Mammut", Address: "wss://mammut.example/", Every: time.Hour,
 		Find: func(context.Context, nostr.PubKey) relaylist.Found { return relaylist.Found{Looked: true} },
-		Room: func(nostr.PubKey) int64 { return 50_000 },
+		Room: func(nostr.PubKey) int64 { return 30_000_000 },
 		Tell: func(_ context.Context, _ nostr.PubKey, _ []string, _ string, ready func() error) (int, int, error) {
 			if err := ready(); err != nil {
 				return 0, 0, err
@@ -200,7 +200,7 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 		var text string
 		n := &sponsorNote{Relay: "Mammut", Address: "wss://mammut.example/", Every: 7 * 24 * time.Hour, Stop: true,
 			Find: func(context.Context, nostr.PubKey) relaylist.Found { return relaylist.Found{Looked: true} },
-			Room: func(nostr.PubKey) int64 { return 50_000 },
+			Room: func(nostr.PubKey) int64 { return 30_000_000 },
 			Tell: func(_ context.Context, _ nostr.PubKey, _ []string, tx string, ready func() error) (int, int, error) {
 				text = tx
 				return 1, 0, ready()
@@ -286,49 +286,46 @@ func TestReportBrake(t *testing.T) {
 	step(-time.Hour, 0, 0, false, "a clock set back asks again")
 }
 
-// A balance warning says the balance in dollars, as prices are; in sats only
-// while the BTC price is unknown.
+// A balance warning says the balance in dollars, as it is held.
 func TestWarnTextSaysDollars(t *testing.T) {
 	pk := nostr.GetPublicKey(nostr.Generate())
-	a := billing.Account{Balance: 250_000} // 250 sats: 15 cents at $60,000
-	got := warnText("Mammut", "https://mammut.example/member", pk, "low", a, 60_000)
-	for _, want := range []string{"Your prepaid balance on Mammut is worth $0.15 at today's Bitcoin price, which lasts about", "\nTop up: https://mammut.example/member?npub=npub1"} {
+	a := billing.Account{Balance: 150_000_000}
+	got := warnText("Mammut", "https://mammut.example/member", pk, "low", a)
+	for _, want := range []string{"Your prepaid balance on Mammut is $0.15, which lasts about", "\nTop up: https://mammut.example/member?npub=npub1"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the warning lacks %q: %s", want, got)
 		}
 	}
-	if strings.Contains(got, "sats") {
-		t.Errorf("the warning says sats: %s", got)
+	if strings.Contains(got, "sats") || strings.Contains(got, "Bitcoin") {
+		t.Errorf("the warning says sats or names the Bitcoin price: %s", got)
 	}
-	if got := warnText("Mammut", "", pk, "low", a, 0); !strings.Contains(got, "is 250 sats, which lasts about") {
-		t.Errorf("without a BTC price: %s", got)
-	}
-	if got := warnText("Mammut", "", pk, "out", a, 60_000); !strings.Contains(got, "ran out") {
+	if got := warnText("Mammut", "", pk, "out", a); !strings.Contains(got, "ran out") {
 		t.Errorf("out: %s", got)
 	}
 }
 
+// The receipt names the dollars that were credited and the sats that paid
+// for them.
 func TestReceiptTextSaysDollarsAndSats(t *testing.T) {
-	if got := receiptText("Mammut", 1667, 60_000); got != "Mammut received your payment of $1.00 (1667 sats). Thank you." {
-		t.Error(got)
-	}
-	if got := receiptText("Mammut", 1000, 0); got != "Mammut received your payment of 1000 sats. Thank you." {
+	if got := receiptText("Mammut", 1667, billing.PerUSD); got != "Mammut received your payment of $1.00 (1667 sats). Thank you." {
 		t.Error(got)
 	}
 }
 
-// The note to a sponsored key says in dollars what it may still draw, as
-// prices are in dollars; in sats only while the BTC price is unknown.
+// The note to a sponsored key says in dollars what it may still draw.
 func TestSponsoredTextSaysDollars(t *testing.T) {
-	_, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, []string{"nostr:npub1a"}, 1, 50_400, 7*24*time.Hour, true, 60_000)
-	if !strings.Contains(text, "You can publish on Mammut without paying, for up to 3 cents of use.") || strings.Contains(text, "sats") {
-		t.Error(text)
+	for room, want := range map[int64]string{
+		30_240_000:    "for up to 3 cents of use.",
+		minRoom:       "for up to 0.05 cents of use.",
+		2_500_000_000: "for up to $2.50 of use.",
+	} {
+		_, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, []string{"nostr:npub1a"}, 1, room, 7*24*time.Hour, true)
+		if !strings.Contains(text, "You can publish on Mammut without paying, "+want) || strings.Contains(text, "sats") {
+			t.Errorf("room %d: %s", room, text)
+		}
 	}
-	if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, []string{"nostr:npub1a"}, 1, 50_400, 7*24*time.Hour, true, 0); !strings.Contains(text, "for up to 50 sats of use.") {
-		t.Error(text)
-	}
-	// less than a sat is not worth a number in either unit
-	if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, []string{"nostr:npub1a"}, 1, 900, 7*24*time.Hour, true, 60_000); !strings.Contains(text, "You can publish on Mammut without paying.") {
+	// what is not worth a message is not worth a number
+	if _, text := sponsoredText("Mammut", "wss://mammut.example/", "", noteNew, []string{"nostr:npub1a"}, 1, minRoom-1, 7*24*time.Hour, true); !strings.Contains(text, "You can publish on Mammut without paying.") {
 		t.Error(text)
 	}
 }

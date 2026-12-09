@@ -146,34 +146,20 @@ type estimateInfo struct {
 	Refetch         int     `json:"refetch"`           // downloads are assumed to be this many times feed and mentions
 	DownloadMB      float64 `json:"download_mb_month"` // that
 	StoredMB        float64 `json:"stored_mb"`         // the published events, kept here
-	StorageSats     float64 `json:"storage_sats"`      // per month
-	DownloadSats    float64 `json:"download_sats"`
-	WorkSats        float64 `json:"work_sats"` // queries and connections that come with that much downloading
-	MonthSats       float64 `json:"month_sats"`
-	// GrowthSats is what a month's storage bill grows by with every further
+	StorageUSD      float64 `json:"storage_usd"`       // per month, in dollars
+	DownloadUSD     float64 `json:"download_usd"`
+	WorkUSD         float64 `json:"work_usd"` // queries and connections that come with that much downloading
+	MonthUSD        float64 `json:"month_usd"`
+	// GrowthUSD is what a month's storage bill grows by with every further
 	// month of publishing at this rate.
-	GrowthSats float64 `json:"growth_sats_month"`
-	// The same in dollars, which is what the pages say: prices are set in
-	// dollars, so a month to come has a dollar price, and its price in sats
-	// is only known at today's BTCUSD.
-	StorageUSD  float64 `json:"storage_usd"`
-	DownloadUSD float64 `json:"download_usd"`
-	WorkUSD     float64 `json:"work_usd"`
-	MonthUSD    float64 `json:"month_usd"`
-	GrowthUSD   float64 `json:"growth_usd_month"`
-	BTCUSD      float64 `json:"btc_usd"` // the sats above are at this price
-	Relay       string  `json:"relay"`   // the public relay that was asked, by host
+	GrowthUSD float64 `json:"growth_usd_month"`
+	Relay     string  `json:"relay"` // the public relay that was asked, by host
 }
 
 func (s *Server) estimate(w http.ResponseWriter, r *http.Request) {
 	pk, err := parseKey(r.PathValue("key"))
 	if err != nil {
 		fail(w, http.StatusBadRequest, errors.New("that is not an npub or a hex public key"))
-		return
-	}
-	btc := s.BTCUSD()
-	if btc <= 0 {
-		fail(w, http.StatusServiceUnavailable, errors.New("prices are unavailable until the relay knows the BTC price"))
 		return
 	}
 	res, err := s.Estimates.get(r, pk)
@@ -188,10 +174,6 @@ func (s *Server) estimate(w http.ResponseWriter, r *http.Request) {
 	}
 	p := s.Ledger.Prices
 	g := billing.Guess(res.Published, res.FeedMonth+res.MentionsMonth)
-	sats := func(pr billing.Profile) float64 { return p.MonthSats(pr, btc) }
-	storage := sats(billing.Profile{StoredBytes: g.StoredBytes})
-	download := sats(billing.Profile{Usage: billing.Usage{Served: g.Usage.Served}})
-	total := sats(g)
 	storageUSD := p.MonthUSD(billing.Profile{StoredBytes: g.StoredBytes})
 	downloadUSD := p.MonthUSD(billing.Profile{Usage: billing.Usage{Served: g.Usage.Served}})
 	totalUSD := p.MonthUSD(g)
@@ -207,11 +189,8 @@ func (s *Server) estimate(w http.ResponseWriter, r *http.Request) {
 		Follows: res.Follows, Sampled: res.Sampled, FeedMB: mb(res.FeedMonth),
 		MentionsMB: mb(res.MentionsMonth), MentionsMore: res.MentionsMore,
 		Refetch: billing.Refetch, DownloadMB: mb(g.Usage.Served), StoredMB: mb(g.StoredBytes),
-		StorageSats: round(storage, 2), DownloadSats: round(download, 2), WorkSats: round(max(total-storage-download, 0), 2),
-		MonthSats:  round(total, 2),
-		GrowthSats: round(storage*grow, 2),
 		StorageUSD: round(storageUSD, 6), DownloadUSD: round(downloadUSD, 6), WorkUSD: round(max(totalUSD-storageUSD-downloadUSD, 0), 6),
-		MonthUSD: round(totalUSD, 6), GrowthUSD: round(storageUSD*grow, 6), BTCUSD: btc,
+		MonthUSD: round(totalUSD, 6), GrowthUSD: round(storageUSD*grow, 6),
 		Relay: host,
 	})
 }

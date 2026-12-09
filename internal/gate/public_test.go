@@ -13,8 +13,8 @@ import (
 )
 
 // publicEnv is a relay whose member offers its kind-1 notes for public
-// reading. A query costs 1 msat, a connection 1, and every 1000 bytes sent
-// 1, so the 10,000 msat a day pay for a lot.
+// reading. A query costs 1 units, a connection 1, and every 1000 bytes sent
+// 1, so the 10,000 units a day pay for a lot.
 func publicEnv(t *testing.T, cfg Config, seed int, edit func(*PublicConfig)) (*env, *Public, *testMeter) {
 	t.Helper()
 	pc := DefaultPublicConfig()
@@ -110,7 +110,7 @@ func TestPublicReadIsServedWithoutAStrangerSlotAndCharged(t *testing.T) {
 // and so is what the same reader asks next
 func TestPublicBudgetRunsOutIntoVisitorService(t *testing.T) {
 	e, pub, m := publicEnv(t, testConfig(), 150, nil)
-	// about 0.34 msat an event: 2 for the connection and the query, 20 events
+	// about 0.34 units an event: 2 for the connection and the query, 20 events
 	if err := pub.Set(e.pk(), []nostr.Kind{1}, 9); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestPublicBudgetRunsOutIntoVisitorService(t *testing.T) {
 func TestPublicShareOfOneAddress(t *testing.T) {
 	cfg := testConfig()
 	cfg.StrangerConns, cfg.StrangerMax = 0, 0
-	e, pub, m := publicEnv(t, cfg, 30, func(pc *PublicConfig) { pc.IPShare = 0.002 }) // 20 msat of 10,000
+	e, pub, m := publicEnv(t, cfg, 30, func(pc *PublicConfig) { pc.IPShare = 0.002 }) // 20 units of 10,000
 	greedy := e.dialFrom("203.0.113.1")
 	if n, _ := greedy.req("a", e.paid()); n != 30 {
 		t.Fatalf("first read: %d", n)
@@ -308,7 +308,7 @@ func TestPublicSettings(t *testing.T) {
 	for name, err := range map[string]error{
 		"gift wraps":    p.Set(b, []nostr.Kind{1, 1059}, 5000),
 		"a negative":    p.Set(b, []nostr.Kind{1}, -1),
-		"over the most": p.Set(b, []nostr.Kind{1}, p.Cfg.MaxDayMsat+1),
+		"over the most": p.Set(b, []nostr.Kind{1}, p.Cfg.MaxDay+1),
 	} {
 		if err == nil {
 			t.Errorf("%s: accepted", name)
@@ -321,7 +321,7 @@ func TestPublicSettings(t *testing.T) {
 	if p.Set(b, many, 5000) == nil {
 		t.Error("more kinds than MaxKinds accepted")
 	}
-	if got := p.Get(a); len(got.Kinds) != 2 || got.Kinds[0] != 1 || got.Kinds[1] != 30023 || got.DayMsat != 5000 {
+	if got := p.Get(a); len(got.Kinds) != 2 || got.Kinds[0] != 1 || got.Kinds[1] != 30023 || got.Budget != 5000 {
 		t.Fatalf("setting: %+v", got)
 	}
 	filter := func(authors []nostr.PubKey, kinds ...nostr.Kind) nostr.Filter {
@@ -399,10 +399,10 @@ func slicesRepeat(pk nostr.PubKey, n int) []nostr.PubKey {
 func TestPublicBurstIsNotChargedPastTheShare(t *testing.T) {
 	cfg := testConfig()
 	cfg.StrangerConns, cfg.StrangerMax = 0, 0
-	e, pub, m := publicEnv(t, cfg, 1, func(pc *PublicConfig) { pc.IPShare, pc.Queries = 0.001, 1 }) // 10 msat of 10,000
+	e, pub, m := publicEnv(t, cfg, 1, func(pc *PublicConfig) { pc.IPShare, pc.Queries = 0.001, 1 }) // 10 units of 10,000
 	cl := e.dial()
 	const burst = 200
-	id := strings.Repeat("0", 64) // matches nothing: only the filter's fixed cost of 1 msat
+	id := strings.Repeat("0", 64) // matches nothing: only the filter's fixed cost of 1 units
 	for i := range burst {
 		cl.send("REQ", fmt.Sprint("b", i), map[string]any{"ids": []string{id}, "authors": []string{e.pk().Hex()}, "kinds": []int{1}})
 	}

@@ -9,6 +9,7 @@
 package trust
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -20,14 +21,14 @@ import (
 	"github.com/Giszmo/payrelay/internal/gate"
 )
 
-// Payer is one key's ledger entry, in millisats, as the relay's billing
+// Payer is one key's ledger entry, in nano-dollars, as the relay's billing
 // saves it: Balance is its own money, Pool what is left for its follows
 // without end, Parts what is left for them of the payments whose pool share
 // ends, as far as it had not ended when the file was written.
 type Payer struct {
-	Balance int64 `json:"balance_msat"`
-	Pool    int64 `json:"pool_msat"`
-	Parts   int64 `json:"pool_parts_left_msat"`
+	Balance int64 `json:"balance_nusd"`
+	Pool    int64 `json:"pool_nusd"`
+	Parts   int64 `json:"pool_parts_left_nusd"`
 }
 
 type Ledger map[nostr.PubKey]Payer
@@ -138,11 +139,16 @@ func (r Result) SponsorsJSON() ([]byte, error) {
 	return json.MarshalIndent(m, "", " ")
 }
 
-// LoadLedger reads the relay's ledger, {hex pubkey: {"balance_msat": n, "pool_msat": n, "pool_parts_left_msat": n, ...}}.
+// LoadLedger reads the relay's ledger, {hex pubkey: {"balance_nusd": n, "pool_nusd": n, "pool_parts_left_nusd": n, ...}}.
+// One that counts in millisats (from before the ledger counted in dollars)
+// is refused: read as it is, nobody in it would sponsor anybody.
 func LoadLedger(path string) (Ledger, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
+	}
+	if bytes.Contains(b, []byte(`"balance_msat"`)) {
+		return nil, fmt.Errorf("%s counts in millisats: turn it into dollars with cmd/todollars first", path)
 	}
 	var m map[string]Payer
 	if err := json.Unmarshal(b, &m); err != nil {

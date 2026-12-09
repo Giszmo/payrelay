@@ -26,25 +26,25 @@ func TestInvoiceNamesThePayer(t *testing.T) {
 	b.Backend = d
 	pk := nostr.GetPublicKey(nostr.Generate())
 
-	if _, err := b.Invoice(context.Background(), pk, 100); err != nil {
+	if _, err := b.Invoice(context.Background(), pk, 100, 100_000_000); err != nil {
 		t.Fatal(err)
 	}
-	if want := "test: 100 sats prepaid for " + ShortNpub(pk); d.desc != want || strings.Contains(d.desc, pk.Hex()[:8]) {
+	if want := "test: $0.10 prepaid for " + ShortNpub(pk); d.desc != want || strings.Contains(d.desc, pk.Hex()[:8]) {
 		t.Errorf("without a name: %q, want %q", d.desc, want)
 	}
 
 	b.Name = func(context.Context, nostr.PubKey) string { return "  Alice‮\x07 in\n Wonderland " }
-	if _, err := b.Invoice(context.Background(), pk, 200); err != nil {
+	if _, err := b.Invoice(context.Background(), pk, 200, 200_000_000); err != nil {
 		t.Fatal(err)
 	}
-	if want := "test: 200 sats prepaid for Alice in Wonderland"; d.desc != want {
+	if want := "test: $0.20 prepaid for Alice in Wonderland"; d.desc != want {
 		t.Errorf("with a name: %q, want %q", d.desc, want)
 	}
 
 	// a lookup that hangs is cut off and falls back to the npub
 	b.Name = func(ctx context.Context, _ nostr.PubKey) string { <-ctx.Done(); return "" }
 	start := time.Now()
-	if _, err := b.Invoice(context.Background(), pk, 300); err != nil {
+	if _, err := b.Invoice(context.Background(), pk, 300, 300*1000); err != nil {
 		t.Fatal(err)
 	}
 	if took := time.Since(start); took > NameTimeout+time.Second {

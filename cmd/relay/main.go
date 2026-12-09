@@ -96,7 +96,7 @@ func main() {
 	flag.Float64Var(&signerCfg.IPShare, "signer-ip-share", signerCfg.IPShare, "the most one address may use of -signer-per-member for one member, as a share of it")
 	pubCfg := gate.DefaultPublicConfig()
 	publicPath := flag.String("public-reads", "public-reads.json", "paid public reads: the kinds each paying member lets anyone read at the member's cost, the daily budget it set and what was spent of it (\"\": not offered)")
-	publicMaxDay := flag.Int64("public-max-day-sats", pubCfg.MaxDayMsat/1000, "the largest daily budget a member may set for public reads")
+	publicMaxDay := flag.Float64("public-max-day-usd", billing.USD(pubCfg.MaxDay), "the largest daily budget a member may set for public reads, in dollars")
 	flag.Float64Var(&pubCfg.IPShare, "public-ip-share", pubCfg.IPShare, "the most one address (an IPv6 /48) may use of a member's daily budget for public reads, as a share of it; past it the address is served as a visitor")
 	flag.IntVar(&pubCfg.Queries, "public-queries", pubCfg.Queries, "paid public queries running at once: they wait for one another, never for members")
 	flag.IntVar(&pubCfg.Conns, "public-conns", pubCfg.Conns, "connections that read on members' budgets without a stranger slot, and are not shed with the strangers")
@@ -142,7 +142,7 @@ func main() {
 		maxMiningFee = flag.Int64("phoenixd-max-mining-fee", 0, "phoenixd's --max-mining-fee in sats (0: its default, 1% of the auto-liquidity)")
 		fullEvery    = flag.Duration("full-alert-every", time.Hour, "the admin hears at most this often that invoices are refused because the lightning node cannot receive")
 		invoices     = flag.String("invoices", "invoices.json", "open and recently paid invoices")
-		topup        = flag.Int64("topup-sats", 1000, "invoice amount in the NOTIFY invitation")
+		inviteUSD    = flag.Float64("invite-usd", 0.5, "invoice amount in the NOTIFY invitation, in dollars")
 		topupUSD     = flag.Float64("topup-usd", 1, "the top-up the pages suggest, in dollars")
 		minSats      = flag.Int64("min-sats", 100, "smallest top-up")
 		maxSats      = flag.Int64("max-sats", 1_000_000, "largest top-up")
@@ -228,7 +228,6 @@ func main() {
 		if *billingOn {
 			go rate.Run(context.Background(), 10*time.Minute, 6*time.Hour)
 			ledger = billing.NewLedger(prices)
-			ledger.BTCUSD = rate.USD
 			ledger.LowDays = *lowDays
 			// written so that NaN fails too
 			if !(*poolShare >= 0 && *poolShare < 1) || !(*maxDraw >= 0 && *maxDraw <= 1) || (*poolShare > 0 && *maxDraw == 0) {
@@ -395,11 +394,14 @@ func main() {
 				log.Printf("billing: events stored over %v ago are free for their payer after %d member reads in %d days", cfg.ReadAge, threshold, payers.Days)
 			}
 			if *publicPath != "" {
-				pubCfg.MaxDayMsat = *publicMaxDay * 1000
+				if !(*publicMaxDay >= 0 && *publicMaxDay <= 1e6) {
+					log.Fatalf("-public-max-day-usd must be from 0 to 1000000")
+				}
+				pubCfg.MaxDay = billing.FromUSD(*publicMaxDay)
 				pubCfg.Limit = cfg.PageSize
 				pub := &gate.Public{Cfg: pubCfg, Path: *publicPath,
 					Price: func(served, queries int64, work time.Duration, conns int64) float64 {
-						return ledger.Prices.Msat(billing.Usage{Served: served, Queries: queries, Work: work, Conns: conns}, 0, 0, rate.USD())
+						return ledger.Prices.Price(billing.Usage{Served: served, Queries: queries, Work: work, Conns: conns}, 0, 0)
 					},
 					// a whitelisted key is never billed, so it has nothing to pay public reads with
 					Funded: func(pk nostr.PubKey) bool { return ledger.Funded(pk) && !listed.Banned(pk) && !listed.Free(pk) }}
@@ -437,7 +439,7 @@ func main() {
 				log.Fatalf("notify prefs: %v", err)
 			}
 			ledger.Warn = func(pk nostr.PubKey, state string, a billing.Account) {
-				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a, ledger.BTCUSD()))
+				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a))
 			}
 
 			var backend pay.Backend
@@ -460,7 +462,7 @@ func main() {
 			if backend != nil {
 				book := &pay.Book{Backend: backend, Ledger: ledger, Path: *invoices, Relay: *relayName,
 					MinSats: *minSats, MaxSats: *maxSats, Expiry: *invExpiry, PerMinute: *invRate, InvitePerMinute: *inviteRate,
-					Closed: capDet.SignupsClosed}
+					Closed: capDet.SignupsClosed, BTCUSD: rate.USD}
 				book.Commit = func() error { return ledger.Save(*ledgerPath) }
 				book.Name = profileName
 				// finder looks relay lists up; nil when the relay does not
@@ -482,7 +484,7 @@ func main() {
 					}
 					note := &sponsorNote{Relay: *relayName, Address: finder.Relay, Every: *tellEvery,
 						Home: "http" + strings.TrimPrefix(strings.TrimSuffix(nostr.NormalizeURL(*relayURL), "/"), "ws"),
-						Find: finder.Find, Tell: nt.Tell, BTCUSD: ledger.BTCUSD,
+						Find: finder.Find, Tell: nt.Tell,
 						Room: func(pk nostr.PubKey) int64 { _, room := ledger.SponsorsOf(pk); return room }}
 					teller = &notify.Teller{Path: *toldPath, Every: *tellEvery, PerHour: *tellPerHour,
 						Remind: *tellRemind, Reminders: *tellReminders,
@@ -533,7 +535,7 @@ func main() {
 					g.Sponsored = teller.SignedIn
 				}
 				var firstPayments, greeted atomic.Int64
-				book.Paid = func(pk nostr.PubKey, sats int64) {
+				book.Paid = func(pk nostr.PubKey, sats, value int64) {
 					g.Readmit() // the payer's client may be connected and refused: let it in now
 					a, _ := ledger.Account(pk)
 					first := len(a.Invoices) <= 1
@@ -541,7 +543,7 @@ func main() {
 						firstPayments.Add(1)
 					}
 					go func() { // the lookup takes seconds, and whoever settled the invoice does not wait for it
-						subject, text := *relayName+": payment received", receiptText(*relayName, sats, ledger.BTCUSD())
+						subject, text := *relayName+": payment received", receiptText(*relayName, sats, value)
 						hint := false
 						if finder != nil {
 							ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -596,11 +598,18 @@ func main() {
 				iv.Invoice = func(pk nostr.PubKey) (string, error) {
 					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
-					inv, err := book.InviteInvoice(ctx, pk, *topup)
+					// an invoice asks for sats and credits dollars: none while
+					// the BTC price is not known
+					value := billing.FromUSD(*inviteUSD)
+					sats := billing.Sats(value, rate.USD())
+					if sats <= 0 {
+						return "", fmt.Errorf("no BTC price")
+					}
+					inv, err := book.InviteInvoice(ctx, pk, sats, value)
 					return inv.Bolt11, err
 				}
 				site = &web.Server{Book: book, Ledger: ledger, Notifier: nt, BTCUSD: rate.USD, Name: *relayName,
-					Default: *topup, DefaultUSD: *topupUSD, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL,
+					DefaultUSD: *topupUSD, Fake: fake, Email: nt.Mail != nil, PublicURL: *publicURL,
 					ClientIP: func(r *http.Request) string { return gate.AddrKey(g.ClientIP(r)) }}
 				if finder != nil {
 					site.Lists = &web.Lists{Finder: finder}
@@ -677,11 +686,11 @@ func main() {
 				flushMu.Lock()
 				defer flushMu.Unlock()
 				roll()
-				var msat, unpaid int64
+				var charged, unpaid int64
 				charges := ledger.Flush()
 				unfunded := map[nostr.PubKey]bool{}
 				for _, c := range charges {
-					msat += c.Msat
+					charged += c.Amount
 					unpaid += c.Unpaid
 					if c.Unpaid > 0 {
 						unfunded[c.Key] = true
@@ -689,7 +698,7 @@ func main() {
 				}
 				closed := g.Unfunded(unfunded)
 				if len(charges) > 0 {
-					log.Printf("billing: %d keys charged %d msat (%d unpaid, %d connections closed for it)", len(charges), msat, unpaid, closed)
+					log.Printf("billing: %d keys charged $%.9f ($%.9f unpaid, %d connections closed for it)", len(charges), billing.USD(charged), billing.USD(unpaid), closed)
 				}
 				if err := ledger.Save(*ledgerPath); err != nil {
 					log.Printf("billing: save ledger: %v", err)

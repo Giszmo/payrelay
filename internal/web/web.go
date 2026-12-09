@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -33,9 +34,10 @@ type Server struct {
 	Book     *pay.Book
 	Ledger   *billing.Ledger
 	Notifier *notify.Notifier
-	BTCUSD   func() float64
-	Name     string
-	Default  int64 // the invoice of a pay invitation, sats
+	// BTCUSD is the BTC price in USD now, which says how many sats an
+	// invoice for a dollar amount asks for; 0: not known.
+	BTCUSD func() float64
+	Name   string
 	// DefaultUSD is the top-up the pages suggest, in dollars; 0: one dollar.
 	DefaultUSD float64
 	Fake       *pay.Fake // set only with the fake backend: enables /api/fake/settle
@@ -199,9 +201,14 @@ func round(v float64, digits int) float64 {
 
 func (s *Server) prices(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.sheet()) }
 
+// errNoPrice is the answer to a request for an invoice while the BTC price
+// is not known: an invoice asks for sats and credits dollars.
+var errNoPrice = errors.New("the relay does not know the Bitcoin price right now, so it cannot make an invoice; try again in a minute")
+
 func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
-	// usd: an amount in dollars, which the invoice is made for at the BTC
-	// price of now. The member page asks that way, as prices are in dollars.
+	// usd: an amount in dollars. The invoice asks for the sats that pay for
+	// it at the BTC price of now, and credits that amount when it is paid.
+	// sats: an amount in sats, credited as the dollars it is worth now.
 	var req struct {
 		Pubkey string   `json:"pubkey"`
 		Sats   int64    `json:"sats"`
@@ -212,16 +219,17 @@ func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	btc := s.BTCUSD()
+	if btc <= 0 {
+		fail(w, http.StatusServiceUnavailable, errNoPrice)
+		return
+	}
+	value := billing.FromSats(req.Sats, btc)
 	if req.Sats == 0 && req.USD != nil {
-		if btc <= 0 {
-			fail(w, http.StatusServiceUnavailable, errors.New("the relay does not know the Bitcoin price right now, so it cannot make an invoice for a dollar amount; try again in a minute"))
-			return
-		}
-		// The limits are in sats, and said in whole cents: an amount is
-		// in range when the sats it is worth are, so that a page made at
+		// The limits are in sats, and said in whole cents: an amount is in
+		// range when the sats that pay for it are, so that a page made at
 		// a slightly different BTC price does not offer what is refused.
-		sats := math.Round(*req.USD / btc * 1e8)
-		if lo, hi := float64(s.Book.MinSats), float64(s.Book.MaxSats); !(sats >= lo) || (hi > 0 && sats > hi) {
+		sats := math.Ceil(*req.USD/btc*1e8 - 1e-9)
+		if lo, hi := float64(s.Book.MinSats), float64(s.Book.MaxSats); !(sats >= lo) || (hi > 0 && sats > hi) || !(*req.USD < 1e9) {
 			sh := s.sheet()
 			msg := "a top-up is from " + dollars(sh.MinUSD)
 			if sh.MaxUSD > 0 {
@@ -230,7 +238,8 @@ func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadRequest, errors.New(msg))
 			return
 		}
-		req.Sats = int64(sats)
+		value = billing.FromUSD(*req.USD)
+		req.Sats = billing.Sats(value, btc)
 	}
 	pk, err := parseKey(req.Pubkey)
 	if err != nil {
@@ -239,7 +248,7 @@ func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	inv, err := s.Book.Invoice(ctx, pk, req.Sats)
+	inv, err := s.Book.Invoice(ctx, pk, req.Sats, value)
 	switch {
 	case errors.Is(err, pay.ErrAmount):
 		fail(w, http.StatusBadRequest, err)
@@ -259,9 +268,9 @@ func (s *Server) invoice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, struct {
 			pay.Invoice
 			QR string `json:"qr"`
-			// what the invoice is worth at the BTC price it was made at; 0: unknown
+			// what is credited when it is paid, in dollars
 			USD float64 `json:"usd"`
-		}{inv, "/api/invoice/" + inv.Hash + "/qr.png?k=" + qrKey(inv.Bolt11), round(float64(inv.Sats)/1e8*max(btc, 0), 6)})
+		}{inv, "/api/invoice/" + inv.Hash + "/qr.png?k=" + qrKey(inv.Bolt11), billing.USD(inv.Value)})
 	}
 }
 
@@ -350,8 +359,8 @@ func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
 
 // poolPart is one payment's share of the sponsor pool that has an end.
 type poolPart struct {
-	Left float64 `json:"left_sats"`
-	In   float64 `json:"in_sats"`
+	Left float64 `json:"left_usd"`
+	In   float64 `json:"in_usd"`
 	Ends int64   `json:"ends"` // unix seconds: what is left then goes to the relay, or starts over
 	// Renews: at its end what is left starts over for as long again, and
 	// nothing goes to the relay.
@@ -359,14 +368,14 @@ type poolPart struct {
 }
 
 // poolParts lists what of a's pool ends and when, in the order it was paid
-// in. Each part has the end it got when it was paid. What of pool_sats is
+// in. Each part has the end it got when it was paid. What of pool_usd is
 // in none of them has no end.
 func (s *Server) poolParts(a billing.Account) []poolPart {
 	now := s.Ledger.Now()
 	var out []poolPart
 	for _, p := range a.Parts {
 		if p.Left > 0 && (p.Live(now) || !p.ToRelay) {
-			out = append(out, poolPart{float64(p.Left) / 1000, float64(p.In) / 1000, p.Ends, !p.ToRelay})
+			out = append(out, poolPart{billing.USD(p.Left), billing.USD(p.In), p.Ends, !p.ToRelay})
 		}
 	}
 	return out
@@ -384,20 +393,12 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	if math.IsInf(days, 1) {
 		days = -1 // no spend this week
 	}
-	// the ledger counts in millisats; the page says dollars, at the BTC price
-	// of now (0 while that is unknown)
-	btc := max(s.BTCUSD(), 0)
-	usd := func(msat int64) float64 { return round(float64(msat)/billing.MsatPerBTC*btc, 6) }
 	out := map[string]any{
 		"pubkey":        pk.Hex(),
 		"tier":          s.Ledger.Tier(pk).String(),
-		"btc_usd":       btc,
-		"balance_sats":  float64(a.Balance) / 1000,
-		"balance_usd":   usd(a.Balance),
-		"pool_sats":     float64(a.PoolLeft(s.Ledger.Now())) / 1000,
-		"pool_usd":      usd(a.PoolLeft(s.Ledger.Now())),
-		"spent_30d":     float64(a.Used.Sum(now)) / 1000,
-		"spent_30d_usd": usd(a.Used.Sum(now)),
+		"balance_usd":   billing.USD(a.Balance),
+		"pool_usd":      billing.USD(a.PoolLeft(s.Ledger.Now())),
+		"spent_30d_usd": billing.USD(a.Used.Sum(now)),
 		"stored_mb":     float64(a.StoredBytes) / 1e6,
 		"days_left":     round(days, 1),
 		"notify":        s.Notifier.Get(pk),
@@ -415,35 +416,32 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-// publicInfo is a member's public-read setting and what it cost, in sats
-// and in dollars at the BTC price of now (0 while that is unknown).
+// publicInfo is a member's public-read setting and what it cost, in dollars.
 func (s *Server) publicInfo(pk nostr.PubKey) map[string]any {
 	f := s.Public.Get(pk)
-	btc := max(s.BTCUSD(), 0)
-	usd := func(msat float64) float64 { return round(msat/billing.MsatPerBTC*btc, 6) }
+	usd := func(n float64) float64 { return round(n/billing.PerUSD, 9) }
 	kinds := make([]int, len(f.Kinds))
 	for i, k := range f.Kinds {
 		kinds[i] = int(k)
 	}
 	return map[string]any{
-		"kinds":           kinds,
-		"day_sats":        float64(f.DayMsat) / 1000,
-		"used_today_sats": round(f.Spent/1000, 3),
-		"used_total_sats": round(f.Total/1000, 3),
-		"address_share":   s.Public.Cfg.IPShare,
-		"max_kinds":       s.Public.Cfg.MaxKinds,
-		"max_day_sats":    s.Public.Cfg.MaxDayMsat / 1000,
-		"btc_usd":         btc,
-		"day_usd":         usd(float64(f.DayMsat)),
-		"used_today_usd":  usd(f.Spent),
-		"used_total_usd":  usd(f.Total),
-		"max_day_usd":     usd(float64(s.Public.Cfg.MaxDayMsat)),
+		"kinds":          kinds,
+		"address_share":  s.Public.Cfg.IPShare,
+		"max_kinds":      s.Public.Cfg.MaxKinds,
+		"day_usd":        usd(float64(f.Budget)),
+		"used_today_usd": usd(f.Spent),
+		"used_total_usd": usd(f.Total),
+		"max_day_usd":    usd(float64(s.Public.Cfg.MaxDay)),
 	}
 }
 
+// minPublicDay is the smallest daily budget that turns public reads on: a
+// hundredth of a cent, the last digit the page shows.
+const minPublicDay = billing.PerUSD / 10_000
+
 // setPublic stores which kinds of the signer's events anyone may read at
 // the signer's cost, and the most that may cost a day. No kinds or a budget
-// of 0 turns it off.
+// of 0 turns it off. Without day_usd the budget stays what it is.
 func (s *Server) setPublic(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
 	if err != nil {
@@ -455,28 +453,13 @@ func (s *Server) setPublic(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, err)
 		return
 	}
-	// day_usd: the budget in dollars, kept as the sats it is worth now
 	var req struct {
-		Kinds   []int    `json:"kinds"`
-		DaySats float64  `json:"day_sats"`
-		DayUSD  *float64 `json:"day_usd"`
+		Kinds  []int    `json:"kinds"`
+		DayUSD *float64 `json:"day_usd"`
 	}
-	if err := json.Unmarshal(body, &req); err != nil || math.IsNaN(req.DaySats) || (req.DayUSD != nil && math.IsNaN(*req.DayUSD)) {
-		fail(w, http.StatusBadRequest, errors.New("expected {kinds, day_usd} or {kinds, day_sats}"))
+	if err := json.Unmarshal(body, &req); err != nil || (req.DayUSD != nil && math.IsNaN(*req.DayUSD)) {
+		fail(w, http.StatusBadRequest, errors.New("expected {kinds, day_usd}"))
 		return
-	}
-	byUSD := req.DayUSD != nil
-	if byUSD {
-		btc := s.BTCUSD()
-		if *req.DayUSD > 0 && btc <= 0 {
-			fail(w, http.StatusServiceUnavailable, errors.New("the relay does not know the Bitcoin price right now, so it cannot take a budget in dollars; try again in a minute"))
-			return
-		}
-		// a budget below nothing is refused like one in sats
-		req.DaySats = min(*req.DayUSD, 0)
-		if *req.DayUSD > 0 {
-			req.DaySats = *req.DayUSD / btc * 1e8
-		}
 	}
 	kinds := make([]nostr.Kind, len(req.Kinds))
 	for i, k := range req.Kinds {
@@ -486,19 +469,17 @@ func (s *Server) setPublic(w http.ResponseWriter, r *http.Request) {
 		}
 		kinds[i] = nostr.Kind(k)
 	}
-	on := len(kinds) > 0 && req.DaySats > 0
-	if byUSD && (req.DaySats < 0 || req.DaySats*1000 > float64(s.Public.Cfg.MaxDayMsat)) {
-		// in whole cents that are still allowed
-		most := math.Floor(float64(s.Public.Cfg.MaxDayMsat)/billing.MsatPerBTC*s.BTCUSD()*100+1e-9) / 100
-		fail(w, http.StatusBadRequest, errors.New("the daily budget is from $0.00 to "+dollars(most)))
-		return
-	}
-	if on && req.DaySats < 1 {
-		if byUSD {
-			fail(w, http.StatusBadRequest, errors.New("the daily budget is at least "+money(1/1e8*s.BTCUSD())))
-		} else {
-			fail(w, http.StatusBadRequest, errors.New("the daily budget is at least 1 sat"))
+	budget := s.Public.Get(pk).Budget
+	if req.DayUSD != nil {
+		if most := s.Public.Cfg.MaxDay; *req.DayUSD < 0 || *req.DayUSD > billing.USD(most) {
+			fail(w, http.StatusBadRequest, fmt.Errorf("the daily budget is from $0.00 to %s", dollars(billing.USD(most))))
+			return
 		}
+		budget = billing.FromUSD(*req.DayUSD)
+	}
+	on := len(kinds) > 0 && budget > 0
+	if on && req.DayUSD != nil && budget < minPublicDay {
+		fail(w, http.StatusBadRequest, errors.New("the daily budget is at least "+money(billing.USD(minPublicDay))))
 		return
 	}
 	// only a balance can pay for readers; turning it off is always possible
@@ -506,7 +487,7 @@ func (s *Server) setPublic(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusPaymentRequired, errors.New("public reads are paid from your balance: top up first"))
 		return
 	}
-	if err := s.Public.Set(pk, kinds, int64(math.Round(min(req.DaySats, 1e12)*1000))); err != nil {
+	if err := s.Public.Set(pk, kinds, budget); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}

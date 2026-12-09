@@ -63,6 +63,11 @@ func goldenRun(t *testing.T, l *Ledger, now *time.Time) []byte {
 // for byte as the relay wrote it before pools could have one. The file in
 // testdata was written by that relay's code (commit 6e0f9d7) running this
 // same test with -write-golden.
+// Since the ledger counts in nano-dollars its fields are named for them
+// (_nusd where the file said _msat): only those names were changed in the
+// file, by hand. The amounts are the same: the test prices are a thousandth
+// of what they were, and a nano-dollar is a thousandth of what a millisat
+// was worth at the BTC price the test had ($100,000).
 func TestNoPoolLifeSavesTheLedgerAsBefore(t *testing.T) {
 	l, now := newTestLedger()
 	got := goldenRun(t, l, now)

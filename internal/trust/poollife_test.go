@@ -12,13 +12,12 @@ import (
 )
 
 // The job reads the ledger file the relay saves. A payer whose pool is all
-// in parts that end (pool_msat 0) still sponsors, for as long as a part
+// in parts that end (pool_nusd 0) still sponsors, for as long as a part
 // lives, and no longer.
 func TestPayerWithOnlyPartsSponsors(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	l := billing.NewLedger(billing.DefaultPrices())
 	l.Now = func() time.Time { return now }
-	l.BTCUSD = func() float64 { return 60_000 }
 	l.PoolLife = 30 * 24 * time.Hour
 	k := keys(3)
 	parts, old, none := k[0], k[1], k[2]

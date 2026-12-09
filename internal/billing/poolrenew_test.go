@@ -13,7 +13,7 @@ import (
 	"github.com/Giszmo/payrelay/internal/gate"
 )
 
-// renewLedger is a test ledger as the relay runs it: 1000 msat paid are 500
+// renewLedger is a test ledger as the relay runs it: 1000 units paid are 500
 // for the payer and a part of 500 for its follows that starts over every
 // month, and few follows share a pool evenly.
 func renewLedger() (*Ledger, *time.Time, *[]lapse) {
@@ -753,12 +753,12 @@ func TestStartingOverLosesNoMillisat(t *testing.T) {
 	for step := range 4000 {
 		switch rng.Intn(12) {
 		case 0:
-			msat := int64(rng.Intn(400_000) + 1)
+			amt := int64(rng.Intn(400_000) + 1)
 			if rng.Intn(3) == 0 {
-				msat = int64(rng.Intn(4000) + 1) // too small to start a pool over
+				amt = int64(rng.Intn(4000) + 1) // too small to start a pool over
 			}
-			l.Credit(payers[rng.Intn(len(payers))], msat)
-			paidIn += msat
+			l.Credit(payers[rng.Intn(len(payers))], amt)
+			paidIn += amt
 		case 1:
 			*now = now.Add(time.Duration(rng.Intn(9*24)) * time.Hour)
 		case 2:
@@ -785,7 +785,7 @@ func TestStartingOverLosesNoMillisat(t *testing.T) {
 		*lapsed = (*lapsed)[:0]
 		var charged, paidBy, unpaid int64
 		for _, c := range l.Flush() {
-			charged += c.Msat
+			charged += c.Amount
 			unpaid += c.Unpaid
 			for _, m := range c.Paid {
 				paidBy += m
@@ -863,9 +863,9 @@ func TestAPartThatSaysNothingStartsOver(t *testing.T) {
 	alice := key()
 	path := filepath.Join(t.TempDir(), "ledger.json")
 	at := now.Unix()
-	file := fmt.Sprintf(`{%q: {"balance_msat": 0, "spent_msat": 0, "pool_parts_in_msat": 300000, "pool_parts": [
-	 {"at": %d, "ends": %d, "in_msat": 100000, "left_msat": 100000},
-	 {"at": %d, "ends": %d, "in_msat": 200000, "left_msat": 200000, "to_relay": true}]}}`,
+	file := fmt.Sprintf(`{%q: {"balance_nusd": 0, "spent_nusd": 0, "pool_parts_in_nusd": 300000, "pool_parts": [
+	 {"at": %d, "ends": %d, "in_nusd": 100000, "left_nusd": 100000},
+	 {"at": %d, "ends": %d, "in_nusd": 200000, "left_nusd": 200000, "to_relay": true}]}}`,
 		alice.Hex(), at, at+60, at, at+60)
 	if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
 		t.Fatal(err)

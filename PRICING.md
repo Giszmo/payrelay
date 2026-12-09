@@ -3,9 +3,10 @@
 Members pay for what they use, priced at what it costs to provide times one
 markup. Prices are kept in USD, because the costs are, and the pages show
 them in USD: with the defaults 1 cent per MB a month, 5.5 cents per GB and
-$1.60 per CPU hour. A balance is held as the sats that were paid, so use is
-converted to sats at the current BTC price whenever it is debited (every
-minute).
+$1.60 per CPU hour. Balances are in USD too: a payment is turned into dollars
+at the BTC price of the moment its invoice is made, and use is debited from
+it in dollars (every minute), so neither a price nor a balance moves with the
+BTC price.
 
 ```
 price = markup x ( stored MB x months x cost-stored
@@ -100,5 +101,5 @@ go run ./cmd/usage -members -public-kinds -relay wss://nostr.wine \
 
 prints one line per sampled member and the percentiles. Large samples get
 rate-limited by nostr.wine; 200 works. Better still, once the relay has
-members, read their real use from the ledger (`spent_msat`, `stored_bytes`,
+members, read their real use from the ledger (`spent_nusd`, `stored_bytes`,
 and the per-flush `billing:` log lines).

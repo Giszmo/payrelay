@@ -102,7 +102,7 @@ func (l *Ledger) wasSponsored(pk nostr.PubKey) bool {
 }
 
 // SponsorsOf are the members whose pools have room for pk right now, and
-// what pk may still draw from all of them together, in millisats.
+// what pk may still draw from all of them together, in nano-dollars.
 func (l *Ledger) SponsorsOf(pk nostr.PubKey) (sponsors []nostr.PubKey, room int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -116,7 +116,7 @@ func (l *Ledger) SponsorsOf(pk nostr.PubKey) (sponsors []nostr.PubKey, room int6
 	return sponsors, room
 }
 
-// PutIn is all pk ever put into its sponsor pool, in millisats: it only
+// PutIn is all pk ever put into its sponsor pool, in nano-dollars: it only
 // grows, and it grows with each of pk's payments.
 func (l *Ledger) PutIn(pk nostr.PubKey) int64 {
 	l.mu.Lock()

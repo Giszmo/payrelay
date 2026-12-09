@@ -1,6 +1,7 @@
 package billing
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,20 +21,19 @@ func newTestLedger() (*Ledger, *time.Time) {
 	l := NewLedger(testPrices())
 	l.Share = 0 // payments are all balance, unless a test is about the pool
 	l.Now = func() time.Time { return now }
-	l.BTCUSD = func() float64 { return 100_000 } // $1 = 1e6 msat
 	return l, &now
 }
 
-// testPrices: 2000 msat per MB served, 10 msat per query, 1 msat per ms of
-// work, 20000 msat per MB stored for a period.
+// testPrices: 2000 nano-dollars per MB served, 10 per query, 1 per ms of
+// work, 20000 per MB stored for a period. The tests count in those units.
 func testPrices() Prices {
-	return Prices{StoredMBMonth: 0.02, ServedGB: 2, CoreHour: 3.6, QueryCPU: 10 * time.Millisecond, Markup: 1}
+	return Prices{StoredMBMonth: 0.00002, ServedGB: 0.002, CoreHour: 0.0036, QueryCPU: 10 * time.Millisecond, Markup: 1}
 }
 
 func TestCostCarriesFractions(t *testing.T) {
-	// 100 bytes at 2000 msat/MB is 0.2 msat
-	if f := testPrices().Msat(Usage{Served: 100}, 0, 0, 100_000); f < 0.1999 || f > 0.2001 {
-		t.Fatalf("got %v msat", f)
+	// 100 bytes at 2000 nano-dollars per MB is 0.2 of one
+	if f := testPrices().Price(Usage{Served: 100}, 0, 0); f < 0.1999 || f > 0.2001 {
+		t.Fatalf("got %v nano-dollars", f)
 	}
 	l, _ := newTestLedger()
 	pk := key()
@@ -43,7 +43,7 @@ func TestCostCarriesFractions(t *testing.T) {
 		l.Flush()
 	}
 	if a, _ := l.Account(pk); a.Spent != 2 {
-		t.Fatalf("ten 0.2 msat flushes spent %d msat, want 2", a.Spent)
+		t.Fatalf("ten flushes of 0.2 nano-dollars spent %d, want 2", a.Spent)
 	}
 }
 
@@ -60,7 +60,7 @@ func TestT1PaysOwnUseAndLapses(t *testing.T) {
 	l.Queried(pk, 0)         // 10
 	l.Served(pk, 10_000_000) // 20000
 	cs := l.Flush()
-	if len(cs) != 1 || cs[0].Msat != 20_010 || cs[0].Paid[pk] != 20_010 || cs[0].Unpaid != 0 {
+	if len(cs) != 1 || cs[0].Amount != 20_010 || cs[0].Paid[pk] != 20_010 || cs[0].Unpaid != 0 {
 		t.Fatalf("charges %+v", cs)
 	}
 	a, _ := l.Account(pk)
@@ -149,7 +149,7 @@ func TestAllFollowsShareOnePool(t *testing.T) {
 	var paid, unpaid int64
 	for _, c := range l.Flush() {
 		if c.Paid[alice] > 50_000 {
-			t.Errorf("one follow drew %d msat, over its 10%%", c.Paid[alice])
+			t.Errorf("one follow drew %d units, over its 10%%", c.Paid[alice])
 		}
 		paid += c.Paid[alice]
 		unpaid += c.Unpaid
@@ -200,7 +200,7 @@ func TestDrawRoundingStaysInsideTheRooms(t *testing.T) {
 	l.Credit(b, 60)  // pool 30, 3 for f
 	l.Credit(c, 140) // pool 70, 7 for f
 	l.SetSponsors(Sponsors{f: {a, b, c}})
-	l.Served(f, 5000) // 10 msat of 13 msat room
+	l.Served(f, 5000) // 10 units of 13 units room
 	cs := l.Flush()
 	sum := cs[0].Paid[a] + cs[0].Paid[b] + cs[0].Paid[c]
 	if sum != 10 || cs[0].Unpaid != 0 || cs[0].Paid[a] > 3 || cs[0].Paid[b] > 3 || cs[0].Paid[c] > 7 {
@@ -220,7 +220,7 @@ func TestDrawRoundingStaysInsideTheRooms(t *testing.T) {
 	}
 }
 
-// the msat that rounding leaves over goes to a sponsor that still has room,
+// the units that rounding leaves over goes to a sponsor that still has room,
 // never to one that is full
 func TestDrawRemainderSkipsFullSponsors(t *testing.T) {
 	for _, draw := range []int{1, 2, 3, 4, 5} {
@@ -231,7 +231,7 @@ func TestDrawRemainderSkipsFullSponsors(t *testing.T) {
 		l.Credit(b, 20) // 1 for f
 		l.Credit(c, 60) // pool 30, 3 for f
 		l.SetSponsors(Sponsors{f: {a, b, c}})
-		l.Served(f, 500*draw) // draw msat
+		l.Served(f, 500*draw) // draw units
 		cs := l.Flush()
 		want := int64(min(draw, 5))
 		if got := cs[0].Paid[a] + cs[0].Paid[b] + cs[0].Paid[c]; got != want || cs[0].Unpaid != int64(draw)-want {
@@ -247,17 +247,17 @@ func TestCreditRounding(t *testing.T) {
 	l, _ := newTestLedger()
 	l.Share = 0.5
 	pk := key()
-	l.Credit(pk, 1001) // the odd msat is the payer's
+	l.Credit(pk, 1001) // the odd units is the payer's
 	if a, _ := l.Account(pk); a.Balance != 501 || a.Pool != 500 || a.PoolIn != 500 {
-		t.Fatalf("1001 msat: %+v", a)
+		t.Fatalf("1001 units: %+v", a)
 	}
 	l.Credit(pk, 1) // too small to share
 	if a, _ := l.Account(pk); a.Balance != 502 || a.Pool != 500 {
-		t.Fatalf("1 msat: %+v", a)
+		t.Fatalf("1 units: %+v", a)
 	}
 	l.Credit(pk, -100) // a correction comes off the balance alone
 	if a, _ := l.Account(pk); a.Balance != 402 || a.Pool != 500 || a.PoolIn != 500 {
-		t.Fatalf("-100 msat: %+v", a)
+		t.Fatalf("-100 units: %+v", a)
 	}
 }
 
@@ -267,7 +267,7 @@ func TestTopUpCoversDebtFirst(t *testing.T) {
 	l, _ := newTestLedger()
 	l.Share = 0.5
 	pk := key()
-	l.Credit(pk, 2)           // 1 msat balance, 1 pool
+	l.Credit(pk, 2)           // 1 units balance, 1 pool
 	l.Served(pk, 150_000_000) // 300 sats: balance 1 - 300000
 	l.Flush()
 	if a, _ := l.Account(pk); a.Balance != 1-300_000 || l.Tier(pk) != gate.T3 {
@@ -292,9 +292,9 @@ func TestPoolOutlastsItsPayersBalance(t *testing.T) {
 	l.Share, l.MaxDraw = 0.5, 0.1
 	alice, bob := key(), key()
 	l.Credit(alice, 100_000) // 50 sats balance, 50 pool
-	l.Credit(bob, 20)        // 10 msat balance
+	l.Credit(bob, 20)        // 10 units balance
 	l.SetSponsors(Sponsors{bob: {alice}, alice: {alice}})
-	l.Queried(bob, 0) // 10 msat from bob's own balance
+	l.Queried(bob, 0) // 10 units from bob's own balance
 	if cs := l.Flush(); cs[0].Paid[bob] != 10 || len(cs[0].Paid) != 1 {
 		t.Fatalf("a payer's own use: %+v", cs[0])
 	}
@@ -441,9 +441,9 @@ func TestInviterWording(t *testing.T) {
 	payer, drew := key(), key()
 	l.Share, l.MaxDraw = 0.5, 0.1
 	l.Credit(payer, 20)
-	l.Queried(payer, 0) // 10 msat: balance 0
+	l.Queried(payer, 0) // 10 units: balance 0
 	l.SetSponsors(Sponsors{payer: {lapsed}, drew: {payer}})
-	l.Queried(drew, 0) // 10 msat, 1 fits its cap
+	l.Queried(drew, 0) // 10 units, 1 fits its cap
 	l.Flush()
 	if s := iv.Text(payer); !strings.Contains(s, "has run out") || strings.Contains(s, "used up") {
 		t.Fatalf("lapsed payer who is followed: %q", s)
@@ -528,15 +528,15 @@ func TestStorageIsBilledByTheMonth(t *testing.T) {
 	l.Stored(pk, 2_000_000)
 	l.Flush() // no time has passed: nothing yet
 	*now = now.Add(Period / 2)
-	cs := l.Flush() // 2 MB for half a period at 20000 msat per MB-period
-	if len(cs) != 1 || cs[0].Msat != 20_000 {
+	cs := l.Flush() // 2 MB for half a period at 20000 units per MB-period
+	if len(cs) != 1 || cs[0].Amount != 20_000 {
 		t.Fatalf("half a period of 2 MB: %+v", cs)
 	}
 	// deleting half of it halves the rate; it never goes below zero
 	l.Unstored(pk, 1_000_000)
 	l.Flush()
 	*now = now.Add(Period / 2)
-	if cs := l.Flush(); cs[0].Msat != 10_000 {
+	if cs := l.Flush(); cs[0].Amount != 10_000 {
 		t.Fatalf("after deleting half: %+v", cs)
 	}
 	l.Unstored(pk, 5_000_000)
@@ -550,26 +550,73 @@ func TestQueryWorkIsPriced(t *testing.T) {
 	l, _ := newTestLedger()
 	pk := key()
 	l.Credit(pk, 1e9)
-	l.Queried(pk, 0)                    // 10 msat base
+	l.Queried(pk, 0)                    // 10 units base
 	l.Queried(pk, 250*time.Millisecond) // 10 + 250
-	if cs := l.Flush(); cs[0].Msat != 270 {
+	if cs := l.Flush(); cs[0].Amount != 270 {
 		t.Fatalf("%+v", cs)
 	}
 }
 
-func TestNoPriceKeepsTheMeter(t *testing.T) {
-	l, _ := newTestLedger()
+// Use is priced in dollars, so billing needs no BTC price: the ledger has
+// none to ask.
+func TestUseIsBilledInDollars(t *testing.T) {
+	l := NewLedger(DefaultPrices())
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	l.Now = func() time.Time { return now }
+	l.Share = 0
 	pk := key()
-	l.Credit(pk, 1e9)
-	price := 0.0
-	l.BTCUSD = func() float64 { return price }
-	l.Queried(pk, 0)
-	if cs := l.Flush(); len(cs) != 0 {
-		t.Fatalf("billed with no price: %+v", cs)
+	l.Credit(pk, FromUSD(1))
+	l.Use(pk, Usage{Served: 1e9}) // a GB, at 5.5 cents
+	cs := l.Flush()
+	if len(cs) != 1 || cs[0].Amount != 55_000_000 {
+		t.Fatalf("a GB served: %+v", cs)
 	}
-	price = 100_000
-	if cs := l.Flush(); len(cs) != 1 || cs[0].Msat != 10 {
-		t.Fatalf("use lost across a flush without a price: %+v", cs)
+	if a, _ := l.Account(pk); a.Balance != 945_000_000 || USD(a.Balance) != 0.945 {
+		t.Fatalf("balance %d", a.Balance)
+	}
+}
+
+func TestDollarsAndSats(t *testing.T) {
+	if FromUSD(1) != PerUSD || FromUSD(0.005) != 5_000_000 || USD(1_500_000_000) != 1.5 {
+		t.Fatal("dollars and nano-dollars")
+	}
+	// 1000 sats at $60,000 are 60 cents
+	if got := FromSats(1000, 60_000); got != 600_000_000 {
+		t.Fatalf("1000 sats are %d", got)
+	}
+	// what pays for an amount is rounded up to a whole sat, and what is
+	// exactly so many sats is not one more
+	for _, c := range []struct {
+		usd  float64
+		btc  float64
+		sats int64
+	}{{1, 60_000, 1667}, {0.6, 60_000, 1000}, {1, 50_960, 1963}, {0.06, 50_960, 118}, {5, 100_000, 5000}} {
+		got := Sats(FromUSD(c.usd), c.btc)
+		if got != c.sats {
+			t.Errorf("$%v at $%v: %d sats, want %d", c.usd, c.btc, got, c.sats)
+		}
+		if FromSats(got, c.btc) < FromUSD(c.usd)-1 {
+			t.Errorf("$%v at $%v: %d sats are worth less", c.usd, c.btc, got)
+		}
+	}
+	// without a price there is no telling
+	if FromSats(1000, 0) != 0 || Sats(PerUSD, 0) != 0 || Sats(0, 60_000) != 0 {
+		t.Fatal("no price")
+	}
+}
+
+// A ledger from before it counted in dollars has other field names. Read
+// as it is, every balance in it would be nothing and every member a
+// visitor, so it is refused.
+func TestLoadRefusesALedgerInMillisats(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	old := `{"` + key().Hex() + `": {"balance_msat": 500000, "spent_msat": 0}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, _ := newTestLedger()
+	if err := l.Load(path); !errors.Is(err, ErrMillisats) {
+		t.Fatalf("got %v", err)
 	}
 }
 
@@ -579,7 +626,7 @@ func TestBalanceWarningsOncePerCrossing(t *testing.T) {
 	var got []string
 	l.Warn = func(_ nostr.PubKey, state string, _ Account) { got = append(got, state) }
 	l.Credit(pk, 100_000)
-	spend := func(msat int64) { l.Use(pk, Usage{Queries: msat / 10}); l.Flush() }
+	spend := func(amt int64) { l.Use(pk, Usage{Queries: amt / 10}); l.Flush() }
 	spend(1000) // 99k left at 1k a week: years
 	if len(got) != 0 {
 		t.Fatalf("warned early: %v", got)
@@ -614,11 +661,12 @@ func TestDefaultPricesUndercutWine(t *testing.T) {
 	p := DefaultPrices()
 	ps := Profiles()
 	for _, btc := range []float64{59_809} {
-		p90 := p.MonthSats(ps[1], btc)
+		sats := func(pr Profile) float64 { return p.MonthUSD(pr) / btc * 1e8 }
+		p90 := sats(ps[1])
 		if 36*p90 >= 18_888 {
 			t.Errorf("at $%.0f a p90 member pays %.0f sats/month, %.0f over 3 years", btc, p90, 36*p90)
 		}
-		if med := p.MonthSats(ps[0], btc); med >= p90 || med <= 0 {
+		if med := sats(ps[0]); med >= p90 || med <= 0 {
 			t.Errorf("median %.1f vs p90 %.1f", med, p90)
 		}
 	}
@@ -675,17 +723,17 @@ func TestSponsorsOfAndPaid(t *testing.T) {
 	want := []nostr.PubKey{alice, bob}
 	slices.SortFunc(want, comparePK)
 	if !slices.Equal(sp, want) || room != 60_000 {
-		t.Fatalf("SponsorsOf = %v, %d msat; want alice and bob, 60000", sp, room)
+		t.Fatalf("SponsorsOf = %v, %d units; want alice and bob, 60000", sp, room)
 	}
 	l.Use(f, Usage{Queries: 5500}) // 55 sats, drawn from both in proportion
 	l.Flush()
 	if sp, room := l.SponsorsOf(f); len(sp) != 2 || room != 5_000 {
-		t.Fatalf("after drawing 55 sats: %v, %d msat; want both with 5000 together", sp, room)
+		t.Fatalf("after drawing 55 sats: %v, %d units; want both with 5000 together", sp, room)
 	}
 	l.Use(f, Usage{Queries: 500})
 	l.Flush()
 	if sp, room := l.SponsorsOf(f); len(sp) != 0 || room != 0 {
-		t.Fatalf("after drawing all 60 sats: %v, %d msat; want nobody", sp, room)
+		t.Fatalf("after drawing all 60 sats: %v, %d units; want nobody", sp, room)
 	}
 	if sp, room := l.SponsorsOf(stranger); len(sp) != 0 || room != 0 {
 		t.Fatalf("a key nobody follows: %v %d", sp, room)

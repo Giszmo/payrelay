@@ -87,21 +87,20 @@ type Site struct {
 }
 
 // TermsDate is when terms.html last changed.
-const TermsDate = "8 December 2026"
+const TermsDate = "9 December 2026"
 
 type example struct {
-	Name      string  `json:"name"`
-	StoredMB  float64 `json:"stored_mb"`
-	ServedMB  float64 `json:"served_mb"`
-	Queries   int64   `json:"queries"`
-	MonthSats float64 `json:"month_sats"`
-	MonthUSD  float64 `json:"month_usd"`
+	Name     string  `json:"name"`
+	StoredMB float64 `json:"stored_mb"`
+	ServedMB float64 `json:"served_mb"`
+	Queries  int64   `json:"queries"`
+	MonthUSD float64 `json:"month_usd"`
 }
 
 // sheet is the price sheet: /api/prices as JSON, and the same numbers in
-// the pages. Prices are set in dollars, and those are what the pages show;
-// the same in sats at the current BTC price is there for whoever counts in
-// them.
+// the pages. Prices and balances are in dollars. The BTC price is there
+// for what a top-up asks for in sats, and the limits of one are the
+// lightning node's, in sats.
 type sheet struct {
 	Relay   string  `json:"relay"`
 	BTCUSD  float64 `json:"btc_usd"`
@@ -116,12 +115,8 @@ type sheet struct {
 	// DefaultUSD is the top-up the pages suggest and reckon their examples
 	// with, in dollars.
 	DefaultUSD float64   `json:"default_topup_usd"`
-	MBMonth    float64   `json:"sats_per_mb_month"`
-	GB         float64   `json:"sats_per_gb_served"`
-	CPUSec     float64   `json:"sats_per_cpu_sec"`
 	QueryMS    float64   `json:"query_cpu_ms"`
 	ConnMS     float64   `json:"connection_cpu_ms"`
-	Default    int64     `json:"default_topup_sats"`
 	Min        int64     `json:"min_sats"`
 	Max        int64     `json:"max_sats"`
 	Ex         []example `json:"examples"`
@@ -148,15 +143,9 @@ type sheet struct {
 func (s *Server) sheet() sheet {
 	btc := s.BTCUSD()
 	p := s.Ledger.Prices
-	sats := func(usd float64) float64 {
-		if btc <= 0 {
-			return 0
-		}
-		return usd * p.Markup / btc * 1e8
-	}
 	var ex []example
 	for _, pr := range billing.Profiles() {
-		ex = append(ex, example{pr.Name, float64(pr.StoredBytes) / 1e6, float64(pr.Usage.Served) / 1e6, pr.Usage.Queries, round(p.MonthSats(pr, btc), 1), round(p.MonthUSD(pr), 6)})
+		ex = append(ex, example{pr.Name, float64(pr.StoredBytes) / 1e6, float64(pr.Usage.Served) / 1e6, pr.Usage.Queries, round(p.MonthUSD(pr), 6)})
 	}
 	var minUSD, maxUSD float64
 	if btc > 0 {
@@ -182,12 +171,8 @@ func (s *Server) sheet() sheet {
 		USDHour:    round(p.CoreHour*p.Markup, 9),
 		MinUSD:     minUSD,
 		MaxUSD:     maxUSD,
-		MBMonth:    round(sats(p.StoredMBMonth), 4),
-		GB:         round(sats(p.ServedGB), 4),
-		CPUSec:     round(sats(p.CoreHour/3600), 6),
 		QueryMS:    float64(p.QueryCPU) / float64(time.Millisecond),
 		ConnMS:     float64(p.ConnCPU) / float64(time.Millisecond),
-		Default:    s.Default,
 		Min:        s.Book.MinSats,
 		Max:        s.Book.MaxSats,
 		Ex:         ex,
@@ -397,8 +382,7 @@ type view struct {
 	Card      string // twitter card type
 	Source    string
 	Sheet     sheet
-	Median    float64 // sats a month the median example member uses, at the current BTC price
-	MedianUSD float64 // the same in dollars, as the pages say it: prices are set in dollars
+	MedianUSD float64 // dollars a month the median example member uses
 	// MedianAmount and MedianUnit are MedianUSD as the estimator's headline.
 	MedianAmount, MedianUnit string
 	TopUSD                   float64 // the suggested top-up, in dollars
@@ -478,10 +462,9 @@ func (s *Server) view(r *http.Request) view {
 	v.PoolUSD = v.Sheet.Share * v.TopUSD
 	v.OwnUSD = v.TopUSD - v.PoolUSD
 	if len(v.Sheet.Ex) > 0 {
-		v.Median, v.MedianUSD = v.Sheet.Ex[0].MonthSats, v.Sheet.Ex[0].MonthUSD
+		v.MedianUSD = v.Sheet.Ex[0].MonthUSD
 		amount, unit := moneyParts(v.MedianUSD)
 		v.MedianAmount, v.MedianUnit = amount, strings.TrimSpace(unit+" a month")
-		// the balance is held in sats, so this holds while the BTC price does
 		if v.MedianUSD > 0 {
 			v.Lasts = span(v.OwnUSD / v.MedianUSD * 30)
 		}
@@ -527,7 +510,7 @@ func (v view) faq() []qa {
 		{"Is it a subscription?", "No. You prepay a balance over Lightning, and what you use is charged to it as you go. Top up whenever you like, with " + amount + "."},
 		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + ". If you picked a notification on the member page, the relay messages you when your balance is running low and again when it is empty."},
 		{"Can I pay for someone else?", "Yes. The member page takes any npub, so you can top up a friend as easily as yourself. The payment is the friend's then, split like any other."},
-		{"Prices are in dollars. Why is my balance held in sats?", "The server is paid for in dollars, so prices are set in dollars and do not move with the Bitcoin price. A Lightning payment is in sats, and your balance is kept as the sats you paid: each charge takes the sats its dollar price is worth at that moment. When Bitcoin rises, the same balance lasts longer; when it falls, shorter."},
+		{"I pay in sats. Why is my balance in dollars?", "The server is paid for in dollars, so prices are set in dollars and do not move with the Bitcoin price. A Lightning payment is in sats: the invoice asks for the sats your dollar amount costs at that moment, and the dollars go on your balance when it is paid. From then on the Bitcoin price does not change what your balance buys."},
 	}
 	if sh := v.Sheet.Share; sh > 0 {
 		out = slices.Insert(out, 4, qa{"How do the people I follow get access?", "Of every top-up, " + pct(1-sh) + " is your own balance and " + pct(sh) + " goes into your sponsor pool. The people you follow can publish here without paying: what they use is charged to your pool, unless they have a balance of their own. " + poolRule(v) + " Follow lists are read again every few minutes, so a first top-up or a new follow takes that long to count. " + poolEnd(v)})
@@ -635,7 +618,7 @@ func (s *Server) terms(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, v view) {
-	s.renderFor(w, name, v, "public, max-age=300") // prices move with the BTC price, every 10 minutes at most
+	s.renderFor(w, name, v, "public, max-age=300") // what a top-up costs in sats moves with the BTC price, every 10 minutes at most
 }
 
 // renderFor renders a page that browsers and proxies may keep as cache says.
