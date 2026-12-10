@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"maps"
 	"os"
@@ -23,7 +24,10 @@ func main() {
 	var (
 		ledgerPath = flag.String("ledger", "ledger.json", "the relay's ledger (billing), read only")
 		dbPath     = flag.String("db", "data", "the relay's lmdb, searched first for follow lists ('' to skip)")
-		relays     = flag.String("relays", "wss://purplepag.es,wss://relay.damus.io,wss://relay.primal.net,wss://nos.lol", "public relays to fetch follow lists from ('' to skip)")
+		relays     = flag.String("relays", "wss://purplepag.es,wss://relay.damus.io,wss://relay.primal.net,wss://nos.lol", "public relays to get follow lists from ('' to skip): with -every, a connection to each stays open with the payers' lists subscribed (500 payers to a subscription), and a changed list arrives when it is published; without, every list is downloaded once")
+		askAgain   = flag.Duration("ask-again", time.Hour, "with -every: a relay is asked again this often for the lists made since it last answered")
+		askAll     = flag.Duration("ask-all", 24*time.Hour, "with -every: a relay is asked this often for every list, new or not")
+		heardPath  = flag.String("heard", "lists-heard.json", "with -every: what each relay has answered for, written after the lists of each run and read at the start ('' to keep nothing: every start downloads every list)")
 		allowPath  = flag.String("allow", "allow.txt", "member file to write")
 		sponsors   = flag.String("sponsors", "sponsors.json", "who sponsors whom, to write")
 		poolsPath  = flag.String("pools", "pools.json", "what was found for each payer's sponsor pool, to write: the member page tells the payer ('' to skip)")
@@ -46,7 +50,10 @@ func main() {
 		defer db.Close()
 		src.Local = db
 	}
-	if *relays != "" {
+	if *relays != "" && *every > 0 {
+		src.Live = &trust.Listener{Relays: strings.Split(*relays, ","), Again: *askAgain, All: *askAll, StatePath: *heardPath}
+		src.Live.Start(context.Background())
+	} else if *relays != "" {
 		src.Pool = nostr.NewPool()
 		src.Relays = strings.Split(*relays, ",")
 	}
@@ -97,6 +104,12 @@ func run(src trust.Source, p trust.Params, ledgerPath, listsPath, ownPath, allow
 	if err := trust.SaveLists(listsPath, known); err != nil {
 		return err
 	}
+	if src.Live != nil {
+		// after the lists: what a relay is noted to have sent is on disk
+		if err := src.Live.Keep(); err != nil {
+			log.Printf("trust: %v (the next start asks for more than it needs)", err)
+		}
+	}
 	sj, err := r.SponsorsJSON()
 	if err != nil {
 		return err
@@ -124,7 +137,12 @@ func run(src trust.Source, p trust.Params, ledgerPath, listsPath, ownPath, allow
 			t2++
 		}
 	}
-	log.Printf("trust: %d accounts, %d sponsors, %d with follow lists, %d t2 in %v",
-		len(ledger), len(payers), len(lists), t2, time.Since(t0).Round(time.Millisecond))
+	heard := ""
+	if src.Live != nil {
+		n, b := src.Live.Heard()
+		heard = fmt.Sprintf(", %d lists (%d kB) from the public relays since the start", n, b/1000)
+	}
+	log.Printf("trust: %d accounts, %d sponsors, %d with follow lists, %d t2 in %v%s",
+		len(ledger), len(payers), len(lists), t2, time.Since(t0).Round(time.Millisecond), heard)
 	return nil
 }

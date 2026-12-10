@@ -222,6 +222,22 @@ takes whose keys are from a list from `pools.json`, read together with
 the trust job does and counts a removed one for 15 more minutes. The trust
 job (`./trust -h`) only finds out who sponsors whom.
 
+Where the trust job gets follow lists from: every run reads the relay's own
+store, so a list a member sends to this relay counts at the next run. For
+lists kept elsewhere it holds a connection open to each public relay
+(`-relays`) with the payers' lists subscribed, 500 payers to a subscription,
+and a changed list arrives when its owner publishes it. Nothing it already
+has is downloaded again: a relay is asked for everything about a new payer
+once, and for the others only for lists made since it last answered, every
+hour (`-ask-again`) and after a lost connection. A relay that refuses or
+does not answer is asked again after two minutes, then at growing
+intervals. Once a day (`-ask-all`) each relay is asked for every list: that
+is how a list is found that was made earlier and reached that relay more
+than an hour late, so such a list can take up to a day to count. What each
+relay has answered for is kept in `lists-heard.json` (`-heard`), written
+after the lists of each run, so a restart asks only for what is new.
+Without `-every` the job runs once and downloads every list.
+
 ## Operations
 
 - **Going back to a binary from before pools started over** (9c65e6e and
@@ -245,6 +261,7 @@ State lives in the working directory (paths are flags):
 | `told.json` | relay | with `-tell-sponsored-every`: what each sponsored key was told and when it was last written to: per sponsor the pool the sponsor had then (a larger one later is a top-up, which the key hears of), the reminders since the last news, and whether the key asked for no more notes. The relay does not start without this file being readable and writable: without it every sponsored key would be written to again |
 | `watch.json` | relay | with `-watch-every` (on by default when the relay has a key): which events sent to the relay's key were handled (private messages, public replies, reports, mute lists) and their counts, so that the admin hears of each once |
 | `lane.json` | relay | stranger notes of the last day (`-lane-keep`): who wrote them, to whom, from which IP. The daily caps are counted from it, so they survive restarts |
+| `lists-heard.json` | trust job | for each public relay: the payers whose follow lists it has sent, and when it was last asked. Without it the next start downloads every list once |
 | `allow.txt`, `sponsors.json`, `follow-lists.json` | trust job | who sponsors whom, and the T1/T2 member file a relay without billing goes by; the relay reloads them every minute and on SIGHUP. The home page tells members that a first top-up or a new follow counts within a few minutes, so run the trust job every 2 minutes: with the relay's reload that is 3 to 4 minutes at worst |
 | `public-reads.json` | relay | which kinds each member lets anyone read at its cost, its daily budget, and what was spent today and ever. Saved every flush. What each address used of a day is kept in memory only, so a restart gives every address its share again, but not the day its budget |
 | `sponsored.json` | relay | the lists members made for their sponsor pools on the member page, by key: up to 500 keys each, with a note of the member's own next to each. Written when a member saves or drops a list (`PUT`/`DELETE /api/sponsored`, signed with NIP-98, only for keys that paid into a pool). The trust job reads it on every run: a payer with a list sponsors the keys on it and not the keys it follows, an empty list sponsors nobody. A file the job cannot read ends its run and leaves what the last run wrote, so that nobody sponsors by mistake whom it chose not to. Not published. |

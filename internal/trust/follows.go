@@ -16,11 +16,16 @@ import (
 // Source finds payers' follow lists (kind 3): in the relay's own store, and
 // on public relays for payers who keep theirs elsewhere. The newest list per
 // payer wins wherever it came from.
+//
+// The public relays are either listened to (Live: an open subscription per
+// relay, for a job that runs again and again) or asked once per call (Pool
+// and Relays, which downloads every list every time).
 type Source struct {
 	Local   Store       // the relay's own event store; nil to skip
+	Live    *Listener   // nil to skip; Pool and Relays are not used with it
 	Pool    *nostr.Pool // nil to skip
 	Relays  []string
-	Timeout time.Duration // per batch of authors on the public relays
+	Timeout time.Duration // per batch of authors on the public relays; with Live, for new payers' lists to arrive
 }
 
 // Store is the read half of an eventstore (lmdb, slicestore, ...).
@@ -54,7 +59,7 @@ func (s Source) Fetch(ctx context.Context, authors []nostr.PubKey, known map[nos
 				keep(e)
 			}
 		}
-		if s.Pool != nil && len(s.Relays) > 0 {
+		if s.Live == nil && s.Pool != nil && len(s.Relays) > 0 {
 			bctx, cancel := context.WithTimeout(ctx, max(s.Timeout, time.Second))
 			for re := range s.Pool.FetchMany(bctx, s.Relays, f, nostr.SubscriptionOptions{}) {
 				if slices.Contains(batch, re.PubKey) { // a relay may answer with authors we did not ask for
@@ -62,6 +67,13 @@ func (s Source) Fetch(ctx context.Context, authors []nostr.PubKey, known map[nos
 				}
 			}
 			cancel()
+		}
+	}
+	if s.Live != nil {
+		has := func(pk nostr.PubKey) bool { _, ok := out[pk]; return ok }
+		s.Live.Want(ctx, authors, has, max(s.Timeout, time.Second))
+		for _, e := range s.Live.Lists(authors) {
+			keep(e)
 		}
 	}
 	return out
