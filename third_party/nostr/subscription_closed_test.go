@@ -108,3 +108,44 @@ func TestClosedWithoutEvents(t *testing.T) {
 		t.Fatal("rejected subscription was not canceled")
 	}
 }
+
+// payrelay: an event that arrives while its subscription ends is dropped,
+// not sent on the channel that is being closed.
+func TestEventWhileTheSubscriptionEnds(t *testing.T) {
+	for range 300 {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		sub := &Subscription{
+			Context:           ctx,
+			cancel:            cancel,
+			Events:            make(chan Event),
+			EndOfStoredEvents: make(chan EndOfStoredEvent, 1),
+			ClosedReason:      make(chan string, 1),
+			eoseTimedOut:      make(chan struct{}),
+		}
+		sub.live.Store(true)
+		sub.eosed.Store(true)
+		// the end of a subscription, as PrepareSubscription does it
+		ended := make(chan struct{})
+		go func() {
+			<-sub.Context.Done()
+			sub.live.Store(false)
+			sub.mu.Lock()
+			close(sub.Events)
+			sub.mu.Unlock()
+			close(ended)
+		}()
+		go func() {
+			for range sub.Events {
+			}
+		}()
+		for range 20 {
+			sub.dispatchEvent(Event{})
+		}
+		cancel(nil)
+		for range 20 {
+			sub.dispatchEvent(Event{})
+		}
+		<-ended
+	}
+	time.Sleep(50 * time.Millisecond) // the senders that were on their way
+}

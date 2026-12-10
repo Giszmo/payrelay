@@ -92,6 +92,12 @@ func (sub *Subscription) dispatchEvent(evt Event) {
 	}
 
 	go func() {
+		// payrelay: the channel is closed under this lock when the
+		// subscription ends (PrepareSubscription). Without it here, an
+		// event that arrives at that moment is sent on a closed channel,
+		// which ends the process.
+		sub.mu.Lock()
+		defer sub.mu.Unlock()
 		if isStored {
 			if sub.live.Load() {
 				select {
