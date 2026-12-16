@@ -55,6 +55,38 @@ func TestInvoiceNamesThePayer(t *testing.T) {
 	}
 }
 
+// A lookup that goes on after its context ended (the relay's does, while a
+// lookup relay does not take the connection) must not use up the time the
+// node has for the invoice: an invitation has 5 s for all of it.
+func TestInvoiceDoesNotWaitForALookupThatIgnoresItsLimit(t *testing.T) {
+	b, f, _ := newBook(t)
+	d := &descBackend{Fake: f}
+	b.Backend = d
+	b.InvitePerMinute = 100
+	pk := nostr.GetPublicKey(nostr.Generate())
+	done := make(chan struct{})
+	defer close(done)
+	b.Name = func(context.Context, nostr.PubKey) string {
+		select {
+		case <-done:
+		case <-time.After(7 * time.Second):
+		}
+		return "too late"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := b.InviteInvoice(ctx, pk, 300, 300*1000); err != nil {
+		t.Fatalf("no invoice after %v: %v", time.Since(start), err)
+	}
+	if took := time.Since(start); took > NameTimeout+time.Second {
+		t.Errorf("the invoice took %v", took)
+	}
+	if !strings.HasSuffix(d.desc, ShortNpub(pk)) {
+		t.Errorf("description %q, want the short npub", d.desc)
+	}
+}
+
 func TestCleanName(t *testing.T) {
 	for in, want := range map[string]string{
 		"Leo":                              "Leo",
