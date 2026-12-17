@@ -83,8 +83,8 @@ func (s *listReminder) send(pk nostr.PubKey, commit func() error) notify.Outcome
 // newReminder sets r up, the reminder of paying members whose relay list
 // lacks the relay, and reads its file: r comes with its Members. What comes back to the relay's key counts
 // for it as for the notes to sponsored keys: w, when not nil, gets its
-// hooks widened, so that a member that answers stop, reports the key or
-// mutes it is not reminded again. skip names keys that are never written
+// hooks widened, so that a member that answers in private, reports the key
+// or mutes it is not reminded again. skip names keys that are never written
 // to, hold pauses it all. The caller starts it with Run.
 func newReminder(path string, every time.Duration, perPass int, note *listReminder, r *notify.Reminder, w *watch.Watcher, skip func(nostr.PubKey) bool, hold func() bool) (*notify.Reminder, error) {
 	r.Path, r.Every, r.PerPass, r.Hold, r.Send = path, every, perPass, hold, note.send
@@ -113,8 +113,8 @@ func newReminder(path string, every time.Duration, perPass int, note *listRemind
 		if private != nil {
 			private(from, text)
 		}
-		if saysStop(text) && r.Wrote(from) {
-			stop(from, "it answered stop")
+		if r.Wrote(from) { // whatever it says, as with the notes
+			stop(from, "it answered in private")
 		}
 	}
 	w.OnReport = func(from nostr.PubKey) {

@@ -193,13 +193,14 @@ func main() {
 	tellMaxReports := flag.Int("tell-sponsored-max-reports", 5, "pause the notes to sponsored keys while this many of the keys the relay wrote to have reported its key (kind 1984) or put it on their public mute list within 30 days, as -watch-every sees it, and tell the admin (0: never pause)")
 	tellReminders := flag.Int("tell-sponsored-reminders", 3, "how many reminders in a row a sponsored key gets at most; a new sponsor or a sponsor's top-up starts the count again")
 	toldPath := flag.String("told", "told.json", "which sponsored key was told of which sponsor, and when")
-	remindEvery := flag.Duration("remind-list-every", 7*24*time.Hour, "remind a member that has a balance and whose relay list does not name the relay to add it, the way it chose to be notified and as a NIP-17 DM from the relay's key when it never chose: once in this time per key at most, the first time this long after its last payment; never a member that answered \"stop\", reported or muted the relay's key or chose not to be notified; needs -relay-url and -list-relays (0: nobody is reminded)")
+	remindEvery := flag.Duration("remind-list-every", 7*24*time.Hour, "remind a member that has a balance and whose relay list does not name the relay to add it, the way it chose to be notified and as a NIP-17 DM from the relay's key when it never chose: once in this time per key at most, the first time this long after its last payment; never a member that answered a reminder in private, reported or muted the relay's key or chose not to be notified; needs -relay-url and -list-relays (0: nobody is reminded)")
 	remindPerPass := flag.Int("remind-list-per-pass", 5, "how many members are reminded for -remind-list-every in one pass at most")
 	remindPass := flag.Duration("remind-list-pass", time.Hour, "how often a pass is made for -remind-list-every: the members that are due are looked up, at most four times as many as -remind-list-per-pass; the first pass comes two minutes after the start, or this long after it if that is less")
 	remindedPath := flag.String("reminded", "reminded.json", "which member was reminded for -remind-list-every, and when")
 	watchEvery := flag.Duration("watch-every", 15*time.Minute, "how often -watch-relays and this relay's own store are asked for what is sent to the relay's key: private messages, public replies, reports (kind 1984) and public mute lists that name it; what is new is logged (\"watch:\") and sent to the admin; needs -relay-key (0: nobody looks)")
 	watchRelays := flag.String("watch-relays", "wss://nos.lol,wss://relay.primal.net,wss://offchain.pub,wss://relay.ditto.pub", "public relays asked for -watch-every: those the relay's key names as its inbox (kind 10050) and where people answer in public")
 	watchState := flag.String("watch-state", "watch.json", "what -watch-every handled already and its counts, so that nothing is reported twice")
+	answersPath := flag.String("answers", "answers.jsonl", "the private answers of keys the relay wrote to, for the admin to look into, one JSON object a line; `file`.done says which are dealt with (empty: not kept)")
 	watchAlertEvery := flag.Duration("watch-alert-every", time.Hour, "the admin gets at most one message in this time about what -watch-every found; what is new meanwhile goes out together")
 	funnelEvery := flag.Duration("funnel-every", time.Hour, "how often the \"funnel:\" line is logged, after a first one a minute after the start: page views, invoices, payments and relay lists since the start")
 	memberIPs := flag.String("member-ips", "", "file kept up to date with the addresses members are signed in from, or were until -member-ips-keep ago, one per line (IPv6 as its /64): for a firewall that lets those open more connections than strangers. Members pay for each connection (\"\": not written)")
@@ -568,8 +569,8 @@ func main() {
 					}
 					if watcher != nil {
 						// what comes back decides who is written to: a key
-						// that says stop, reports or mutes hears no more,
-						// and too many of those pause it all
+						// that answers in private, reports or mutes hears
+						// no more, and too many of those pause it all
 						note.Stop = true
 						watcher.Told = teller.Wrote
 						stop := func(from nostr.PubKey, why string) {
@@ -581,9 +582,12 @@ func main() {
 						}
 						watcher.OnPrivate = func(from nostr.PubKey, text string) {
 							// only from a key that got a note: strangers
-							// write to the relay's key too, mostly spam
-							if saysStop(text) && teller.Wrote(from) {
-								stop(from, "it answered stop")
+							// write to the relay's key too, mostly spam.
+							// Whatever it says ends the notes: an answer
+							// that is not the word "stop" is seldom a wish
+							// for more of them, and the admin reads it
+							if teller.Wrote(from) {
+								stop(from, "it answered in private")
 							}
 						}
 						// only for a key that got a note, like the stop
@@ -621,6 +625,11 @@ func main() {
 					// lookup relays have been seen to answer
 					pass := max(*remindPass, time.Second)
 					go reminder.Run(context.Background(), min(2*time.Minute, pass), pass)
+				}
+				// what a key the relay wrote to answers in private ended
+				// its notes: it is kept until somebody has looked into it
+				if *answersPath != "" {
+					keepAnswers(watcher, &answerLog{Path: *answersPath, Name: profileName})
 				}
 				var firstPayments, greeted atomic.Int64
 				book.Paid = func(pk nostr.PubKey, sats, value int64) {

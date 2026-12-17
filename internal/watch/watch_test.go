@@ -1020,3 +1020,32 @@ func TestOnlyTheKeysSpelledOutAreLookedUp(t *testing.T) {
 		t.Errorf("%d lookups for twelve notes by one key, want 1", got)
 	}
 }
+
+func TestFootGoesUnderTheMessageAfterTheHooks(t *testing.T) {
+	a := nostr.Generate()
+	f := newFake(t, wrapped(t, a, a.Public(), 14, at(-time.Hour), "who are you?"))
+	r := &rec{}
+	w := watcher(t, t.TempDir(), r, f)
+	hooked := 0
+	inner := w.OnPrivate
+	w.OnPrivate = func(from nostr.PubKey, text string) { hooked++; inner(from, text) }
+	w.Foot = func() string { return fmt.Sprintf("To look into: %d", hooked) }
+	w.Pass(context.Background())
+	if len(r.alerts) != 1 || !strings.HasPrefix(r.alerts[0], "1 new for the relay's key:") || !strings.HasSuffix(r.alerts[0], ")\n\nTo look into: 1") {
+		t.Fatalf("alerts: %q", r.alerts)
+	}
+	// no foot, no empty lines; and a foot that fails does not cost the message
+	b := nostr.Generate()
+	f.add(wrapped(t, b, b.Public(), 14, at(-time.Minute), "hello"))
+	w.Foot = func() string { return "" }
+	w.st.Alerted = 0
+	w.Pass(context.Background())
+	c := nostr.Generate()
+	f.add(wrapped(t, c, c.Public(), 14, at(-time.Minute), "hi"))
+	w.Foot = func() string { panic("no list") }
+	w.st.Alerted = 0
+	w.Pass(context.Background())
+	if len(r.alerts) != 3 || strings.HasSuffix(r.alerts[1], "\n") || !strings.HasSuffix(r.alerts[1], ")") || !strings.HasSuffix(r.alerts[2], ")") {
+		t.Fatalf("alerts: %q", r.alerts)
+	}
+}

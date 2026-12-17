@@ -137,13 +137,13 @@ func TestReminderHearsStopReportsAndKeepsTheOtherHooks(t *testing.T) {
 	// a stranger's stop and report mean nothing here, and reach the hooks that were there
 	w.OnPrivate(refuser, "stop")
 	w.OnReport(refuser)
-	w.OnPrivate(member, "thanks, will do")
-	if r.Stopped() != 0 || privBefore != 2 || reportBefore != 1 {
+	if r.Stopped() != 0 || privBefore != 1 || reportBefore != 1 {
 		t.Fatalf("stopped %d, other hooks called %d and %d times", r.Stopped(), privBefore, reportBefore)
 	}
-	w.OnPrivate(member, "Stop please")
-	if r.Stopped() != 1 {
-		t.Fatal("the member's stop was not heard")
+	// whatever a reminded member answers ends its reminders, not only the word
+	w.OnPrivate(member, "I did not ask for this.")
+	if r.Stopped() != 1 || privBefore != 2 {
+		t.Fatalf("stopped %d after the member's answer, other hook called %d times", r.Stopped(), privBefore)
 	}
 	now = now.Add(30 * 24 * time.Hour)
 	if n := r.Pass(); n != 0 {

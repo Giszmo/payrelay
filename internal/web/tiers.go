@@ -100,8 +100,8 @@ type board struct {
 	Deleted  int64
 }
 
-// ago words a time span coarsely.
-func ago(d time.Duration) string {
+// Ago words a time span coarsely.
+func Ago(d time.Duration) string {
 	switch {
 	case d < time.Minute:
 		return "just now"
@@ -211,7 +211,7 @@ func (t *Tiers) build(ctx context.Context, now time.Time) *board {
 			calls++
 			for e := range t.Query(ctx, nostr.Filter{IDs: ids}) {
 				at := lane[e.ID]
-				notes[2] = append(notes[2], picked{e: e, at: at.Unix(), via: "reply to a member, arrived " + ago(now.Sub(at))})
+				notes[2] = append(notes[2], picked{e: e, at: at.Unix(), via: "reply to a member, arrived " + Ago(now.Sub(at))})
 				seen[e.ID] = true
 			}
 		}
@@ -263,7 +263,7 @@ func (t *Tiers) build(ctx context.Context, now time.Time) *board {
 	}
 	if t.Lane != nil {
 		b.Lane = true
-		b.Since = ago(now.Sub(t.Started))
+		b.Since = Ago(now.Sub(t.Started))
 		s := &t.Lane.Stats
 		b.Accepted, b.Deleted = s.Accepted.Load(), s.Deleted.Load()
 		for _, r := range []laneCount{
@@ -318,7 +318,7 @@ func (t *Tiers) build(ctx context.Context, now time.Time) *board {
 				Profile: njump + nip19.EncodeNpub(p.e.PubKey),
 				Link:    njump + nip19.EncodeNevent(p.e.ID, nil, p.e.PubKey),
 				At:      p.e.CreatedAt.Time().UTC(),
-				Ago:     ago(now.Sub(p.e.CreatedAt.Time())),
+				Ago:     Ago(now.Sub(p.e.CreatedAt.Time())),
 				Text:    text,
 				Cut:     cut,
 				Via:     p.via,

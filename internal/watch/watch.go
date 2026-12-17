@@ -123,6 +123,9 @@ type Watcher struct {
 	// called again for the same event after a restart.
 	OnPrivate func(from nostr.PubKey, text string)
 	OnReport  func(from nostr.PubKey)
+	// Foot, when set, is asked for a last paragraph of every message to
+	// the admin ("": none), after the hooks of the pass were called.
+	Foot func() string
 
 	passMu sync.Mutex // one pass at a time
 	mu     sync.Mutex
@@ -654,6 +657,18 @@ func (w *Watcher) Pass(ctx context.Context) {
 		}()
 	}
 	if alert != "" {
+		if w.Foot != nil {
+			func() { // a foot that fails is not worth the message
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("watch: foot: %v", r)
+					}
+				}()
+				if foot := w.Foot(); foot != "" {
+					alert += "\n\n" + foot
+				}
+			}()
+		}
 		func() {
 			defer func() {
 				if r := recover(); r != nil {

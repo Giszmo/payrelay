@@ -212,18 +212,6 @@ func TestSponsorNoteGoesOnlyWhereItIsNeeded(t *testing.T) {
 	}
 }
 
-func TestSaysStop(t *testing.T) {
-	for text, want := range map[string]bool{
-		"stop": true, "Stop.": true, " STOP! ": true, `"stop"`: true, "please stop writing to me": true, "Unsubscribe": true,
-		"": false, "thanks, added it": false, "unstoppable": false, "stopped by, nice relay": false, "how do I add the relay?": false,
-		strings.Repeat("a ", 1500) + "stop": false, // only the start of a long text is read
-	} {
-		if saysStop(text) != want {
-			t.Errorf("saysStop(%.40q) = %v", text, !want)
-		}
-	}
-}
-
 // The brake holds while enough keys the relay wrote to reported it, says so
 // once each time that begins, and asks for the count once a minute at most.
 func TestReportBrake(t *testing.T) {

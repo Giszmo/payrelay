@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -245,17 +244,6 @@ func sponsoredText(relay, address, home string, what int, names []string, total 
 		text += " Answer \"stop\" and it stops."
 	}
 	return relay + ": you are sponsored", text
-}
-
-// stopWord finds the word a key answers to get no more notes.
-var stopWord = regexp.MustCompile(`(?i)\b(stop|unsubscribe)\b`)
-
-// saysStop reports whether a private message to the relay's key asks for
-// no more notes: it has the word "stop" or "unsubscribe" in it. Taking a
-// message for that by mistake costs its sender a few notes it did not
-// mind; missing one costs the relay a report.
-func saysStop(text string) bool {
-	return stopWord.MatchString(text[:min(len(text), 2000)])
 }
 
 // reportBrake is notify.Teller's Hold: it says true while most or more of
