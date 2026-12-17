@@ -76,7 +76,7 @@ func TestWarningNamesTheChangeOfPrices(t *testing.T) {
 	if days != 6 || why != ", counting the higher prices from 1 February 2027" {
 		t.Fatalf("a doubling in two days: %v %q", days, why)
 	}
-	if got := warnText("Mammut", "", pk, "low", account(10_000), days, why); !strings.Contains(got, "which lasts about 6 more days at your use this week, counting the higher prices from 1 February 2027.") {
+	if got := warnText("Mammut", "", pk, "low", account(10_000), days, why, ""); !strings.Contains(got, "which lasts about 6 more days at your use this week, counting the higher prices from 1 February 2027.") {
 		t.Fatalf("the warning: %s", got)
 	}
 	// a balance that is used up before the change: no reason to name

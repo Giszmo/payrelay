@@ -123,6 +123,10 @@ func main() {
 		offerEnds   = flag.String("sponsor-offer-ends", "", "with -sponsor-pool-life and -sponsor-pool-renews: the day, as 2027-02-01, on which that introductory offer ends. The pool share of a payment made from then on goes to the relay at its end, as with -sponsor-pool-renews=false; what was paid before keeps starting over. The pages name the day. A payment is from before the day until 12:00 UTC of it, when the day has begun everywhere")
 		evenSplit   = flag.Bool("sponsor-even-split", true, "a member that follows fewer keys than 1/-sponsor-max-draw lets each of them draw an even share of its pool instead of -sponsor-max-draw")
 		flushEvery  = flag.Duration("flush", time.Minute, "how often metered use is priced and debited")
+		unpaidKeep  = flag.Duration("unpaid-keep", 0, "how long the events stay that a key paid for whose balance is used up and that no sponsor pays for: after that, those nobody asked the relay for in the last so long are removed, and one that is asked for stays while it is. A filter asks for an event when it names ids, authors or tags. Counted from the first flush that found nobody to charge, and from the start for a ledger that never counted (0: such events are never removed)")
+		unpaidKeepS = flag.Duration("unpaid-keep-sponsored", 0, "the same for a key that never had a balance of its own and stored on a sponsor's pool (0: never removed)")
+		unpaidEvery = flag.Duration("unpaid-every", time.Hour, "how often unpaid events that are due are removed, and the \"unpaid:\" line is logged")
+		purgeFile   = flag.String("purge", "purge.txt", "hex pubkeys whose stored events are spam by the operator's word: every event such a key pays for is removed within a minute of the file's change, paid for or not, asked for or not. It does not ban the key: see -blacklist. Reloaded with the member file")
 		prices      = billing.DefaultPrices()
 		inviteEvery = flag.Duration("invite-every", 6*time.Hour, "a non-member key hears the NOTIFY pay invitation at most this often")
 		relayName   = flag.String("name", "this relay", "relay name in NIP-11, NOTIFY texts and the admin alert")
@@ -298,8 +302,9 @@ func main() {
 		}
 		listed := &gate.Listed{Inner: members, White: &gate.KeyList{Path: *whiteFile}, Black: &gate.KeyList{Path: *blackFile}}
 		members = listed
+		purge := &gate.KeyList{Path: *purgeFile}
 		reload := func() {
-			for _, l := range []*gate.KeyList{listed.White, listed.Black} {
+			for _, l := range []*gate.KeyList{listed.White, listed.Black, purge} {
 				if n, err := l.Reload(); err != nil {
 					log.Printf("%s: %v (keeping %d)", l.Path, err, n)
 				}
@@ -501,7 +506,7 @@ func main() {
 			}
 			ledger.Warn = func(pk nostr.PubKey, state string, a billing.Account) {
 				days, why := warnDays(ledger, a, time.Now(), priceDay)
-				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a, days, why))
+				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a, days, why, unpaidRule(*unpaidKeep)))
 			}
 
 			var backend pay.Backend
@@ -814,6 +819,36 @@ func main() {
 					flush()
 				}
 			}()
+			// what nobody pays for and nobody wants goes, and what the
+			// operator calls spam
+			sw := newSweeper(*unpaidKeep, *unpaidKeepS, ledger, listed, purge, px, g, db)
+			sw.Tell = func(text string) { go tellAdmin(*relayName + ": " + text) }
+			if *unpaidKeep > 0 || *unpaidKeepS > 0 {
+				log.Printf("unpaid: events of a key nobody pays for are removed after %v (%v for a key that never paid) unless somebody asked for them in that time", *unpaidKeep, *unpaidKeepS)
+			}
+			go func() {
+				var last time.Time
+				lastPurge := ""
+				for range time.Tick(min(time.Minute, max(*unpaidEvery, time.Second))) {
+					// the purge list is acted on within a minute of its
+					// change, the rest every -unpaid-every
+					sig := fmt.Sprint(sw.Purge())
+					full := time.Since(last) >= *unpaidEvery
+					if !full && sig == lastPurge {
+						continue
+					}
+					lastPurge = sig
+					if !full {
+						(&sweeper{Purge: sw.Purge, Flush: sw.Flush, Unwanted: sw.Unwanted, Remove: sw.Remove, Now: sw.Now, Tell: sw.Tell}).pass() // only the purge list
+						continue
+					}
+					last = time.Now()
+					sw.pass()
+					if *unpaidKeep > 0 || *unpaidKeepS > 0 {
+						log.Print(sw.standing(time.Now()))
+					}
+				}
+			}()
 			term := make(chan os.Signal, 1)
 			signal.Notify(term, syscall.SIGTERM, os.Interrupt)
 			go func() {
@@ -1016,6 +1051,9 @@ func main() {
 			}
 			if *freeReads >= 0 {
 				site.Site.FreeAge = cfg.ReadAge
+			}
+			if ledger != nil {
+				site.Site.UnpaidKeep, site.Site.UnpaidKeepSponsored = *unpaidKeep, *unpaidKeepS
 			}
 			// khatru adds some NIPs only while answering NIP-11, so ask it
 			site.Site.NIPs = sync.OnceValue(func() []int {

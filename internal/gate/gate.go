@@ -218,6 +218,7 @@ type Gate struct {
 type Payers interface {
 	Apply(ops []payers.Op) error // see payers.Index.Apply
 	Read(id nostr.ID, size int)  // a member was sent id, an event of size bytes
+	Asked(id nostr.ID)           // somebody asked for id and was sent it: see asksFor
 }
 
 // Meter records members' use for billing.
@@ -925,9 +926,39 @@ func (g *Gate) restrictedMsg() string {
 	return msg
 }
 
-// wrapQuery bounds what strangers cost in stored-event queries: few at a time,
-// a small limit each, and cut short when strain starts.
+// asksFor reports whether a client's filter asks for particular events: it
+// names ids, authors or tags. One that names none of them (kinds and times
+// only, or nothing at all) takes whatever the store has, as somebody does
+// who copies the relay, and what it is sent was not asked for by anybody.
+func asksFor(f nostr.Filter) bool {
+	return len(f.IDs) > 0 || len(f.Authors) > 0 || len(f.Tags) > 0
+}
+
+// wrapQuery is gateQuery, and it notes which stored events clients asked
+// for and were sent: the relay keeps those when nobody pays for them any
+// more (see payers.Index.Unwanted). Who asked does not count, member or
+// visitor. The relay's own lookups ask for nothing.
 func (g *Gate) wrapQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event]) func(context.Context, nostr.Filter) iter.Seq[nostr.Event] {
+	gated := g.gateQuery(q)
+	return func(ctx context.Context, f nostr.Filter) iter.Seq[nostr.Event] {
+		src := gated(ctx, f)
+		if g.Payers == nil || !asksFor(f) || khatru.GetConnection(ctx) == nil || khatru.IsInternalCall(ctx) {
+			return src
+		}
+		return func(yield func(nostr.Event) bool) {
+			for evt := range src {
+				g.Payers.Asked(evt.ID)
+				if !yield(evt) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// gateQuery bounds what strangers cost in stored-event queries: few at a time,
+// a small limit each, and cut short when strain starts.
+func (g *Gate) gateQuery(q func(context.Context, nostr.Filter) iter.Seq[nostr.Event]) func(context.Context, nostr.Filter) iter.Seq[nostr.Event] {
 	return func(ctx context.Context, f nostr.Filter) iter.Seq[nostr.Event] {
 		c := g.get(ctx)
 		if c == nil {

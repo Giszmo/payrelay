@@ -231,6 +231,13 @@ type Account struct {
 	// Warned is the last balance warning sent ("low" or "out"); a payment
 	// clears it, so each warning goes out once per crossing.
 	Warned string `json:"warned,omitempty"`
+	// UnpaidSince is when nobody began to pay for what the key keeps
+	// stored, unix seconds: the first flush that charged it something
+	// neither its balance nor a sponsor's pool covered in full. The first
+	// charge that is covered again clears it. A ledger that lost the field,
+	// written by a binary that does not know it, starts counting anew,
+	// which errs towards keeping the key's events.
+	UnpaidSince int64 `json:"unpaid_since,omitempty"`
 	// Invoices are the payment hashes credited lately, so a payment is
 	// never credited twice, whatever the invoice book remembers.
 	Invoices []string `json:"invoices,omitempty"`
@@ -708,6 +715,9 @@ func (l *Ledger) creditLocked(pk nostr.PubKey, a *Account, amt int64) {
 	}
 	now := l.Now()
 	a.Balance += amt - pool
+	if a.Balance > 0 {
+		a.UnpaidSince = 0 // paid for again from this moment, not from the next flush
+	}
 	switch {
 	case pool <= 0:
 	case l.PoolLife <= 0:
@@ -860,6 +870,7 @@ func (l *Ledger) Flush() []Charge {
 			a.Balance -= amt
 			a.Spent += amt
 			a.Used.Add(now, amt)
+			a.UnpaidSince = 0
 			c.Paid[pk] = amt
 			if st := l.warnStateLocked(a, now); st != "" && st != a.Warned {
 				a.Warned = st
@@ -867,6 +878,16 @@ func (l *Ledger) Flush() []Charge {
 			}
 		} else {
 			c.Unpaid = amt - l.drawLocked(pk, amt, now, c.Paid)
+			// the clock is for what the key keeps stored: of a key with
+			// nothing stored there is nothing to keep or to remove
+			if a := l.accounts[pk]; a != nil {
+				switch {
+				case c.Unpaid == 0:
+					a.UnpaidSince = 0
+				case a.UnpaidSince == 0 && a.StoredBytes > 0:
+					a.UnpaidSince = now.Unix()
+				}
+			}
 		}
 		out = append(out, c)
 	}
@@ -1116,6 +1137,46 @@ func (l *Ledger) drawLocked(pk nostr.PubKey, amt int64, now time.Time, paid map[
 	}
 	a.Drawn.Add(now, amt-left)
 	return amt - left
+}
+
+// EverPaid reports whether the key ever had a balance of its own: it paid,
+// or it was credited. A key that only ever used what others sponsored
+// did not.
+func (a Account) EverPaid() bool {
+	return a.Balance > 0 || a.Spent > 0 || a.PoolPutIn() > 0 || len(a.Invoices) > 0 || len(a.Payments) > 0
+}
+
+// Unpaid is a key that keeps events stored that nobody pays for.
+type Unpaid struct {
+	Since       time.Time // nobody paid from here on
+	Paid        bool      // the key had a balance of its own once (Account.EverPaid)
+	StoredBytes int64
+}
+
+// Unpaid lists the keys with stored events that nobody has paid for since
+// some flush: neither their balance nor a sponsor's pool. A key drops out
+// with the first flush that finds its charge covered again, and it is left
+// out here from the moment it has a balance or a sponsor has room for it,
+// which may be some flushes earlier: whoever removes events by this list
+// must never take those of a key that just paid.
+func (l *Ledger) Unpaid() map[nostr.PubKey]Unpaid {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.Now()
+	out := map[nostr.PubKey]Unpaid{}
+keys:
+	for pk, a := range l.accounts {
+		if a.UnpaidSince <= 0 || a.StoredBytes <= 0 || a.Balance > 0 {
+			continue
+		}
+		for _, sp := range l.sponsors[pk] {
+			if l.roomLocked(pk, sp, now) > 0 {
+				continue keys
+			}
+		}
+		out[pk] = Unpaid{Since: time.Unix(a.UnpaidSince, 0), Paid: a.EverPaid(), StoredBytes: a.StoredBytes}
+	}
+	return out
 }
 
 // Account returns a copy of pk's account.

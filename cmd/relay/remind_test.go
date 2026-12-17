@@ -26,7 +26,7 @@ func TestRemindTextNamesTheStepAndHowToStop(t *testing.T) {
 		"add wss://mammut.example as a relay you write to and read from.",
 		"More: https://mammut.example/member#add",
 		"at most once a week, until the relay is in your list.",
-		`Answer "stop" and these reminders stop.`,
+		`Answer "stop" to this key on Nostr and these reminders stop, or choose "Don't notify me" on https://mammut.example/member`,
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the reminder lacks %q:\n%s", want, text)

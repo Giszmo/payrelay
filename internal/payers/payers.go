@@ -5,6 +5,9 @@
 //
 // It also counts billed reads of old paid-for events: an event read often
 // enough stops costing its payer, since its readers pay for it.
+//
+// And it remembers the last day somebody asked for each such event, for the
+// relay to tell which events of a key nobody pays for are still wanted.
 package payers
 
 import (
@@ -31,6 +34,7 @@ type Index struct {
 	env   *lmdb.Env
 	dbi   lmdb.DBI // id -> payer, flags, when it was stored
 	reads lmdb.DBI // id -> day, read counts of the last Days days, size
+	asked lmdb.DBI // id -> the last day somebody asked for it
 
 	// ReadAge is how long an event must have been stored before its reads
 	// count. The gate checks created_at, which its author picks; this checks
@@ -39,6 +43,7 @@ type Index struct {
 
 	mu      sync.Mutex
 	pending map[nostr.ID]pending
+	wanted  map[nostr.ID]struct{} // asked for since the last flush
 }
 
 type pending struct{ n, size int }
@@ -51,17 +56,22 @@ func Open(path string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	env.SetMaxDBs(2)
+	env.SetMaxDBs(3)
 	env.SetMapSize(1 << 34) // 16 GB of address space; ~80 bytes per event
 	if err := env.Open(path, lmdb.NoTLS, 0o644); err != nil {
 		return nil, err
 	}
-	ix := &Index{env: env, pending: map[nostr.ID]pending{}}
+	ix := &Index{env: env, pending: map[nostr.ID]pending{}, wanted: map[nostr.ID]struct{}{}}
 	err = env.Update(func(txn *lmdb.Txn) error {
 		if ix.dbi, err = txn.OpenDBI("payers", lmdb.Create); err != nil {
 			return err
 		}
-		ix.reads, err = txn.OpenDBI("reads", lmdb.Create)
+		if ix.reads, err = txn.OpenDBI("reads", lmdb.Create); err != nil {
+			return err
+		}
+		// a database of its own, so that a relay from before it was there
+		// reads the other two as it always did
+		ix.asked, err = txn.OpenDBI("asked", lmdb.Create)
 		return err
 	})
 	if err != nil {
@@ -168,6 +178,9 @@ func (ix *Index) Take(id nostr.ID) (pk nostr.PubKey, billed bool) {
 
 func (ix *Index) take(txn *lmdb.Txn, id nostr.ID) (pk nostr.PubKey, billed bool, err error) {
 	if err := txn.Del(ix.reads, id[:], nil); err != nil && !lmdb.IsNotFound(err) {
+		return pk, false, err
+	}
+	if err := txn.Del(ix.asked, id[:], nil); err != nil && !lmdb.IsNotFound(err) {
 		return pk, false, err
 	}
 	v, err := txn.Get(ix.dbi, id[:])
@@ -287,14 +300,27 @@ func (c counts) sum() int {
 // less than ReadAge ago.
 func (ix *Index) Flush(now time.Time) error {
 	ix.mu.Lock()
-	p := ix.pending
-	ix.pending = map[nostr.ID]pending{}
+	p, w := ix.pending, ix.wanted
+	ix.pending, ix.wanted = map[nostr.ID]pending{}, map[nostr.ID]struct{}{}
 	ix.mu.Unlock()
-	if len(p) == 0 {
+	if len(p) == 0 && len(w) == 0 {
 		return nil
 	}
 	today := day(now)
 	return ix.env.Update(func(txn *lmdb.Txn) error {
+		for id := range w {
+			// only what somebody pays for is ever looked at, and an event
+			// asked for a hundred times a day is written once that day
+			if _, err := txn.Get(ix.dbi, id[:]); err != nil {
+				continue
+			}
+			if v, err := txn.Get(ix.asked, id[:]); err == nil && decodeDay(v) >= today {
+				continue
+			}
+			if err := txn.Put(ix.asked, id[:], encodeDay(today), 0); err != nil {
+				return err
+			}
+		}
 		for id, r := range p {
 			v, err := txn.Get(ix.dbi, id[:])
 			if err != nil {
@@ -378,4 +404,98 @@ func (ix *Index) Roll(now time.Time, threshold int) (changes []Change, free int,
 		changes, free = nil, 0
 	}
 	return changes, free, err
+}
+
+// Asked notes that somebody asked for id and was sent it. It only adds to a
+// buffer, like Read; Flush writes it. Past maxPending events between two
+// flushes the rest is dropped: such an event may go a flush earlier than it
+// should, and only if nobody asks for it again.
+func (ix *Index) Asked(id nostr.ID) {
+	ix.mu.Lock()
+	if _, ok := ix.wanted[id]; ok || len(ix.wanted) < maxPending {
+		ix.wanted[id] = struct{}{}
+	}
+	ix.mu.Unlock()
+}
+
+func encodeDay(d int64) []byte {
+	v := make([]byte, 4)
+	binary.BigEndian.PutUint32(v, uint32(d))
+	return v
+}
+
+func decodeDay(v []byte) int64 {
+	if len(v) != 4 {
+		return 0
+	}
+	return int64(binary.BigEndian.Uint32(v))
+}
+
+// LastAsked is the start of the last day somebody asked for id, if anybody
+// did since the relay began to note it.
+func (ix *Index) LastAsked(id nostr.ID) (at time.Time, ok bool) {
+	ix.env.View(func(txn *lmdb.Txn) error {
+		if v, err := txn.Get(ix.asked, id[:]); err == nil {
+			if d := decodeDay(v); d > 0 {
+				at, ok = time.Unix(d*86400, 0), true
+			}
+		}
+		return nil
+	})
+	return at, ok
+}
+
+// Due is an event that may go, and the key that pays for it.
+type Due struct {
+	ID    nostr.ID
+	Payer nostr.PubKey
+}
+
+// Unwanted lists events that the keys in since pay for and that nobody
+// wanted since the moment given for their payer: stored before it, and not
+// asked for on its day or later. The zero time for a payer lists all it
+// pays for. It stops at limit events (0: no limit) and says whether there
+// were more. Call Flush first, so that what was asked for a moment ago
+// counts. It holds a read transaction throughout.
+func (ix *Index) Unwanted(since map[nostr.PubKey]time.Time, limit int) (list []Due, more bool, err error) {
+	if len(since) == 0 {
+		return nil, false, nil
+	}
+	err = ix.env.View(func(txn *lmdb.Txn) error {
+		cur, err := txn.OpenCursor(ix.dbi)
+		if err != nil {
+			return err
+		}
+		defer cur.Close()
+		for k, v, err := cur.Get(nil, nil, lmdb.First); err == nil; k, v, err = cur.Get(nil, nil, lmdb.Next) {
+			p, ok := decodePayer(v)
+			if !ok || len(k) != 32 {
+				continue
+			}
+			from, ok := since[p.pk]
+			if !ok {
+				continue
+			}
+			if !from.IsZero() {
+				// stored without a time is from before reads were counted:
+				// old enough for any moment the relay could ask about
+				if p.stored >= from.Unix() {
+					continue
+				}
+				if a, err := txn.Get(ix.asked, k); err == nil && decodeDay(a) >= day(from) {
+					continue
+				}
+			}
+			if limit > 0 && len(list) == limit {
+				more = true
+				return nil
+			}
+			list = append(list, Due{ID: nostr.ID(k), Payer: p.pk})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return list, more, nil
 }

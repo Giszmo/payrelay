@@ -68,8 +68,14 @@ type Site struct {
 	// The stranger reply lane. LaneChars 0: strangers are read-only.
 	LaneChars int
 	LaneKeep  time.Duration
-	FreeAge   time.Duration // events older than this can become free for their payer; 0: never
-	NIPs      func() []int  // what NIP-11 lists
+	// UnpaidKeep is how long the events stay that a key paid for whose
+	// balance is used up and that no sponsor pays for; after that, those
+	// nobody asked for in that time are removed. UnpaidKeepSponsored is the
+	// same for a key that never paid and stored on a sponsor's pool. 0:
+	// such events are not removed by a rule.
+	UnpaidKeep, UnpaidKeepSponsored time.Duration
+	FreeAge                         time.Duration // events older than this can become free for their payer; 0: never
+	NIPs                            func() []int  // what NIP-11 lists
 	// PublicReads: members can let anyone read kinds of their events at
 	// their cost. PublicShare is the share of a member's daily budget one
 	// address may use.
@@ -100,7 +106,7 @@ type Site struct {
 }
 
 // TermsDate is when terms.html last changed.
-const TermsDate = "9 December 2026"
+const TermsDate = "17 December 2026"
 
 // nextPrices is an announced change of all prices that is still ahead: the
 // prices from then on. From is the moment in unix seconds, Day the day as
@@ -506,7 +512,11 @@ type view struct {
 	// reads as a mistake.
 	LastsWhy string
 	LaneFor  string // how long a stranger's reply is kept
-	PoolFor  string // how long the pool share of a top-up can be drawn on; "": without end
+	// UnpaidFor is how long the events of a member whose balance ran out
+	// stay before those nobody asks for are removed, and UnpaidForSponsored
+	// the same for a key that only ever was sponsored; "": no such rule.
+	UnpaidFor, UnpaidForSponsored string
+	PoolFor                       string // how long the pool share of a top-up can be drawn on; "": without end
 	// OfferEnds is the day the introductory offer ends, while it runs and
 	// has an end; OfferEnded the same day once the offer is over.
 	OfferEnds, OfferEnded string
@@ -575,6 +585,12 @@ func (s *Server) view(r *http.Request) view {
 		v.Image = v.Icon
 	}
 	v.Own1 = 1 - v.Sheet.Share
+	if d := s.Site.UnpaidKeep; d > 0 {
+		v.UnpaidFor = Span(d)
+	}
+	if d := s.Site.UnpaidKeepSponsored; d > 0 && v.Sheet.Share > 0 {
+		v.UnpaidForSponsored = Span(d)
+	}
 	if v.Sheet.PoolLife > 0 {
 		v.PoolFor = Span(v.Sheet.PoolLife)
 	}
@@ -664,6 +680,10 @@ func (v view) faq() []qa {
 	} else {
 		left += " until you top up"
 	}
+	unpaid := ""
+	if v.UnpaidFor != "" {
+		unpaid = " What you stored stays for " + v.UnpaidFor + " after that. Then the relay removes the events that nobody asked it for in that time, and keeps removing those nobody asks for. A top-up before then keeps them all."
+	}
 	// what a member gets, not what the relay gains: the reader asks why they
 	// should pay
 	why := "A free relay pays for its storage and traffic out of someone's pocket. Here you pay for your own use, without a fixed fee"
@@ -682,7 +702,7 @@ func (v view) faq() []qa {
 		{"Why pay for a Nostr relay?", why},
 		{"Is it a subscription?", "No. You prepay a balance over Lightning, and what you use is charged to it as you go. Top up whenever you like, with " + amount + "."},
 		{"Does my balance expire?", "No. It stays until you have used it up. There is no fixed fee and no time limit: only use takes anything off the balance. Storing is use, so the events you keep here cost a little every month."},
-		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + ". If you picked a notification on the member page, the relay messages you when your balance is running low and again when it is empty."},
+		{"What happens when my balance runs out?", "The next time you connect you are a visitor again: " + left + ". If you picked a notification on the member page, the relay messages you when your balance is running low and again when it is empty." + unpaid},
 		{"Can I pay for someone else?", "Yes. The member page takes any npub, so you can top up a friend as easily as yourself. The payment is the friend's then, split like any other."},
 		{"I pay in sats. Why is my balance in dollars?", "The server is paid for in dollars, so prices are set in dollars and do not move with the Bitcoin price. A Lightning payment is in sats: the invoice asks for the sats your dollar amount costs at that moment, and the dollars go on your balance when it is paid. From then on the Bitcoin price does not change what your balance buys."},
 	}

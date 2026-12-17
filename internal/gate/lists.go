@@ -2,8 +2,10 @@ package gate
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -55,6 +57,23 @@ func (l *KeyList) Reload() (int, error) {
 	}
 	l.set.Store(&s)
 	return len(s), nil
+}
+
+// Keys are the keys of the set, in the order of their hex.
+func (l *KeyList) Keys() []nostr.PubKey {
+	if l == nil {
+		return nil
+	}
+	s := l.set.Load()
+	if s == nil {
+		return nil
+	}
+	keys := make([]nostr.PubKey, 0, len(*s))
+	for pk := range *s {
+		keys = append(keys, pk)
+	}
+	slices.SortFunc(keys, func(a, b nostr.PubKey) int { return bytes.Compare(a[:], b[:]) })
+	return keys
 }
 
 func (l *KeyList) Len() int {

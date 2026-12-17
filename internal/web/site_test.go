@@ -950,3 +950,38 @@ func TestPagesOfferTheOwnListOnlyWhereItIsKept(t *testing.T) {
 		}
 	}
 }
+
+// The pages say what happens to events nobody pays for only when the relay
+// removes them, and with the times it is set to.
+func TestPagesSayWhenUnpaidEventsGo(t *testing.T) {
+	srv, l, _, s := newSite(t)
+	l.Share = 0.5
+	_, terms := get(t, srv.URL+"/terms")
+	_, home := get(t, srv.URL+"/")
+	for _, body := range []string{terms, home} {
+		for _, not := range []string{"Events nobody pays for do not stay for good", "What you stored stays for"} {
+			if strings.Contains(body, not) {
+				t.Errorf("with the rule off a page says %q", not)
+			}
+		}
+	}
+	s.Site.UnpaidKeep, s.Site.UnpaidKeepSponsored = 30*24*time.Hour, 7*24*time.Hour
+	_, terms = get(t, srv.URL+"/terms")
+	for _, want := range []string{
+		`<p>Events nobody pays for do not stay for good. When a key's balance is used up and no sponsor pool pays for it, what it stored here stays for 30 days. After that we remove the events that nobody asked the relay for in that time, and go on removing those that nobody asks for. A top-up before then keeps them all. For a key that never had a balance of its own and stored on a sponsor pool, that time is 7 days, counted from when the pools stopped paying for it. An event counts as asked for when somebody requests it by its id, its author or a tag, not when somebody copies whatever the relay holds. What we take for spam we remove at once, whoever paid for it.</p>`,
+	} {
+		if !strings.Contains(terms, want) {
+			t.Errorf("terms lack %q", want)
+		}
+	}
+	_, home = get(t, srv.URL+"/")
+	if want := `What you stored stays for 30 days after that. Then the relay removes the events that nobody asked it for in that time, and keeps removing those nobody asks for. A top-up before then keeps them all.`; !strings.Contains(home, want) {
+		t.Errorf("the question on an empty balance lacks %q", want)
+	}
+	// without sponsoring nobody is told about sponsored keys
+	l.Share = 0
+	_, terms = get(t, srv.URL+"/terms")
+	if strings.Contains(terms, "sponsor pool") || !strings.Contains(terms, "When a key's balance is used up, what it stored here stays for 30 days.") {
+		t.Errorf("terms without sponsoring: wrong unpaid paragraph")
+	}
+}

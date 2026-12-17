@@ -247,6 +247,30 @@ Without `-every` the job runs once and downloads every list.
   part's `left_msat` back into `pool_msat` first. Either way such a binary
   needs the ledger in millisats: `todollars -back` (above) comes first.
 
+- **Events nobody pays for** (`-unpaid-keep`, `-unpaid-keep-sponsored`; off
+  unless set). A key's time starts with the first flush that finds neither
+  its balance nor a sponsor's pool to charge for what it keeps stored
+  (`unpaid_since` in the ledger), and for a ledger from before this version
+  with the first flush of a relay that knows the flags, set or not: set them
+  later and what was unpaid for that long by then goes at the next pass. A
+  key taken off the whitelist gets no new time either, the ledger counted
+  while it was listed. When the time is up, every
+  `-unpaid-every` the relay removes those of its events that nobody asked
+  for in the last so long, and keeps the ones somebody does ask for. A
+  filter asks for an event when it names ids, authors or tags; one with
+  kinds and times only takes what the store has and asks for nothing. The
+  `unpaid:` log line names the keys with the most unpaid storage and the day
+  their removal starts. Put a key's hex into `purge.txt` (`-purge`) and send
+  SIGHUP to remove everything it pays for within a minute, paid or not; that
+  does not ban the key (`blacklist.txt` does).
+  Deletion requests (kind 5) are never removed for being unpaid, nor are
+  events whose author has a balance of its own.
+  Going back to a binary from before this is safe for the data: it ignores
+  `unpaid_since`, the third database in `payers/` and `reminded.json`,
+  removes nothing, and the times start anew when a newer binary runs again.
+  Take `-unpaid-*`, `-purge`, `-remind-list-*` and `-reminded` out of its
+  command line first: it does not start with flags it does not know.
+
 State lives in the working directory (paths are flags):
 
 | file | written by | |
@@ -254,7 +278,9 @@ State lives in the working directory (paths are flags):
 | `data/` | relay | LMDB event store |
 | `ledger.json` | relay | balances, sponsor pools, payments, spend, stored bytes per key. Saved every flush and on SIGTERM. **Back it up: it is the money.** |
 | `invoices.json` | relay | open and recently paid invoices, one JSON line per change, compacted on start. The ledger also records each credited payment hash and is saved before an invoice counts as credited, so a crash never loses or doubles a payment |
-| `payers/` | relay | LMDB: which key pays for each stored event, so the same key stops paying when it goes, and members' reads of old events over the last 7 days |
+| `payers/` | relay | LMDB: which key pays for each stored event, so the same key stops paying when it goes, members' reads of old events over the last 7 days, and the last day somebody asked for each event |
+| `purge.txt` | operator | hex keys whose stored events are spam by the operator's word: see above |
+| `reminded.json` | relay | with `-remind-list-every` (a week by default): when each paying member whose relay list lacks the relay was last reminded to add it, and who asked for no more reminders. The relay does not start without this file being readable and writable |
 | `notify.json` | relay | how each member wants to be told (contains email addresses) |
 | `capacity.json` | relay | closed-signups state |
 | `btc-price.json` | relay | the last BTC price the feed gave and when (`-price-file`). Safe to delete: the relay then waits for the feed |

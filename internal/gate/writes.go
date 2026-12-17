@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -227,4 +228,41 @@ func (g *Gate) settle(batch []*write) {
 func (g *Gate) WriteLine() (waiting, keys int, peak time.Duration) {
 	waiting, keys = g.writes.Waiting()
 	return waiting, keys, g.writes.Peak()
+}
+
+// Remove takes the events ids out of the store, as the relay's own doing,
+// and returns how many were there and what they weighed. Whoever paid for
+// one stops paying, like for any event that goes. An event somebody stores
+// again later is taken like a new one.
+func (g *Gate) Remove(ids []nostr.ID) (removed int, bytes int64) {
+	if g.Store == nil {
+		return 0, 0
+	}
+	// several at a time, so that they share the store's batches; in the
+	// relay's own turn, so that no member's write waits for more than one
+	const atOnce = 32
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	slots := make(chan struct{}, atOnce)
+	for _, id := range ids {
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			w := &write{op: opDelete, id: id}
+			g.writes.Do(ownTurn, w, 0)
+			if w.err != nil {
+				log.Printf("remove %s: %v", id.Hex(), w.err)
+				return
+			}
+			mu.Lock()
+			for _, e := range w.removed {
+				removed++
+				bytes += int64(EventSize(e))
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return removed, bytes
 }
