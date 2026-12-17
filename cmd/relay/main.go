@@ -189,6 +189,10 @@ func main() {
 	tellMaxReports := flag.Int("tell-sponsored-max-reports", 5, "pause the notes to sponsored keys while this many of the keys the relay wrote to have reported its key (kind 1984) or put it on their public mute list within 30 days, as -watch-every sees it, and tell the admin (0: never pause)")
 	tellReminders := flag.Int("tell-sponsored-reminders", 3, "how many reminders in a row a sponsored key gets at most; a new sponsor or a sponsor's top-up starts the count again")
 	toldPath := flag.String("told", "told.json", "which sponsored key was told of which sponsor, and when")
+	remindEvery := flag.Duration("remind-list-every", 7*24*time.Hour, "remind a member that has a balance and whose relay list does not name the relay to add it, the way it chose to be notified and as a NIP-17 DM from the relay's key when it never chose: once in this time per key at most, the first time this long after its last payment; never a member that answered \"stop\", reported or muted the relay's key or chose not to be notified; needs -relay-url and -list-relays (0: nobody is reminded)")
+	remindPerPass := flag.Int("remind-list-per-pass", 5, "how many members are reminded for -remind-list-every in one pass at most")
+	remindPass := flag.Duration("remind-list-pass", time.Hour, "how often a pass is made for -remind-list-every: the members that are due are looked up, at most four times as many as -remind-list-per-pass; the first pass comes two minutes after the start, or this long after it if that is less")
+	remindedPath := flag.String("reminded", "reminded.json", "which member was reminded for -remind-list-every, and when")
 	watchEvery := flag.Duration("watch-every", 15*time.Minute, "how often -watch-relays and this relay's own store are asked for what is sent to the relay's key: private messages, public replies, reports (kind 1984) and public mute lists that name it; what is new is logged (\"watch:\") and sent to the admin; needs -relay-key (0: nobody looks)")
 	watchRelays := flag.String("watch-relays", "wss://nos.lol,wss://relay.primal.net,wss://offchain.pub,wss://relay.ditto.pub", "public relays asked for -watch-every: those the relay's key names as its inbox (kind 10050) and where people answer in public")
 	watchState := flag.String("watch-state", "watch.json", "what -watch-every handled already and its counts, so that nothing is reported twice")
@@ -592,6 +596,27 @@ func main() {
 					}
 					g.Sponsored = teller.SignedIn
 				}
+				// reminder writes to paying members whose relay list lacks
+				// the relay; nil when that is off
+				var reminder *notify.Reminder
+				if finder != nil && *remindEvery > 0 {
+					var hold func() bool
+					if teller != nil {
+						hold = teller.Hold // too many reports pause these too
+					}
+					var err error
+					reminder, err = newReminder(*remindedPath, *remindEvery, *remindPerPass,
+						&listReminder{Relay: *relayName, Address: finder.Relay, JoinURL: cfg.JoinURL, Every: *remindEvery, Find: finder.Find, Greet: nt.Greet},
+						&notify.Reminder{Members: ledger.FundedKeys, Looks: 4 * *remindPerPass}, watcher,
+						func(pk nostr.PubKey) bool { return nt.Refuses(pk) || listed.Banned(pk) }, hold)
+					if err != nil {
+						log.Fatalf("-reminded: %v", err)
+					}
+					// the first pass a while after the start, when the
+					// lookup relays have been seen to answer
+					pass := max(*remindPass, time.Second)
+					go reminder.Run(context.Background(), min(2*time.Minute, pass), pass)
+				}
 				var firstPayments, greeted atomic.Int64
 				book.Paid = func(pk nostr.PubKey, sats, value int64) {
 					g.Readmit() // the payer's client may be connected and refused: let it in now
@@ -679,6 +704,9 @@ func main() {
 						st.Paid[0].Load(), st.PaidSats[0].Load(), st.Paid[1].Load(), st.PaidSats[1].Load(), firstPayments.Load(), greeted.Load())
 					if teller != nil {
 						line += fmt.Sprintf(", notes to sponsored keys=%d (reminders %d), keys that stopped them=%d", teller.Told(), teller.Reminded(), teller.Stopped())
+					}
+					if reminder != nil {
+						line += fmt.Sprintf(", list reminders sent=%d, keys that stopped them=%d", reminder.Sent(), reminder.Stopped())
 					}
 					if watcher != nil {
 						line += "; sent to the relay's key: " + watcher.Line()

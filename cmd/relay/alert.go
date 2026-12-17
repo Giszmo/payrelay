@@ -366,3 +366,40 @@ func (s *sponsorNote) send(n notify.Note, commit func() error) notify.Outcome {
 	log.Printf("tell %s: %s %d sponsors, taken by %d relays, %d more did not answer", pk.Hex(), kind, len(about), took, unsure)
 	return notify.Sent
 }
+
+// onceIn says how often something happens at most that happens once in d:
+// the time as it is set, never a longer one than holds.
+func onceIn(d time.Duration) string {
+	switch {
+	case d == 7*24*time.Hour:
+		return "once a week"
+	case d == 30*24*time.Hour:
+		return "once a month"
+	case d > 0 && d%(24*time.Hour) == 0:
+		return fmt.Sprintf("once in %d days", d/(24*time.Hour))
+	case d > 0 && d%time.Hour == 0:
+		return fmt.Sprintf("once in %d hours", d/time.Hour)
+	}
+	return "once in " + d.String()
+}
+
+// remindText reminds a paying member whose relay list does not name the
+// relay of the step that is left: address is the relay as it goes into a
+// list, joinURL the member page, every the least time between two
+// reminders; stop says whether an answer "stop" is read.
+func remindText(relay, address, joinURL string, every time.Duration, stop bool) (subject, text string) {
+	addr := strings.TrimSuffix(address, "/")
+	text = fmt.Sprintf("Your relay list does not name %s yet. Until it does, your client does not publish your notes here and other clients do not look for them here, so your top-up does little.", relay)
+	text += "\n\nTo use it, open the relay settings of your client and add " + addr + " as a relay you write to and read from."
+	if joinURL != "" {
+		text += "\nMore: " + joinURL + "#add"
+	}
+	text += fmt.Sprintf("\n\n%s reminds you of this at most %s, until the relay is in your list.", relay, onceIn(every))
+	switch {
+	case stop:
+		text += " Answer \"stop\" and these reminders stop."
+	case joinURL != "":
+		text += " To end the reminders, choose \"Don't notify me\" on " + joinURL
+	}
+	return relay + ": one step is left", text
+}
