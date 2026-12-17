@@ -118,7 +118,8 @@ type told struct {
 	// Quiet is a time before which the key gets no message: what an
 	// earlier text promised it.
 	Quiet int64 `json:"quiet,omitempty"`
-	// Stop: the key asked for no more messages, or reported the relay.
+	// Stop: the notes to the key are ended: it answered one in private, or
+	// reported or muted the relay's key.
 	Stop bool `json:"stop,omitempty"`
 }
 

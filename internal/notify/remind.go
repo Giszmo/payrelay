@@ -21,7 +21,7 @@ import (
 // that the one step is still open: a client only uses a relay that is in
 // the list, so until then the payment does little. A member hears of it
 // when it pays (the greeting); this comes back to it once in Every for as
-// long as the list lacks the relay, and never once the member said stop.
+// long as the list lacks the relay, and never once its reminders are ended.
 // When each key was written to is kept in Path, so a restart does not
 // write to anybody again.
 type Reminder struct {
@@ -66,7 +66,8 @@ type reminded struct {
 	// At is when it was last reminded, N how often it was in all.
 	At int64 `json:"at,omitempty"`
 	N  int   `json:"n,omitempty"`
-	// Stop: the key asked for no more reminders, or reported the relay.
+	// Stop: the reminders to the key are ended: it answered one in private,
+	// or reported or muted the relay's key.
 	Stop bool `json:"stop,omitempty"`
 }
 

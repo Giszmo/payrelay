@@ -45,14 +45,17 @@ const (
 //
 // Path is only ever added to, one JSON object a line. The operator says
 // that answers are dealt with in Path + ".done", a line "<hex key or npub>
-// <unix time>" each: the answers of that key up to that time are done.
+// <unix time>" each: the answers of that key up to that time ("at" of the
+// newest one that was read) are done.
 // Both files are read whenever they are asked, and the relay never writes
 // the second, so it can be added to while the relay runs.
 type answerLog struct {
 	Path string
 	Now  func() time.Time
 	// Name, when set, looks up what a key calls itself ("": nothing).
-	Name func(ctx context.Context, pk nostr.PubKey) string
+	// NameWait is how long an answer waits for it (0: answerName).
+	Name     func(ctx context.Context, pk nostr.PubKey) string
+	NameWait time.Duration
 
 	mu sync.Mutex
 }
@@ -73,16 +76,18 @@ func (a *answerLog) now() time.Time {
 	return time.Now()
 }
 
-// all reads the file: what is in it, and how large it is. A line that
-// cannot be read is left out. No file is no answers.
-func (a *answerLog) all() (list []answer, size int64, err error) {
+// all reads the file: what is in it, how large it is, and whether its last
+// line lacks its end (cut is then true: what is added must start a line of
+// its own). A line that cannot be read is left out. No file is no answers.
+func (a *answerLog) all() (list []answer, size int64, cut bool, err error) {
 	b, err := os.ReadFile(a.Path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, 0, nil
+		return nil, 0, false, nil
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
+	cut = len(b) > 0 && b[len(b)-1] != '\n'
 	sc := bufio.NewScanner(bytes.NewReader(b))
 	sc.Buffer(nil, 1<<20)
 	for sc.Scan() {
@@ -91,7 +96,7 @@ func (a *answerLog) all() (list []answer, size int64, err error) {
 			list = append(list, one)
 		}
 	}
-	return list, int64(len(b)), nil
+	return list, int64(len(b)), cut, nil
 }
 
 // done reads the operator's file: up to when the answers of each key (hex)
@@ -135,14 +140,14 @@ func (a *answerLog) done() map[string]int64 {
 func (a *answerLog) Open() ([]answer, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	open, _, err := a.open()
+	open, _, _, err := a.open()
 	return open, err
 }
 
-func (a *answerLog) open() (open []answer, size int64, err error) {
-	list, size, err := a.all()
+func (a *answerLog) open() (open []answer, size int64, cut bool, err error) {
+	list, size, cut, err := a.all()
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	done := a.done()
 	for _, one := range list {
@@ -150,7 +155,7 @@ func (a *answerLog) open() (open []answer, size int64, err error) {
 			open = append(open, one)
 		}
 	}
-	return open, size, nil
+	return open, size, cut, nil
 }
 
 // Add keeps what from answered. It is not kept when answersOfOne of its
@@ -159,7 +164,7 @@ func (a *answerLog) open() (open []answer, size int64, err error) {
 func (a *answerLog) Add(from nostr.PubKey, text string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	open, size, err := a.open()
+	open, size, cut, err := a.open()
 	if err != nil {
 		log.Printf("answers: %s answered, and that could not be kept: %v", from.Hex(), err)
 		return
@@ -180,15 +185,31 @@ func (a *answerLog) Add(from nostr.PubKey, text string) {
 	}
 	one := answer{At: a.now().Unix(), From: hex, Npub: nip19.EncodeNpub(from), Text: text}
 	if a.Name != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), answerName)
-		one.Name = answerClean(a.Name(ctx, from), 60)
+		// the lookup is not trusted to stop when its time is over (see
+		// pay.Book's label): the other answers of the pass wait for this
+		wait := a.NameWait
+		if wait <= 0 {
+			wait = answerName
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		name := make(chan string, 1)
+		go func() { name <- a.Name(ctx, from) }()
+		select {
+		case n := <-name:
+			one.Name = answerClean(n, 60)
+		case <-ctx.Done():
+		}
 		cancel()
 	}
 	line, err := json.Marshal(one)
 	if err == nil {
+		line = append(line, '\n')
+		if cut {
+			line = append([]byte{'\n'}, line...)
+		}
 		var f *os.File
 		if f, err = os.OpenFile(a.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-			_, err = f.Write(append(line, '\n'))
+			_, err = f.Write(line)
 			if err == nil {
 				err = f.Sync()
 			}

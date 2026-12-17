@@ -170,3 +170,29 @@ func TestKeepAnswers(t *testing.T) {
 		t.Fatal("a watcher that knows nobody the relay wrote to got hooks")
 	}
 }
+
+func TestAnAnswerAfterACutLineAndASlowName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "answers.jsonl")
+	a, b := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	kept := &answerLog{Path: path}
+	kept.Add(a, "first")
+	// somebody edited the file and left the last line without its end
+	raw, _ := os.ReadFile(path)
+	if err := os.WriteFile(path, raw[:len(raw)-1], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// and the lookup of the name does not come back when its time is over
+	release := make(chan struct{})
+	defer close(release)
+	kept.Name = func(context.Context, nostr.PubKey) string { <-release; return "late" }
+	kept.NameWait = 50 * time.Millisecond
+	start := time.Now()
+	kept.Add(b, "second")
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the answer waited %s for its name, want 50 ms", took)
+	}
+	open, err := kept.Open()
+	if err != nil || len(open) != 2 || open[0].Text != "first" || open[1].Text != "second" || open[1].Name != "" {
+		t.Fatalf("open: %+v, %v", open, err)
+	}
+}
