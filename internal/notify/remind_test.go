@@ -206,9 +206,12 @@ func TestStopEndsTheReminders(t *testing.T) {
 		t.Error("a second stop counts as new")
 	}
 	e.now = e.now.Add(5 * week)
-	e.sent = nil
+	e.sent, e.looks = nil, nil
 	if n := e.r.Pass(); n != 1 || e.sent[0] != other {
 		t.Fatalf("after its stop: %d reminders, to %v", n, e.sent)
+	}
+	if slices.Contains(e.looks, pk) {
+		t.Error("the relay list of a key that said stop is still looked up")
 	}
 	if e.r.Stopped() != 1 || !e.file()[pk.Hex()].Stop {
 		t.Errorf("Stopped() = %d, file %+v", e.r.Stopped(), e.file()[pk.Hex()])
