@@ -221,3 +221,93 @@ func TestApplyKeepsTheOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A payer lets go of its own events only, once, and is relieved only of
+// those it was billed for. What it let go of is listed as such, bills
+// nobody when it goes, and goes once nobody asked for it since it was let go.
+func TestDrop(t *testing.T) {
+	ix, err := Open(filepath.Join(t.TempDir(), "payers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	now := time.Unix(1_800_000_000, 0)
+	pk, other := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	var billed, free, theirs, asked nostr.ID
+	billed[0], free[0], theirs[0], asked[0] = 1, 2, 3, 4
+	ix.setAt(billed, pk, now.Add(-60*24*time.Hour))
+	ix.setAt(free, pk, now.Add(-60*24*time.Hour))
+	ix.setAt(theirs, other, now.Add(-60*24*time.Hour))
+	ix.setAt(asked, pk, now.Add(-60*24*time.Hour))
+	for range 5 {
+		ix.Read(free, 100)
+	}
+	ix.Flush(now)
+	if ch, _, _ := ix.Roll(now, 5); len(ch) != 1 {
+		t.Fatalf("setup: %v", ch)
+	}
+
+	got, wasBilled, err := ix.Drop(pk, []nostr.ID{billed, free, theirs, asked}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || !wasBilled[billed] || wasBilled[free] || !wasBilled[asked] {
+		t.Fatalf("dropped %v, billed %v", got, wasBilled)
+	}
+	if again, _, _ := ix.Drop(pk, []nostr.ID{billed}, now); len(again) != 0 {
+		t.Fatalf("dropped twice: %v", again)
+	}
+	list, _, _ := ix.Of(pk, 0)
+	if len(list) != 3 {
+		t.Fatalf("listed %v", list)
+	}
+	for _, e := range list {
+		if !e.Dropped || e.Free || !e.Stored.Equal(now) {
+			t.Fatalf("entry %+v", e)
+		}
+	}
+	// a read of a dropped event neither counts nor makes it billed again
+	for range 9 {
+		ix.Read(free, 100)
+	}
+	ix.Flush(now)
+	if ch, _, _ := ix.Roll(now, 5); len(ch) != 0 {
+		t.Fatalf("a dropped event changed: %v", ch)
+	}
+	// not due for an unpaid payer: it is not the payer's any more
+	if l, _, _ := ix.Unwanted(map[nostr.PubKey]time.Time{pk: now.Add(time.Hour)}, 0); len(l) != 0 {
+		t.Fatalf("dropped listed as unwanted: %v", l)
+	}
+	// but it is when the payer is purged: everything it brought here goes
+	if l, _, _ := ix.Unwanted(map[nostr.PubKey]time.Time{pk: {}}, 0); len(l) != 3 {
+		t.Fatalf("purge lists %d of 3 dropped events", len(l))
+	}
+	later := now.Add(31 * 24 * time.Hour)
+	ix.Asked(asked)
+	ix.Flush(later.Add(-24 * time.Hour))
+	due, _, _ := ix.Dropped(later.Add(-30*24*time.Hour), 0)
+	if len(due) != 2 || due[0].Payer != pk {
+		t.Fatalf("due %v", due)
+	}
+	for _, d := range due {
+		if d.ID == asked {
+			t.Fatal("an event asked for is due")
+		}
+	}
+	if l, _, _ := ix.Dropped(now, 0); len(l) != 0 {
+		t.Fatalf("due at once: %v", l)
+	}
+	// it goes, and relieves nobody
+	if _, b := ix.Take(billed); b {
+		t.Fatal("a dropped event billed when it went")
+	}
+	var books int
+	ix.Each(func(_ nostr.ID, _ nostr.PubKey, free bool) {
+		if !free {
+			books++
+		}
+	})
+	if books != 1 { // theirs
+		t.Fatalf("%d billed in the books", books)
+	}
+}

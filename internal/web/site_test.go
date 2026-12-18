@@ -984,6 +984,13 @@ func TestPagesSayWhenUnpaidEventsGo(t *testing.T) {
 	if want := `<p>Events nobody pays for do not stay for good. When nobody pays for what a key stored here any more, neither a balance of its own nor a sponsor pool, it stays for 30 days. After that we remove the events that nobody asked the relay for in that time, and go on removing those that nobody asks for. A top-up before then keeps them all. An event counts as asked for when somebody requests it by its id, its author or a tag, not when somebody copies whatever the relay holds.</p>`; !strings.Contains(terms, want) {
 		t.Errorf("terms with one time for every key lack %q", want)
 	}
+	// with the member page's list, the terms say what stopping to pay for an event means
+	s.Stored = &fakeStored{}
+	_, terms = get(t, srv.URL+"/terms")
+	if want := `A top-up before then keeps them all. On the member page a key can also stop paying for single events; those stay as long as somebody asks for them, and go once nobody did for 30 days. An event counts`; !strings.Contains(terms, want) {
+		t.Errorf("terms with the list lack %q", want)
+	}
+	s.Stored = nil
 	for _, not := range []string{"that time is", "never had a balance", "7 days", "spam we remove"} {
 		if strings.Contains(terms, not) {
 			t.Errorf("terms with one time for every key say %q", not)

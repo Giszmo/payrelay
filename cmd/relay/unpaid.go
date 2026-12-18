@@ -28,6 +28,10 @@ import (
 // for as long as somebody does. A key that is paid for again before its
 // time is up loses nothing, and its time starts anew when it next runs out.
 //
+// Events a payer let go of on the member page (payers.Index.Drop) are
+// nobody's from that moment. They stay for Keep as well, and go once nobody
+// asked for them in that time.
+//
 // The keys in Purge are another matter: every event such a key pays for is
 // removed at the next pass, asked for or not, paid or not. That is the
 // operator's word that what the key stored is spam.
@@ -40,6 +44,12 @@ type sweeper struct {
 	// Unwanted lists up to limit events that the keys pay for and nobody
 	// wanted since the moment given for each (see payers.Index.Unwanted).
 	Unwanted func(since map[nostr.PubKey]time.Time, limit int) (list []payers.Due, more bool, err error)
+	// Dropped, when set, lists up to limit events their payers let go of
+	// before since and nobody asked for since (see payers.Index.Dropped).
+	Dropped func(since time.Time, limit int) (list []payers.Due, more bool, err error)
+	// SpareDropped, when set, names those of ids that stay although their
+	// payer let them go: Payer is the key that did.
+	SpareDropped func(list []payers.Due) map[nostr.ID]bool
 	Remove   func(ids []nostr.ID) (removed int, bytes int64)
 	// Spare, when set, names those of ids that are never removed for being
 	// unpaid (see spareUnpaid). A purged key's events are not asked about.
@@ -68,12 +78,47 @@ func newSweeper(keep, keepSponsored time.Duration, ledger *billing.Ledger, liste
 			maps.DeleteFunc(out, func(pk nostr.PubKey, _ billing.Unpaid) bool { return listed.Free(pk) })
 			return out
 		},
-		Flush: px.Flush, Unwanted: px.Unwanted, Remove: g.Remove, Now: time.Now}
+		Flush: px.Flush, Unwanted: px.Unwanted, Dropped: px.Dropped, Remove: g.Remove, Now: time.Now}
+	paying := func(waiting map[nostr.PubKey]bool) func(nostr.PubKey) bool {
+		return func(pk nostr.PubKey) bool { return listed.Tier(pk) == gate.T1 || waiting[pk] }
+	}
 	s.Spare = func(ids []nostr.ID) map[nostr.ID]bool {
-		waiting := s.waiting(s.Now())
-		return spareUnpaid(db.QueryEvents, func(pk nostr.PubKey) bool { return listed.Tier(pk) == gate.T1 || waiting[pk] })(ids)
+		return spareUnpaid(db.QueryEvents, paying(s.waiting(s.Now())))(ids)
+	}
+	s.SpareDropped = func(list []payers.Due) map[nostr.ID]bool {
+		return spareDropped(db.QueryEvents, paying(s.waiting(s.Now())))(list)
 	}
 	return s
+}
+
+// spareDropped is spareUnpaid for events their payers let go of, with one
+// difference: a paying author's events stay, except where the author let
+// them go itself.
+func spareDropped(query func(f nostr.Filter, max int) iter.Seq[nostr.Event], paying func(nostr.PubKey) bool) func(list []payers.Due) map[nostr.ID]bool {
+	return func(list []payers.Due) map[nostr.ID]bool {
+		spare := map[nostr.ID]bool{}
+		if len(list) == 0 {
+			return spare
+		}
+		by := map[nostr.ID]nostr.PubKey{}
+		ids := make([]nostr.ID, len(list))
+		for i, d := range list {
+			by[d.ID], ids[i] = d.Payer, d.ID
+		}
+		seen := map[nostr.ID]bool{}
+		for e := range query(nostr.Filter{IDs: ids}, len(ids)) {
+			seen[e.ID] = true
+			if e.Kind == nostr.KindDeletion || (e.PubKey != by[e.ID] && paying(e.PubKey)) {
+				spare[e.ID] = true
+			}
+		}
+		for _, id := range ids {
+			if !seen[id] {
+				spare[id] = true
+			}
+		}
+		return spare
+	}
 }
 
 // waiting names the unpaid keys whose time is not up at now. Their own
@@ -137,7 +182,8 @@ func (s *sweeper) pass() map[nostr.PubKey]*swept {
 	out := map[nostr.PubKey]*swept{}
 	now := s.Now()
 	since, why := s.due(now)
-	if len(since) == 0 {
+	letGo := s.Dropped != nil && s.Keep > 0
+	if len(since) == 0 && !letGo {
 		return out
 	}
 	if s.Flush != nil {
@@ -145,6 +191,24 @@ func (s *sweeper) pass() map[nostr.PubKey]*swept {
 			log.Printf("unpaid: what was asked for lately could not be written, nothing is removed this time: %v", err)
 			return out
 		}
+	}
+	lets := map[nostr.PubKey]*swept{}
+	if letGo {
+		s.passDropped(now, lets)
+	}
+	// one line in the summary for a key that also let events go
+	defer func() {
+		for pk, l := range lets {
+			if x := out[pk]; x != nil {
+				x.events, x.bytes, x.spared, x.why = x.events+l.events, x.bytes+l.bytes, x.spared+l.spared, x.why+", or "+l.why
+			} else {
+				out[pk] = l
+			}
+		}
+		s.tell(out)
+	}()
+	if len(since) == 0 {
+		return out
 	}
 	list, more, err := s.Unwanted(since, sweepMost)
 	if err != nil {
@@ -193,16 +257,72 @@ func (s *sweeper) pass() map[nostr.PubKey]*swept {
 	if more {
 		log.Printf("unpaid: more than %d events were due, the rest goes with the next pass", sweepMost)
 	}
-	if s.Tell != nil {
-		if text := sweptText(out); text != "" {
-			s.Tell(text)
-		}
-	}
 	return out
 }
 
 // sweepMost bounds what one pass lists, and so what it keeps in memory.
 const sweepMost = 1_000_000
+
+// tell sends the admin the summary of a pass, if it removed something.
+func (s *sweeper) tell(out map[nostr.PubKey]*swept) {
+	if s.Tell != nil {
+		if text := sweptText(out); text != "" {
+			s.Tell(text)
+		}
+	}
+}
+
+// passDropped removes the events their payers let go of at least Keep ago
+// that nobody asked for since, into out by the key that let them go.
+func (s *sweeper) passDropped(now time.Time, out map[nostr.PubKey]*swept) {
+	list, more, err := s.Dropped(now.Add(-s.Keep), sweepMost)
+	if err != nil {
+		log.Printf("unpaid: events let go of: %v", err)
+		return
+	}
+	chunk := s.Chunk
+	if chunk <= 0 {
+		chunk = 64
+	}
+	why := fmt.Sprintf("they were let go of on the member page and nobody asked for them in the last %s", web.Span(s.Keep))
+	by := map[nostr.PubKey]*swept{}
+	for len(list) > 0 {
+		n := min(chunk, len(list))
+		take := list[:n]
+		list = list[n:]
+		var spare map[nostr.ID]bool
+		if s.SpareDropped != nil {
+			spare = s.SpareDropped(take)
+		}
+		ids := map[nostr.PubKey][]nostr.ID{}
+		for _, d := range take {
+			x := by[d.Payer]
+			if x == nil {
+				x = &swept{why: why}
+				by[d.Payer] = x
+			}
+			if spare[d.ID] {
+				x.spared++
+				continue
+			}
+			ids[d.Payer] = append(ids[d.Payer], d.ID)
+		}
+		for pk, ids := range ids {
+			removed, bytes := s.Remove(ids)
+			by[pk].events += removed
+			by[pk].bytes += bytes
+		}
+	}
+	for pk, x := range by {
+		if x.events > 0 {
+			log.Printf("unpaid: removed %d events (%s) that %s let go of: %s", x.events, mb(x.bytes), pk.Hex(), x.why)
+		}
+		out[pk] = x
+	}
+	if more {
+		log.Printf("unpaid: more than %d events let go of were due, the rest goes with the next pass", sweepMost)
+	}
+}
 
 // spareUnpaid makes a sweeper's Spare: of the events it is asked about,
 // those that stay however long nobody pays for them and nobody asks.

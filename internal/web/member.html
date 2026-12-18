@@ -131,6 +131,20 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
 .radio label { display: flex; gap: .6rem; align-items: center; font-weight: 400; margin: .45rem 0; }
 .row .btn { margin-top: 1.1rem; }
 #notifyState, #publicState { margin: .8rem 0 0; }
+#storedSum, #storedSay { margin: .8rem 0 0; }
+#storedSum b { color: var(--ink); }
+.filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: 0 1rem; margin-top: .5rem; }
+.filters label { margin-top: .8rem; }
+.row select { width: 100%; padding: .6rem .7rem; font: inherit; color: var(--ink); background: var(--snow); border: 1px solid var(--line); border-radius: .5rem; }
+.tablewrap { max-height: 28rem; overflow: auto; margin-top: .8rem; border: 1px solid var(--line); border-radius: .5rem; }
+#storedList { font-size: .9rem; }
+#storedList th, #storedList td { padding: .4rem .6rem; text-align: left; white-space: nowrap; }
+#storedList th { position: sticky; top: 0; background: var(--snow); }
+#storedList .n { text-align: right; }
+#storedList a { color: inherit; }
+#storedList .tag { color: var(--slate); font-size: .85rem; }
+#storedList tbody tr + tr td { border-top: 1px solid var(--line); }
+.acts { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1rem; }
 
 @media (max-width: 60rem) {
   .row { grid-template-columns: minmax(0, 1fr); gap: 1rem; padding: 2rem 0; }
@@ -278,6 +292,44 @@ img.qr { display: block; width: 100%; max-width: 18rem; margin: 0 auto 1rem; ima
       </div>
     </div>
   </section>
+
+  {{if .Stored}}<section class="row" id="stored" hidden>
+    <h2>What you pay for</h2>
+    <div class="body">
+      <p>Every event stored here is paid for by the key that brought it first. These are the ones your key pays for: your own, and what your apps sent here of other people, such as their follow lists.</p>
+      <button class="plain" id="storedBtn" type="button">Show what I pay for</button>
+      <p id="storedSum" role="status"></p>
+      <div id="storedTools" hidden>
+        <div class="filters">
+          <div><label for="sfWho">Signed by</label><select id="sfWho"><option value="">anyone</option><option value="me">you</option><option value="others">others</option></select></div>
+          <div><label for="sfKind">Kind</label><select id="sfKind"></select></div>
+          <div><label for="sfAge">Written</label><select id="sfAge"><option value="0">any time</option><option value="30">over a month ago</option><option value="90">over 3 months ago</option><option value="365">over a year ago</option></select></div>
+          <div><label for="sfAsked">Not asked for in</label><select id="sfAsked"><option value="0">(any)</option><option value="30">the last 30 days</option><option value="90">the last 90 days</option></select></div>
+          <div><label for="sfState">Showing</label><select id="sfState"><option value="paid">what you pay for</option><option value="let">what you stopped paying for</option></select></div>
+          <div><label for="sfSort">Order</label><select id="sfSort"><option value="size">biggest first</option><option value="old">oldest first</option><option value="new">newest first</option></select></div>
+        </div>
+        <label for="sfFind">Find an event or author by its id, note1…, nevent1… or npub1…</label>
+        <input id="sfFind" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <p id="storedMatch" class="fine"></p>
+        <div class="tablewrap"><table id="storedList">
+          <thead><tr><th><input type="checkbox" id="sfAll" aria-label="Select all shown"></th><th>Kind</th><th>By</th><th>Written</th><th class="n">Size</th><th>Last asked for</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <p id="storedMore" class="fine" hidden></p>
+        <div class="acts">
+          <button class="plain" id="sfLetGo" type="button">Stop paying for the selected</button>
+          <button class="plain" id="sfRemove" type="button">Remove my selected events</button>
+        </div>
+        <p id="storedSay" role="status"></p>
+        <details class="more">
+          <summary>What the two buttons do</summary>
+          <p><b>Stop paying</b> works for any event you pay for. From then on you pay nothing for it. It stays as long as somebody asks the relay for it<span class="keepText"></span>.</p>
+          <p><b>Remove</b> works for events you signed yourself. They are taken off {{.Name}} at once. It is not a deletion request: other relays keep them, and your app may send them here again, which you then pay for again.</p>
+          <p>Events often read here are marked "readers pay": their readers carry them, so they cost you nothing while that lasts.</p>
+        </details>
+      </div>
+    </div>
+  </section>{{end}}
 
   <section class="row" id="notify" hidden>
     <h2>Notifications</h2>
@@ -604,7 +656,10 @@ async function addHere() {
 // npub is a hex public key as its npub: what the field asks for and what people
 // know as theirs, where 64 hex digits could as well be a secret key. Anything
 // else is returned as it came.
-function npub(hex) {
+function npub(hex) { return bech('npub', hex); }
+
+// bech is hex, 32 bytes, in bech32 with the prefix hrp (NIP-19).
+function bech(hrp, hex) {
   if (!/^[0-9a-f]{64}$/.test(hex)) return hex;
   const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
   const data = [];
@@ -614,15 +669,16 @@ function npub(hex) {
     for (bits += 8; bits >= 5; bits -= 5) data.push((acc >> (bits - 5)) & 31);
   }
   data.push((acc << (5 - bits)) & 31); // 256 bits leave one over
-  let c = 1; // the bech32 checksum over "npub" and the data
-  for (const v of [3, 3, 3, 3, 0, 14, 16, 21, 2, ...data, 0, 0, 0, 0, 0, 0]) {
+  let c = 1; // the bech32 checksum over hrp and the data
+  const h = [...hrp].map(x => x.charCodeAt(0));
+  for (const v of [...h.map(x => x >> 5), 0, ...h.map(x => x & 31), ...data, 0, 0, 0, 0, 0, 0]) {
     const top = c >>> 25;
     c = ((c & 0x1ffffff) << 5) ^ v;
     for (let i = 0; i < 5; i++) if ((top >> i) & 1) c ^= gen[i];
   }
   c ^= 1;
   for (let i = 5; i >= 0; i--) data.push((c >>> (5 * i)) & 31);
-  return 'npub1' + data.map(d => 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'[d]).join('');
+  return hrp + '1' + data.map(d => 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'[d]).join('');
 }
 
 async function sha256hex(text) {
@@ -731,6 +787,7 @@ function signOut(text) {
   remote = me = acctKey = null;
   $('key').readOnly = false;
   if ($('own')) { $('own').hidden = true; closePick(); ownList = null; ownOn = false; amountChanged(); }
+  if ($('stored')) { $('stored').hidden = true; storedClear(); }
   $('acct').hidden = $('signin').hidden = $('rs').hidden = $('signout').hidden = $('notify').hidden = $('public').hidden = true;
   $('ways').hidden = $('lede').hidden = false;
   $('keyLabel').textContent = LABEL;
@@ -919,6 +976,7 @@ async function account(quiet) {
   showTell(a.pool);
   showOwn(a.sponsored);
   showPublic(a.public_reads);
+  if ($('stored')) $('stored').hidden = false;
   const m = a.notify.method || 'none';
   document.querySelector(`input[name=m][value=${m}]`).checked = true;
   $('email').value = a.notify.email || '';
@@ -1206,6 +1264,162 @@ async function savePublic() {
   $('publicState').className = 'err';
 }
 
+// What the key pays for, as /api/stored last gave it: one object per event.
+// The page filters and sorts it here, so only loading it and changing it
+// need a signature.
+let stored = null, storedShown = [], storedPicked = new Set();
+const KINDS = { 0: 'profile', 1: 'note', 3: 'follow list', 4: 'old DM', 5: 'deletion', 6: 'repost', 7: 'reaction', 16: 'repost', 20: 'picture', 21: 'video', 22: 'short video', 1059: 'gift wrap (DM)', 1063: 'file', 1111: 'comment', 9734: 'zap request', 9735: 'zap', 10000: 'mute list', 10002: 'relay list', 10050: 'DM relays', 30023: 'article', 30078: 'app data', 30315: 'status' };
+const kindName = (k) => (KINDS[k] ? KINDS[k] + ' ' : '') + '(' + k + ')';
+function sizeText(b) { return b >= 1e6 ? fmt(b / 1e6, 1) + ' MB' : b >= 1e3 ? fmt(b / 1e3, 1) + ' kB' : b + ' B'; }
+function events(n) { return fmt(n, 0) + (n === 1 ? ' event' : ' events'); }
+function dayText(t) { return t ? new Date(t * 1000).toISOString().slice(0, 10) : 'unknown'; }
+function storedSay(text, cls) { $('storedSay').textContent = text; $('storedSay').className = cls || ''; }
+
+function storedClear() {
+  stored = null; storedShown = []; storedPicked = new Set();
+  $('storedTools').hidden = true;
+  $('storedSum').textContent = '';
+  storedSay('');
+}
+
+// bechHex reads the 32-byte id or key in a note1, nevent1, npub1 or
+// nprofile1, or 64 hex digits; '' if text is none of those.
+function bechHex(text) {
+  text = text.trim().toLowerCase().replace(/^nostr:/, '');
+  if (/^[0-9a-f]{64}$/.test(text)) return text;
+  const m = /^(note|npub|nevent|nprofile)1([023456789ac-hj-np-z]+)$/.exec(text);
+  if (!m) return '';
+  const bytes = [];
+  let acc = 0, bits = 0;
+  for (const c of m[2].slice(0, -6)) {
+    acc = ((acc << 5) | 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'.indexOf(c)) & 0xfff;
+    for (bits += 5; bits >= 8; bits -= 8) bytes.push((acc >> (bits - 8)) & 255);
+  }
+  // nevent and nprofile are TLV: the first entry of type 0 is the id or key
+  const b = m[1] === 'note' || m[1] === 'npub' ? bytes : (bytes[0] === 0 && bytes[1] === 32 ? bytes.slice(2) : []);
+  if (b.length < 32) return '';
+  return b.slice(0, 32).map(x => x.toString(16).padStart(2, '0')).join('');
+}
+
+async function storedLoad() {
+  if (!me) return;
+  const asked = me;
+  $('storedBtn').disabled = true;
+  $('storedSum').textContent = `Waiting for your ${me.how === 'ext' ? 'extension' : 'signer app'}. It may ask you to approve.`;
+  $('storedSum').className = '';
+  const [r, j] = await authed('GET', '/api/stored', undefined, asked.pk);
+  $('storedBtn').disabled = false;
+  if (me !== asked) return;
+  if (!r.ok) { $('storedSum').textContent = j.error; $('storedSum').className = 'err'; return; }
+  stored = { keep: j.keep_days, most: j.most_per_request || 1000, more: j.more,
+    events: j.events.map(([id, a, kind, created, size, at, last, flags]) => ({ id, author: j.authors[a], kind, created, size, at, asked: last, free: !!(flags & 1), let: !!(flags & 2) })) };
+  storedPicked = new Set();
+  $('storedBtn').textContent = 'Show it again';
+  document.querySelectorAll('#stored .keepText').forEach(x => { x.textContent = stored.keep > 0 ? ', and is removed once nobody asked for it for ' + stored.keep + ' days' : ''; });
+  const kinds = new Map();
+  for (const e of stored.events) { const k = kinds.get(e.kind) || [0, 0]; kinds.set(e.kind, [k[0] + 1, k[1] + e.size]); }
+  $('sfKind').replaceChildren(new Option('all kinds', ''), ...[...kinds].sort((x, y) => y[1][1] - x[1][1])
+    .map(([k, [n, b]]) => new Option(`${kindName(k)}: ${fmt(n, 0)}, ${sizeText(b)}`, String(k))));
+  $('storedTools').hidden = false;
+  storedDraw();
+}
+
+// storedSum says what the key pays for in all, and what it let go of.
+function storedSummary() {
+  const paid = stored.events.filter(e => !e.let), let_ = stored.events.filter(e => e.let);
+  const sum = (l) => l.reduce((t, e) => t + e.size, 0);
+  const own = paid.filter(e => e.author === me.pk), others = paid.filter(e => e.author !== me.pk);
+  const authors = new Set(others.map(e => e.author)).size;
+  if (!stored.events.length) return 'You pay for no events stored here.';
+  let t = `You pay for ${events(paid.length)}, ${sizeText(sum(paid))}` + (!paid.length ? '.' : !others.length ? ', all signed by you.' : !own.length ? `, all signed by ${authors === 1 ? 'another key' : fmt(authors, 0) + ' other keys'}.`
+    : `: ${sizeText(sum(own))} signed by you, ${sizeText(sum(others))} by ${fmt(authors, 0)} other ${authors === 1 ? 'key' : 'keys'}.`);
+  const free = paid.filter(e => e.free);
+  if (free.length) t += ` Readers pay for ${fmt(free.length, 0)} of them (${sizeText(sum(free))}).`;
+  if (let_.length) t += ` You stopped paying for ${events(let_.length)} more (${sizeText(sum(let_))}), which stay while somebody asks for them.`;
+  if (stored.more) t += ' The list is cut short: you pay for more events than this page can show at once.';
+  return t;
+}
+
+function storedDraw() {
+  if (!stored) return;
+  $('storedSum').textContent = storedSummary();
+  $('storedSum').className = '';
+  const who = $('sfWho').value, kind = $('sfKind').value, age = +$('sfAge').value, idle = +$('sfAsked').value;
+  const lets = $('sfState').value === 'let', find = $('sfFind').value.trim(), hex = bechHex(find);
+  const now = Date.now() / 1000;
+  const list = stored.events.filter(e => e.let === lets
+    && (!who || (who === 'me') === (e.author === me.pk))
+    && (kind === '' || e.kind === +kind)
+    && (!age || e.created < now - age * 86400)
+    && (!idle || e.asked < now - idle * 86400)
+    && (!find || e.id === hex || e.author === hex));
+  const order = { size: (a, b) => b.size - a.size, old: (a, b) => a.created - b.created, new: (a, b) => b.created - a.created }[$('sfSort').value];
+  list.sort(order);
+  storedShown = list;
+  // what is picked but no longer shown is not acted on
+  const there = new Set(list.map(e => e.id));
+  for (const id of [...storedPicked]) if (!there.has(id)) storedPicked.delete(id);
+  const bytes = list.reduce((t, e) => t + e.size, 0), picked = list.filter(e => storedPicked.has(e.id));
+  $('storedMatch').textContent = find && !hex ? 'That is not an event id, note1, nevent1 or npub1.'
+    : `${list.length === 1 ? '1 event matches' : fmt(list.length, 0) + ' events match'}, ${sizeText(bytes)}.` + (picked.length ? ` Selected: ${fmt(picked.length, 0)}, ${sizeText(picked.reduce((t, e) => t + e.size, 0))}.` : '');
+  const most = 200;
+  $('storedList').tBodies[0].replaceChildren(...list.slice(0, most).map(e => {
+    const tr = document.createElement('tr');
+    const box = Object.assign(document.createElement('input'), { type: 'checkbox', checked: storedPicked.has(e.id) });
+    box.setAttribute('aria-label', 'Select');
+    box.onchange = () => { storedPicked[box.checked ? 'add' : 'delete'](e.id); storedDraw(); };
+    const cells = [box, kindName(e.kind), e.author === me.pk ? 'you' : npub(e.author).slice(0, 14) + '…', dayText(e.created), sizeText(e.size), e.asked ? dayText(e.asked) : '–'];
+    cells.forEach((c, i) => {
+      const td = document.createElement('td');
+      if (i === 4) td.className = 'n';
+      if (i === 1) {
+        const a = Object.assign(document.createElement('a'), { href: 'https://njump.me/' + bech('note', e.id), target: '_blank', rel: 'noopener noreferrer', textContent: c });
+        td.append(a);
+        if (e.free) td.append(' ', Object.assign(document.createElement('span'), { className: 'tag', textContent: 'readers pay' }));
+      } else td.append(c);
+      tr.append(td);
+    });
+    return tr;
+  }));
+  $('sfAll').checked = list.length > 0 && picked.length === list.length;
+  $('storedMore').hidden = list.length <= most;
+  $('storedMore').textContent = `The first ${most} are shown. "Select all" selects all ${fmt(list.length, 0)} that match.`;
+  $('sfLetGo').hidden = lets || !(stored.keep > 0);
+  $('sfRemove').disabled = $('sfLetGo').disabled = !picked.length;
+}
+
+// storedChange lets go of, or removes, the events selected, in parts the
+// relay takes at once, each signed. What the relay did is put on the list
+// here, without loading it again.
+async function storedChange(what) {
+  const picked = storedShown.filter(e => storedPicked.has(e.id));
+  const target = what === 'remove' ? picked.filter(e => e.author === me.pk && e.kind !== 5) : picked.filter(e => !e.let);
+  if (!target.length) { storedSay(what === 'remove' ? 'None of the selected events are signed by you, so there is nothing to remove. You can stop paying for them instead.' : 'Nothing selected that you pay for.', 'err'); return; }
+  const size = sizeText(target.reduce((t, e) => t + e.size, 0));
+  const skipped = picked.length - target.length;
+  const q = what === 'remove'
+    ? `Remove ${target.length === 1 ? 'your event' : fmt(target.length, 0) + ' of your events'} (${size}) from ${NAME} now?` + (skipped ? ` ${fmt(skipped, 0)} selected events are not signed by you (or are deletion requests) and stay.` : '') + ' This cannot be undone here.'
+    : `Stop paying for ${events(target.length)} (${size})?` + (stored.keep > 0 ? ` They stay while somebody asks for them, and are removed once nobody did for ${stored.keep} days.` : '') + ' This cannot be undone here.';
+  if (!confirm(q)) return;
+  const asked = me;
+  let done = 0, bytes = 0;
+  $('sfRemove').disabled = $('sfLetGo').disabled = true;
+  for (let i = 0; i < target.length; i += stored.most) {
+    const part = target.slice(i, i + stored.most);
+    storedSay(`Waiting for your ${me.how === 'ext' ? 'extension' : 'signer app'}` + (target.length > stored.most ? ` (part ${i / stored.most + 1} of ${Math.ceil(target.length / stored.most)})` : '') + '.');
+    const [r, j] = await authed('POST', '/api/stored/' + what, JSON.stringify({ ids: part.map(e => e.id) }), asked.pk);
+    if (me !== asked) return;
+    if (!r.ok) { storedSay((done ? `${fmt(done, 0)} events were done. ` : '') + j.error + ' Show the list again to see where it stands.', 'err'); storedDraw(); return; }
+    done += j.done; bytes += j.bytes;
+    const ids = new Set(part.map(e => e.id));
+    if (what === 'remove') stored.events = stored.events.filter(e => !ids.has(e.id));
+    else for (const e of stored.events) if (ids.has(e.id)) { e.let = true; e.free = false; }
+    for (const id of ids) storedPicked.delete(id);
+  }
+  storedDraw();
+  storedSay(what === 'remove' ? `Removed ${events(done)} (${sizeText(bytes)}).` : `You no longer pay for ${events(done)} (${sizeText(bytes)}).`, 'ok');
+}
+
 async function saveNotify() {
   const method = document.querySelector('input[name=m]:checked')?.value || 'none';
   const body = JSON.stringify({ method, email: method === 'email' ? $('email').value.trim() : '' });
@@ -1229,6 +1443,14 @@ $('key').oninput = () => { sayKey(''); shown(); };
 // lookup comes first then, and this one finds it done or under way.
 $('key').onchange = () => setTimeout(who, 400);
 $('saveNotify').onclick = saveNotify;
+if ($('stored')) {
+  $('storedBtn').onclick = storedLoad;
+  for (const id of ['sfWho', 'sfKind', 'sfAge', 'sfAsked', 'sfState', 'sfSort']) $(id).onchange = storedDraw;
+  $('sfFind').oninput = storedDraw;
+  $('sfAll').onchange = () => { for (const e of storedShown) storedPicked[$('sfAll').checked ? 'add' : 'delete'](e.id); storedDraw(); };
+  $('sfLetGo').onclick = () => storedChange('let-go');
+  $('sfRemove').onclick = () => storedChange('remove');
+}
 $('savePublic').onclick = savePublic;
 if ($('own')) {
   $('ownOpen').onclick = openPick;

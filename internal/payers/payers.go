@@ -8,6 +8,9 @@
 //
 // And it remembers the last day somebody asked for each such event, for the
 // relay to tell which events of a key nobody pays for are still wanted.
+//
+// A payer may let an event go (Drop): it stops paying for it, the event
+// keeps its entry, marked so, and goes once nobody asked for it for a while.
 package payers
 
 import (
@@ -87,14 +90,19 @@ func (ix *Index) Close() { ix.env.Close() }
 // was stored. Values written before reads were counted hold only the key.
 const (
 	payerLen = 32 + 1 + 8
-	flagFree = 1 // the payer is not billed for the event: its readers carry it
+	flagFree    = 1 // the payer is not billed for the event: its readers carry it
+	flagDropped = 2 // the payer let the event go: nobody pays for it, and stored is when that was
 )
 
 type payer struct {
-	pk     nostr.PubKey
-	free   bool
-	stored int64 // 0: unknown, stored before reads were counted
+	pk      nostr.PubKey
+	free    bool
+	dropped bool
+	stored  int64 // 0: unknown, stored before reads were counted
 }
+
+// billed says that p.pk is billed for the event now.
+func (p payer) billed() bool { return !p.free && !p.dropped }
 
 func decodePayer(v []byte) (payer, bool) {
 	var p payer
@@ -104,6 +112,7 @@ func decodePayer(v []byte) (payer, bool) {
 	copy(p.pk[:], v)
 	if len(v) == payerLen {
 		p.free = v[32]&flagFree != 0
+		p.dropped = v[32]&flagDropped != 0
 		p.stored = int64(binary.BigEndian.Uint64(v[33:]))
 	}
 	return p, true
@@ -113,7 +122,10 @@ func (p payer) encode() []byte {
 	v := make([]byte, payerLen)
 	copy(v, p.pk[:])
 	if p.free {
-		v[32] = flagFree
+		v[32] |= flagFree
+	}
+	if p.dropped {
+		v[32] |= flagDropped
 	}
 	binary.BigEndian.PutUint64(v[33:], uint64(p.stored))
 	return v
@@ -148,7 +160,8 @@ func (ix *Index) Payer(id nostr.ID) (nostr.PubKey, bool) {
 }
 
 // Each calls fn for every event the index has a payer for; free says that
-// the payer is not billed for it now. It is for checking the books and
+// the payer is not billed for it now, because its readers carry it or
+// because the payer let it go. It is for checking the books and
 // holds a read transaction throughout, so fn should be quick.
 func (ix *Index) Each(fn func(id nostr.ID, pk nostr.PubKey, free bool)) error {
 	return ix.env.View(func(txn *lmdb.Txn) error {
@@ -159,7 +172,7 @@ func (ix *Index) Each(fn func(id nostr.ID, pk nostr.PubKey, free bool)) error {
 		defer cur.Close()
 		for k, v, err := cur.Get(nil, nil, lmdb.First); err == nil; k, v, err = cur.Get(nil, nil, lmdb.Next) {
 			if p, ok := decodePayer(v); ok && len(k) == 32 {
-				fn(nostr.ID(k), p.pk, p.free)
+				fn(nostr.ID(k), p.pk, !p.billed())
 			}
 		}
 		return nil
@@ -188,7 +201,7 @@ func (ix *Index) take(txn *lmdb.Txn, id nostr.ID) (pk nostr.PubKey, billed bool,
 		return pk, false, nil
 	}
 	p, ok := decodePayer(v)
-	return p.pk, ok && !p.free, txn.Del(ix.dbi, id[:], nil)
+	return p.pk, ok && p.billed(), txn.Del(ix.dbi, id[:], nil)
 }
 
 // Op is one change to who pays for what: Payer pays for the event ID from
@@ -326,7 +339,7 @@ func (ix *Index) Flush(now time.Time) error {
 			if err != nil {
 				continue
 			}
-			if p, ok := decodePayer(v); !ok || p.stored > now.Add(-ix.ReadAge).Unix() {
+			if p, ok := decodePayer(v); !ok || p.dropped || p.stored > now.Add(-ix.ReadAge).Unix() {
 				continue
 			}
 			var c counts
@@ -372,7 +385,7 @@ func (ix *Index) Roll(now time.Time, threshold int) (changes []Change, free int,
 			c.shift(today)
 			pv, perr := txn.Get(ix.dbi, k)
 			p, ok := decodePayer(pv)
-			if perr != nil || !ok {
+			if perr != nil || !ok || p.dropped {
 				if err := cur.Del(0); err != nil {
 					return err
 				}
@@ -454,7 +467,7 @@ type Due struct {
 // Unwanted lists events that the keys in since pay for and that nobody
 // wanted since the moment given for their payer: stored before it, and not
 // asked for on its day or later. The zero time for a payer lists all it
-// pays for. It stops at limit events (0: no limit) and says whether there
+// pays for, and all it let go of. It stops at limit events (0: no limit) and says whether there
 // were more. Call Flush first, so that what was asked for a moment ago
 // counts. It holds a read transaction throughout.
 func (ix *Index) Unwanted(since map[nostr.PubKey]time.Time, limit int) (list []Due, more bool, err error) {
@@ -473,7 +486,9 @@ func (ix *Index) Unwanted(since map[nostr.PubKey]time.Time, limit int) (list []D
 				continue
 			}
 			from, ok := since[p.pk]
-			if !ok {
+			// what a key let go of is not its any more, unless it is to
+			// go whatever happens
+			if !ok || (p.dropped && !from.IsZero()) {
 				continue
 			}
 			if !from.IsZero() {
@@ -485,6 +500,132 @@ func (ix *Index) Unwanted(since map[nostr.PubKey]time.Time, limit int) (list []D
 				if a, err := txn.Get(ix.asked, k); err == nil && decodeDay(a) >= day(from) {
 					continue
 				}
+			}
+			if limit > 0 && len(list) == limit {
+				more = true
+				return nil
+			}
+			list = append(list, Due{ID: nostr.ID(k), Payer: p.pk})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return list, more, nil
+}
+
+// Entry is one event a key pays for, or let go of.
+type Entry struct {
+	ID nostr.ID
+	// Stored is when the relay stored the event, the zero time if that is
+	// not known; for one let go of, when it was let go of.
+	Stored time.Time
+	// Free: its readers carry it, so the payer is not billed for it now.
+	Free bool
+	// Dropped: the payer let it go and pays nothing for it any more.
+	Dropped bool
+	// Asked is the start of the last day somebody asked for it, the zero
+	// time if nobody did since the relay began to note it.
+	Asked time.Time
+}
+
+// Of lists the events pk pays for, and those it let go of that are still
+// stored. It stops at limit events (0: no limit) and says whether there
+// were more. It reads the whole index in one read transaction.
+func (ix *Index) Of(pk nostr.PubKey, limit int) (list []Entry, more bool, err error) {
+	err = ix.env.View(func(txn *lmdb.Txn) error {
+		cur, err := txn.OpenCursor(ix.dbi)
+		if err != nil {
+			return err
+		}
+		defer cur.Close()
+		for k, v, err := cur.Get(nil, nil, lmdb.First); err == nil; k, v, err = cur.Get(nil, nil, lmdb.Next) {
+			p, ok := decodePayer(v)
+			if !ok || len(k) != 32 || p.pk != pk {
+				continue
+			}
+			if limit > 0 && len(list) == limit {
+				more = true
+				return nil
+			}
+			e := Entry{ID: nostr.ID(k), Free: p.free, Dropped: p.dropped}
+			if p.stored > 0 {
+				e.Stored = time.Unix(p.stored, 0)
+			}
+			if a, err := txn.Get(ix.asked, k); err == nil {
+				if d := decodeDay(a); d > 0 {
+					e.Asked = time.Unix(d*86400, 0)
+				}
+			}
+			list = append(list, e)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return list, more, nil
+}
+
+// Drop lets pk go of those of ids it pays for: from now it pays nothing for
+// them, and they go once nobody asked for them for a while (see Dropped).
+// It returns those it let go of, and of them the ones pk was billed for up
+// to now, which the caller relieves pk of. Events pk does not pay for, or
+// let go of already, are left as they are. All in one transaction.
+func (ix *Index) Drop(pk nostr.PubKey, ids []nostr.ID, now time.Time) (dropped []nostr.ID, billed map[nostr.ID]bool, err error) {
+	billed = map[nostr.ID]bool{}
+	err = ix.env.Update(func(txn *lmdb.Txn) error {
+		dropped = dropped[:0]
+		clear(billed)
+		for _, id := range ids {
+			v, err := txn.Get(ix.dbi, id[:])
+			if err != nil {
+				continue
+			}
+			p, ok := decodePayer(v)
+			if !ok || p.pk != pk || p.dropped {
+				continue
+			}
+			if p.billed() {
+				billed[id] = true
+			}
+			p.free, p.dropped, p.stored = false, true, now.Unix()
+			if err := txn.Put(ix.dbi, id[:], p.encode(), 0); err != nil {
+				return err
+			}
+			// its reads no longer waive a bill: there is none
+			if err := txn.Del(ix.reads, id[:], nil); err != nil && !lmdb.IsNotFound(err) {
+				return err
+			}
+			dropped = append(dropped, id)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return dropped, billed, nil
+}
+
+// Dropped lists events their payers let go of before since and that
+// nobody asked for on its day or later, with the key that let each go. It
+// stops at limit events (0: no limit) and says whether there were more.
+// Call Flush first, so that what was asked for a moment ago counts.
+func (ix *Index) Dropped(since time.Time, limit int) (list []Due, more bool, err error) {
+	err = ix.env.View(func(txn *lmdb.Txn) error {
+		cur, err := txn.OpenCursor(ix.dbi)
+		if err != nil {
+			return err
+		}
+		defer cur.Close()
+		for k, v, err := cur.Get(nil, nil, lmdb.First); err == nil; k, v, err = cur.Get(nil, nil, lmdb.Next) {
+			p, ok := decodePayer(v)
+			if !ok || len(k) != 32 || !p.dropped || p.stored >= since.Unix() {
+				continue
+			}
+			if a, err := txn.Get(ix.asked, k); err == nil && decodeDay(a) >= day(since) {
+				continue
 			}
 			if limit > 0 && len(list) == limit {
 				more = true

@@ -64,6 +64,9 @@ type Server struct {
 	Public *gate.Public
 	// Estimates, when set, answers what a key's public activity would cost.
 	Estimates *Estimator
+	// Stored, when set, shows members what they pay for and lets them
+	// remove it or stop paying for it.
+	Stored StoredBook
 	// Lists, when set, tells whether a key's relay list names this relay.
 	Lists *Lists
 	// ClientIP names the address a request comes from; nil: the peer's.
@@ -165,6 +168,10 @@ func (s *Server) Register(mux *http.ServeMux) {
 	if s.Lists != nil {
 		mux.HandleFunc("GET /api/relay-list/{key}", s.relayList)
 		mux.HandleFunc("POST /api/relay-list", s.addRelay)
+	}
+	if s.Stored != nil {
+		mux.HandleFunc("GET /api/stored", s.stored)
+		mux.HandleFunc("POST /api/stored/{what}", s.changeStored)
 	}
 	mux.HandleFunc("POST /api/did/{what}", s.did)
 	if s.Fake != nil {

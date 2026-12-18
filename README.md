@@ -271,6 +271,18 @@ Without `-every` the job runs once and downloads every list.
   whose sponsors stopped.
   Deletion requests (kind 5) are never removed for being unpaid, nor are
   events whose author has a balance of its own.
+- **What a member pays for** (on the member page, with `-unpaid-keep` for
+  the time). A signed-in key lists the events it pays for, filters them
+  (by itself or others, kind, age, last asked for, an id or author) and
+  either removes those it signed (at once, as the relay's own removal: no
+  kind 5, so other relays keep them and its client may send them again) or
+  stops paying for any of them. Those it stops paying for leave its bill at
+  once and keep their entry in `payers/`, marked; each `-unpaid-every` the
+  relay removes the ones let go of over `-unpaid-keep` ago that nobody asked
+  for since, except deletion requests and other paying authors' events. A
+  binary from before this reads such an entry as the key's again, without
+  billing it: its `books` shows the difference, `books -fix` bills it, and
+  it removes such events only with the key's own when the key runs dry.
   Going back to a binary from before this is safe for the data: it ignores
   `unpaid_since`, the third database in `payers/` and `reminded.json`,
   removes nothing, and the times start anew when a newer binary runs again.

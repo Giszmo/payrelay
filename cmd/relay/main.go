@@ -460,6 +460,8 @@ func main() {
 			}
 			g.Payers = px
 			px.ReadAge = cfg.ReadAge
+			// flushMu keeps the free flags, the ledger and its save in step (see roll)
+			var flushMu sync.Mutex
 			if threshold > 0 {
 				log.Printf("billing: events stored over %v ago are free for their payer after %d member reads in %d days", cfg.ReadAge, threshold, payers.Days)
 			}
@@ -762,6 +764,7 @@ func main() {
 				site.Tiers = &web.Tiers{Tier: members.Tier, Keys: g.TierKeys, Payer: px.Payer, Started: time.Now(),
 					Query: func(_ context.Context, f nostr.Filter) iter.Seq[nostr.Event] { return db.QueryEvents(f, 500) },
 					Count: func(f nostr.Filter) int { n, _ := db.CountEvents(f); return int(n) }}
+				site.Stored = &storedBook{Payers: px, Query: db.QueryEvents, Remove: g.Remove, Unstored: g.Meter.Unstored, Lock: &flushMu, Keep: *unpaidKeep}
 				site.Register(relay.Router())
 			}
 			// roll decides which old events their readers carry. It runs with
@@ -769,7 +772,6 @@ func main() {
 			// after the free flags change and SIGTERM cannot land in between.
 			// A crash in that moment can still leave one event billed wrong.
 			// With the waiver off (threshold 0) it bills every free event again.
-			var flushMu sync.Mutex
 			lastRoll := time.Time{}
 			roll := func() {
 				if err := px.Flush(time.Now()); err != nil {

@@ -544,6 +544,8 @@ type view struct {
 	// OwnLists: a member can name the keys its sponsor pool is open to,
 	// in place of the keys it follows.
 	OwnLists bool
+	// Stored: the member page lists what a member pays for.
+	Stored bool
 	// QueriesPerCent is how many queries a cent pays for at most: what a
 	// CPU hour's price means for the smallest thing it is charged for. 0:
 	// unknown.
@@ -578,6 +580,7 @@ func (s *Server) view(r *http.Request) view {
 
 		ListCheck: s.Lists != nil,
 		OwnLists:  s.Own != nil && s.Ledger.Share > 0,
+		Stored:    s.Stored != nil,
 	}
 	if s.PublicURL != "" {
 		v.MemberURL = strings.TrimSuffix(s.PublicURL, "/") + "/member"
