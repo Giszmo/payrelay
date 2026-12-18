@@ -106,7 +106,7 @@ type Site struct {
 }
 
 // TermsDate is when terms.html last changed.
-const TermsDate = "17 December 2026"
+const TermsDate = "18 December 2026"
 
 // nextPrices is an announced change of all prices that is still ahead: the
 // prices from then on. From is the moment in unix seconds, Day the day as
@@ -516,7 +516,10 @@ type view struct {
 	// stay before those nobody asks for are removed, and UnpaidForSponsored
 	// the same for a key that only ever was sponsored; "": no such rule.
 	UnpaidFor, UnpaidForSponsored string
-	PoolFor                       string // how long the pool share of a top-up can be drawn on; "": without end
+	// UnpaidSame: both times are set and the same, so the pages name one
+	// time for every key.
+	UnpaidSame bool
+	PoolFor    string // how long the pool share of a top-up can be drawn on; "": without end
 	// OfferEnds is the day the introductory offer ends, while it runs and
 	// has an end; OfferEnded the same day once the offer is over.
 	OfferEnds, OfferEnded string
@@ -590,6 +593,7 @@ func (s *Server) view(r *http.Request) view {
 	}
 	if d := s.Site.UnpaidKeepSponsored; d > 0 && v.Sheet.Share > 0 {
 		v.UnpaidForSponsored = Span(d)
+		v.UnpaidSame = d == s.Site.UnpaidKeep
 	}
 	if v.Sheet.PoolLife > 0 {
 		v.PoolFor = Span(v.Sheet.PoolLife)

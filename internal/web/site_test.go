@@ -968,7 +968,7 @@ func TestPagesSayWhenUnpaidEventsGo(t *testing.T) {
 	s.Site.UnpaidKeep, s.Site.UnpaidKeepSponsored = 30*24*time.Hour, 7*24*time.Hour
 	_, terms = get(t, srv.URL+"/terms")
 	for _, want := range []string{
-		`<p>Events nobody pays for do not stay for good. When a key's balance is used up and no sponsor pool pays for it, what it stored here stays for 30 days. After that we remove the events that nobody asked the relay for in that time, and go on removing those that nobody asks for. A top-up before then keeps them all. For a key that never had a balance of its own and stored on a sponsor pool, that time is 7 days, counted from when the pools stopped paying for it. An event counts as asked for when somebody requests it by its id, its author or a tag, not when somebody copies whatever the relay holds. What we take for spam we remove at once, whoever paid for it.</p>`,
+		`<p>Events nobody pays for do not stay for good. When a key's balance is used up and no sponsor pool pays for it, what it stored here stays for 30 days. After that we remove the events that nobody asked the relay for in that time, and go on removing those that nobody asks for. A top-up before then keeps them all. For a key that never had a balance of its own and stored on a sponsor pool, that time is 7 days, counted from when the pools stopped paying for it. An event counts as asked for when somebody requests it by its id, its author or a tag, not when somebody copies whatever the relay holds.</p>`,
 	} {
 		if !strings.Contains(terms, want) {
 			t.Errorf("terms lack %q", want)
@@ -978,6 +978,18 @@ func TestPagesSayWhenUnpaidEventsGo(t *testing.T) {
 	if want := `What you stored stays for 30 days after that. Then the relay removes the events that nobody asked it for in that time, and keeps removing those nobody asks for. A top-up before then keeps them all.`; !strings.Contains(home, want) {
 		t.Errorf("the question on an empty balance lacks %q", want)
 	}
+	// one time for every key: the pages name it once, and no second one
+	s.Site.UnpaidKeepSponsored = 30 * 24 * time.Hour
+	_, terms = get(t, srv.URL+"/terms")
+	if want := `<p>Events nobody pays for do not stay for good. When nobody pays for what a key stored here any more, neither a balance of its own nor a sponsor pool, it stays for 30 days. After that we remove the events that nobody asked the relay for in that time, and go on removing those that nobody asks for. A top-up before then keeps them all. An event counts as asked for when somebody requests it by its id, its author or a tag, not when somebody copies whatever the relay holds.</p>`; !strings.Contains(terms, want) {
+		t.Errorf("terms with one time for every key lack %q", want)
+	}
+	for _, not := range []string{"that time is", "never had a balance", "7 days", "spam we remove"} {
+		if strings.Contains(terms, not) {
+			t.Errorf("terms with one time for every key say %q", not)
+		}
+	}
+	s.Site.UnpaidKeepSponsored = 7 * 24 * time.Hour
 	// without sponsoring nobody is told about sponsored keys
 	l.Share = 0
 	_, terms = get(t, srv.URL+"/terms")

@@ -263,6 +263,12 @@ Without `-every` the job runs once and downloads every list.
   their removal starts. Put a key's hex into `purge.txt` (`-purge`) and send
   SIGHUP to remove everything it pays for within a minute, paid or not; that
   does not ban the key (`blacklist.txt` does).
+  With both flags set to the same time the terms name one time for every
+  key. A key's time starts anew when it next runs out, and a sponsored key
+  is paid for again when a pool starts over (`-sponsor-pool-life`): with a
+  time as long as the pool life, the events of a key whose sponsors keep
+  paying are never unpaid for that long, so the rule only reaches keys
+  whose sponsors stopped.
   Deletion requests (kind 5) are never removed for being unpaid, nor are
   events whose author has a balance of its own.
   Going back to a binary from before this is safe for the data: it ignores
