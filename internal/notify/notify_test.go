@@ -89,18 +89,24 @@ func TestGreetReachesAMemberThatNeverChose(t *testing.T) {
 	if err := n.Set(legacy, Pref{Method: "nip04"}); err != nil {
 		t.Fatal(err)
 	}
-	n.Send(fresh, "s", "t")
+	n.Send(silent, "s", "t")
 	if n.Greet(silent, "s", "t") {
 		t.Fatal("a member that chose no notifications was greeted")
 	}
 	time.Sleep(100 * time.Millisecond)
 	wait()
+	// DM is the default, for Send as for Greet
+	n.Send(fresh, "s", "t")
+	wait(1059)
 	if !n.Greet(fresh, "s", "t") {
 		t.Fatal("a member that never chose was not greeted")
 	}
-	wait(1059)
+	wait(1059, 1059)
 	if !n.Greet(legacy, "s", "t") {
 		t.Fatal("a member that chose NIP-04 was not greeted")
 	}
-	wait(1059, 4)
+	wait(1059, 1059, 4)
+	if p := n.Get(fresh); p.Method != "nip17" {
+		t.Fatalf("the default is %q", p.Method)
+	}
 }

@@ -954,3 +954,46 @@ func TestSendConnectsToNothingOnThisMachine(t *testing.T) {
 		t.Fatal("the name does not lead to the listener at all, so the above shows nothing")
 	}
 }
+
+// A key whose relay list lacks the relay, or that has none, may still name
+// it the older way, in its follow list, or for its DMs: then its client uses
+// the relay. Only the newest follow list counts, and only the key's own.
+func TestFindSeesTheRelayInOtherKinds(t *testing.T) {
+	sk := nostr.Generate()
+	pk := sk.Public()
+	lookup1, lookup2 := newRelay(t, nil), newRelay(t, nil)
+	sign := func(e nostr.Event, by nostr.SecretKey) nostr.Event {
+		if err := e.Sign(by); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	f := finder(lookup1.url, lookup2.url)
+	if got := f.Find(context.Background(), pk); !got.Looked || got.Uses() {
+		t.Fatalf("nothing at all: %+v", got)
+	}
+	// somebody else's follow list naming the relay, and an old one of the key
+	lookup1.store.SaveEvent(sign(nostr.Event{Kind: 3, CreatedAt: 500, Content: `{"wss://mammut.example":{"read":true,"write":true}}`}, nostr.Generate()))
+	lookup1.store.SaveEvent(sign(nostr.Event{Kind: 3, CreatedAt: 1000, Content: `{"wss://mammut.example/":{"read":true,"write":true}}`}, sk))
+	lookup2.store.SaveEvent(sign(nostr.Event{Kind: 3, CreatedAt: 2000, Content: `{"wss://nos.lol":{"read":true,"write":true}}`}, sk))
+	if got := f.Find(context.Background(), pk); got.Uses() {
+		t.Fatalf("an old follow list counted: %+v", got)
+	}
+	lookup2.store.SaveEvent(sign(nostr.Event{Kind: 3, CreatedAt: 3000, Content: `{"wss://nos.lol":{},"wss://MAMMUT.example":{"read":false,"write":true}}`}, sk))
+	if got := f.Find(context.Background(), pk); got.Listed || got.Elsewhere != 3 || !got.Uses() {
+		t.Fatalf("the newest follow list names it: %+v", got)
+	}
+
+	// a DM relay list, with a relay list that lacks the relay
+	sk2 := nostr.Generate()
+	lookup1.store.SaveEvent(list(t, sk2, 1000, "", nostr.Tag{"r", "wss://nos.lol"}))
+	lookup2.store.SaveEvent(sign(nostr.Event{Kind: 10050, CreatedAt: 1000, Tags: nostr.Tags{{"relay", "wss://mammut.example"}}}, sk2))
+	if got := f.Find(context.Background(), sk2.Public()); got.Listed || got.Elsewhere != 10050 || !got.Uses() {
+		t.Fatalf("the DM relays name it: %+v", got)
+	}
+	for _, c := range []string{"", "[]", `{"wss://mammut.example.evil":{}}`, "not json"} {
+		if Names(nostr.Event{Kind: 3, Content: c}, mammut) {
+			t.Errorf("content %q names it", c)
+		}
+	}
+}

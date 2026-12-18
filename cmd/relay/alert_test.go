@@ -317,3 +317,27 @@ func TestSponsoredTextSaysDollars(t *testing.T) {
 		t.Error(text)
 	}
 }
+
+// The warnings point to what the member pays for, and the reminders after
+// an empty balance say which one they are and how they stop.
+func TestWarningsPointToWhatYouPayFor(t *testing.T) {
+	pk := nostr.GetPublicKey(nostr.Generate())
+	join := "https://mammut.example/member"
+	tools := "What you pay for, and tools to remove big, old or other people's events or stop paying for them (sign in first): " + join + "?npub=" + nip19.EncodeNpub(pk) + "#stored"
+	for _, st := range []string{"low", "out"} {
+		if got := warnText("Mammut", join, pk, st, billing.Account{Balance: 5}, 3, "", ""); !strings.Contains(got, tools) {
+			t.Errorf("%s: %s", st, got)
+		}
+	}
+	week := 7 * 24 * time.Hour
+	a := billing.Account{UnpaidSince: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC).Unix(), OutAt: time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC).Unix()}
+	got := outText("Mammut", join, pk, a, 2, 4, week, 30*24*time.Hour, time.Date(2027, 1, 22, 10, 30, 0, 0, time.UTC))
+	for _, want := range []string{"Your prepaid balance on Mammut ran out 21 days ago. Unless a member who sponsors you has room", "From 31 January 2027 the relay removes the events you stored that nobody asked for in the 30 days before.", tools, "This is reminder 2 of 4, one every 7 days. Choose \"Don't notify me\""} {
+		if !strings.Contains(got, want) {
+			t.Errorf("reminder lacks %q: %s", want, got)
+		}
+	}
+	if got := outText("Mammut", join, pk, billing.Account{}, 4, 4, week, 0, time.Now()); !strings.Contains(got, "the last of these") || strings.Contains(got, "removes") {
+		t.Errorf("last: %s", got)
+	}
+}

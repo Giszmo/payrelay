@@ -1,6 +1,6 @@
 // Package notify reaches members the way each one chose: nostr has no
 // reliable DM, so the relay asks (on its member page) and keeps the answer.
-// Methods: NIP-17 DM, NIP-04 DM, email, or none (the default).
+// Methods: NIP-17 DM (the default), NIP-04 DM, email, or none.
 package notify
 
 import (
@@ -106,7 +106,7 @@ func (n *Notifier) Get(pk nostr.PubKey) Pref {
 	if p, ok := n.prefs[pk.Hex()]; ok {
 		return p
 	}
-	return Pref{Method: "none"}
+	return Pref{Method: "nip17"} // a key that never chose hears of its balance by DM
 }
 
 func (n *Notifier) Set(pk nostr.PubKey, p Pref) error {
@@ -135,20 +135,10 @@ func (n *Notifier) Send(pk nostr.PubKey, subject, text string) {
 	n.send(pk, n.Get(pk), subject, text)
 }
 
-// Greet tells a new member text, once, and reports whether anything was
-// sent. A member that said how it wants to be notified hears it that way,
-// or not at all if it said "none". One that never said gets a NIP-17 DM: it
-// has not been to the member page's settings (it may have paid an invitation
-// inside its client), and the message is about the one step that makes its
-// payment useful, which nothing else would tell it.
+// Greet is Send that reports whether anything was sent: not to a key that
+// chose "none".
 func (n *Notifier) Greet(pk nostr.PubKey, subject, text string) bool {
-	n.mu.Lock()
-	p, chose := n.prefs[pk.Hex()]
-	n.mu.Unlock()
-	if !chose {
-		p = Pref{Method: "nip17"}
-	}
-	return n.send(pk, p, subject, text)
+	return n.send(pk, n.Get(pk), subject, text)
 }
 
 // Refuses reports whether pk chose not to be notified at all.

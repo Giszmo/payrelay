@@ -7,6 +7,7 @@ package relaylist
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -62,7 +63,17 @@ type Found struct {
 	// and nothing seen that could not be read, which might have been a
 	// newer list: too big, not verifiable, not parseable.
 	Sure bool
+	// Elsewhere, when the relay list does not name this relay, is the kind
+	// of another event of the key that does: the follow list's relays (kind
+	// 3, how clients named their relays before NIP-65) or the relays for
+	// DMs (kind 10050). 0: none that was found. A client that uses either
+	// uses this relay, so the key needs no reminder.
+	Elsewhere nostr.Kind
 }
+
+// Uses: by its relay list or another event that names relays, the key's
+// client uses this relay.
+func (f Found) Uses() bool { return f.Listed || f.Elsewhere != 0 }
 
 // Lists larger than this are not read: no list of relays needs it, and the
 // event is kept in memory for a while. One that large is never built on.
@@ -236,7 +247,100 @@ func (f *Finder) Find(ctx context.Context, pk nostr.PubKey) Found {
 	// a lookup that was called off found what it found by then, no more
 	out.Looked = out.Looked && ctx.Err() == nil
 	out.Sure = out.Looked && complete && !unread
+	if out.Looked && !out.Listed {
+		var answered int
+		out.Elsewhere, answered = f.elsewhere(ctx, pk, lookup)
+		// without an answer about the other kinds nothing is said either:
+		// a key that names the relay there is not to be reminded
+		if out.Elsewhere == 0 && (answered == 0 || ctx.Err() != nil) {
+			out.Looked, out.Sure = false, false
+		}
+	}
 	return out
+}
+
+// elsewhere looks in the own store and on the lookup relays for pk's newest
+// follow list and DM relay list, and returns the kind of the first that
+// names this relay, 0 if neither does, and how many lookup relays answered
+// to the end about both.
+func (f *Finder) elsewhere(ctx context.Context, pk nostr.PubKey, lookup []string) (nostr.Kind, int) {
+	kinds := []nostr.Kind{nostr.KindFollowList, nostr.KindDMRelayList}
+	filter := nostr.Filter{Kinds: kinds, Authors: []nostr.PubKey{pk}, Limit: 4}
+	newest := map[nostr.Kind]nostr.Event{}
+	take := func(e nostr.Event) {
+		if e.PubKey != pk || (e.Kind != nostr.KindFollowList && e.Kind != nostr.KindDMRelayList) || !e.CheckID() || !e.VerifySignature() {
+			return
+		}
+		if old, ok := newest[e.Kind]; !ok || newer(e, old) {
+			newest[e.Kind] = e
+		}
+	}
+	if f.Local != nil {
+		for e := range f.Local(filter) {
+			take(e)
+		}
+	}
+	// one question per kind, at once: a follow list too large for what is
+	// read from a relay ends that answer, and must not hide the DM relays
+	replies := make([][]reply, len(kinds))
+	var wg sync.WaitGroup
+	for i, k := range kinds {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			one := nostr.Filter{Kinds: []nostr.Kind{k}, Authors: []nostr.PubKey{pk}, Limit: 2}
+			replies[i] = f.ask(ctx, false, lookup, one, f.wait(), 4)
+		}()
+	}
+	wg.Wait()
+	both := map[string]int{}
+	for _, rs := range replies {
+		for _, r := range rs {
+			if r.ok {
+				both[r.url]++
+			}
+			for _, e := range r.events {
+				take(e)
+			}
+		}
+	}
+	answered := 0
+	for _, n := range both {
+		if n == len(kinds) {
+			answered++
+		}
+	}
+	for _, k := range kinds {
+		if e, ok := newest[k]; ok && Names(e, f.Relay) {
+			return k, answered
+		}
+	}
+	return 0, answered
+}
+
+// Names reports whether e, a follow list or a DM relay list, names relay:
+// a follow list in its content, a JSON object with relay addresses as keys
+// (with any read and write flags), a DM relay list in its "relay" tags.
+func Names(e nostr.Event, relay string) bool {
+	switch e.Kind {
+	case nostr.KindFollowList:
+		var m map[string]json.RawMessage
+		if json.Unmarshal([]byte(e.Content), &m) != nil {
+			return false
+		}
+		for u := range m {
+			if same(u, relay) {
+				return true
+			}
+		}
+	case nostr.KindDMRelayList:
+		for _, t := range e.Tags {
+			if len(t) >= 2 && t[0] == "relay" && same(t[1], relay) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // outside reports whether a relay address from somebody's list is one to

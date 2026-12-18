@@ -742,3 +742,66 @@ func TestSponsorsOfAndPaid(t *testing.T) {
 		t.Fatalf("Paid: payer %v, sponsored key that drew %v, stranger %v", l.Paid(alice), l.Paid(f), l.Paid(stranger))
 	}
 }
+
+// A key whose balance ran out is reminded once a week, four times, from
+// when the "out" warning went; a payment ends it, and a key warned before
+// the time was kept gets none.
+func TestDueOut(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	l := NewLedger(DefaultPrices())
+	l.Now = func() time.Time { return now }
+	pk, old := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	l.Credit(pk, 1000)
+	l.Credit(old, 1000)
+	l.mu.Lock()
+	l.accounts[pk].Balance, l.accounts[pk].Warned, l.accounts[pk].OutAt = 0, "out", now.Unix()
+	l.accounts[old].Balance, l.accounts[old].Warned = 0, "out"
+	l.mu.Unlock()
+	week := 7 * 24 * time.Hour
+	var got []int
+	for h := 0; h <= 24*7*6; h++ {
+		at := now.Add(time.Duration(h) * time.Hour)
+		for _, o := range l.DueOut(at, week, 4) {
+			if o.Key != pk {
+				t.Fatalf("reminded %s", o.Key.Hex())
+			}
+			if want := now.Add(time.Duration(o.N) * week); !at.Equal(want) {
+				t.Fatalf("reminder %d at %v, want %v", o.N, at, want)
+			}
+			got = append(got, o.N)
+		}
+	}
+	if len(got) != 4 || got[3] != 4 {
+		t.Fatalf("reminders %v", got)
+	}
+	// after a while down, only the latest one that is due
+	l.mu.Lock()
+	l.accounts[pk].OutNotes = 0
+	l.mu.Unlock()
+	if d := l.DueOut(now.Add(3*week+time.Hour), week, 4); len(d) != 1 || d[0].N != 3 {
+		t.Fatalf("after a gap: %+v", d)
+	}
+	l.Credit(pk, 100_000)
+	if a, _ := l.Account(pk); a.OutAt != 0 || a.OutNotes != 0 || a.Warned != "" {
+		t.Fatalf("after a payment: %+v", a)
+	}
+	if d := l.DueOut(now.Add(100*week), week, 4); len(d) != 0 {
+		t.Fatalf("after a payment: %v", d)
+	}
+}
+
+// The flush that finds a balance spent notes when it said so.
+func TestOutWarningNotesItsTime(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	l := NewLedger(DefaultPrices())
+	l.Now = func() time.Time { return now }
+	pk := nostr.GetPublicKey(nostr.Generate())
+	l.Credit(pk, 10)
+	var states []string
+	l.Warn = func(_ nostr.PubKey, st string, _ Account) { states = append(states, st) }
+	l.Use(pk, Usage{Served: 1 << 30})
+	l.Flush()
+	if a, _ := l.Account(pk); a.Warned != "out" || a.OutAt != now.Unix() || len(states) != 1 {
+		t.Fatalf("%+v %v", a, states)
+	}
+}

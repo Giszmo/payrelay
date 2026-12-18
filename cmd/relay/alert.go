@@ -163,8 +163,36 @@ func warnText(relay, joinURL string, pk nostr.PubKey, state string, a billing.Ac
 	} else {
 		s = fmt.Sprintf("Your prepaid balance on %s is %s, which lasts about %.0f more days at your use this week%s.", relay, web.Dollars(billing.USD(a.Balance)), days, why)
 	}
-	if joinURL != "" {
-		s += "\nTop up: " + joinURL + "?npub=" + nip19.EncodeNpub(pk)
+	return s + memberLinks(joinURL, pk)
+}
+
+// memberLinks points a member whose balance runs low or ran out to what it
+// pays for, where it can make that less, and to a top-up; "" without a
+// member page.
+func memberLinks(joinURL string, pk nostr.PubKey) string {
+	if joinURL == "" {
+		return ""
+	}
+	page := joinURL + "?npub=" + nip19.EncodeNpub(pk)
+	return "\nWhat you pay for, and tools to remove big, old or other people's events or stop paying for them (sign in first): " + page + "#stored" +
+		"\nTop up: " + page
+}
+
+// outSubject and outText word the n-th of most reminders, every apart,
+// that a's balance ran out, said at now. keep is how long the relay keeps
+// what nobody pays for (-unpaid-keep, 0: for good).
+func outSubject(relay string) string { return relay + ": your balance is still empty" }
+
+func outText(relay, joinURL string, pk nostr.PubKey, a billing.Account, n, most int, every, keep time.Duration, now time.Time) string {
+	s := fmt.Sprintf("Your prepaid balance on %s ran out %s ago. Unless a member who sponsors you has room for you in their sponsor pool, you can only read there, and only while it is not busy.", relay, web.Span(now.Sub(time.Unix(a.OutAt, 0))))
+	if keep > 0 && a.UnpaidSince > 0 {
+		s += fmt.Sprintf(" From %s the relay removes the events you stored that nobody asked for in the %s before.", time.Unix(a.UnpaidSince, 0).Add(keep).UTC().Format("2 January 2006"), web.Span(keep))
+	}
+	s += memberLinks(joinURL, pk)
+	if n >= most {
+		s += "\nThis is the last of these reminders."
+	} else {
+		s += fmt.Sprintf("\nThis is reminder %d of %d, one every %s. Choose \"Don't notify me\" on the member page to stop them.", n, most, web.Span(every))
 	}
 	return s
 }
@@ -326,7 +354,7 @@ func (s *sponsorNote) send(n notify.Note, commit func() error) notify.Outcome {
 	switch {
 	case !f.Looked:
 		return notify.NotSent // the lookup relays are down: asked again another day
-	case f.Listed:
+	case f.Uses():
 		return notify.NoNeed
 	}
 	room := s.Room(pk)

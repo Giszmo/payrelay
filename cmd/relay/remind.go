@@ -67,7 +67,7 @@ func (s *listReminder) send(pk nostr.PubKey, commit func() error) notify.Outcome
 		// the lookup relays are down or slow: a member that did add the
 		// relay is not told to
 		return notify.NotSent
-	case f.Listed:
+	case f.Uses():
 		return notify.NoNeed
 	}
 	subject, text := remindText(s.Relay, s.Address, s.JoinURL, s.Every, s.Max, s.Stop)

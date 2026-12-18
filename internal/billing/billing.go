@@ -36,6 +36,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -231,6 +232,10 @@ type Account struct {
 	// Warned is the last balance warning sent ("low" or "out"); a payment
 	// clears it, so each warning goes out once per crossing.
 	Warned string `json:"warned,omitempty"`
+	// OutAt is when the "out" warning went out, unix seconds, and OutNotes
+	// how many reminders of it followed (see DueOut). A payment clears both.
+	OutAt    int64 `json:"out_at,omitempty"`
+	OutNotes int   `json:"out_notes,omitempty"`
 	// UnpaidSince is when nobody began to pay for what the key keeps
 	// stored, unix seconds: the first flush that charged it something
 	// neither its balance nor a sponsor's pool covered in full. The first
@@ -711,7 +716,7 @@ func (l *Ledger) creditLocked(pk nostr.PubKey, a *Account, amt int64) {
 	if amt > 0 {
 		debt := min(max(-a.Balance, 0), amt)
 		pool = int64(l.Share * float64(amt-debt))
-		a.Warned = ""
+		a.Warned, a.OutAt, a.OutNotes = "", 0, 0
 	}
 	now := l.Now()
 	a.Balance += amt - pool
@@ -874,6 +879,9 @@ func (l *Ledger) Flush() []Charge {
 			c.Paid[pk] = amt
 			if st := l.warnStateLocked(a, now); st != "" && st != a.Warned {
 				a.Warned = st
+				if st == "out" {
+					a.OutAt = now.Unix()
+				}
 				warn = append(warn, warning{pk, st, l.copyLocked(a)})
 			}
 		} else {
@@ -1047,6 +1055,42 @@ func (l *Ledger) tellLapsed(adopted int, lapsed []lapse) {
 		log.Printf("pool: $%.6f of the $%.6f that %s put into its sponsor pool on %s were not drawn in %s and are the relay's now",
 			USD(x.part.Left), USD(x.part.In), x.pk.Hex(), time.Unix(x.part.At, 0).UTC().Format("2006-01-02"), span)
 	}
+}
+
+// Out is a key whose balance ran out and that is due a reminder of it: the
+// N-th since the "out" warning.
+type Out struct {
+	Key     nostr.PubKey
+	N       int
+	Account Account
+}
+
+// DueOut lists the keys whose balance ran out and that are due a reminder
+// of it: the N-th once N times every passed since the "out" warning, up to
+// most. A key that missed some, while the relay was down, gets the latest
+// one only. Each one listed counts as reminded from now on, so the caller
+// sends it right away. A key whose "out" warning predates OutAt gets none.
+func (l *Ledger) DueOut(now time.Time, every time.Duration, most int) []Out {
+	if every <= 0 || most <= 0 {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []Out
+	for pk, a := range l.accounts {
+		if a.Warned != "out" || a.OutAt == 0 || a.OutNotes >= most || a.Balance > 0 {
+			continue
+		}
+		due := min(int(now.Sub(time.Unix(a.OutAt, 0))/every), most)
+		if due <= a.OutNotes {
+			continue
+		}
+		a.OutNotes = due
+		l.dirty = true
+		out = append(out, Out{Key: pk, N: a.OutNotes, Account: l.copyLocked(a)})
+	}
+	slices.SortFunc(out, func(x, y Out) int { return strings.Compare(x.Key.Hex(), y.Key.Hex()) })
+	return out
 }
 
 // warnStateLocked is "out" for a spent balance, "low" for one that lasts less

@@ -165,6 +165,7 @@ invoices you settle with `curl -X POST http://127.0.0.1:7447/api/fake/settle/<ha
 | `-btc-usd` / `-price-feed` | mempool.space | fixed BTC price, or a feed answering `{"USD": price}` every 10 min |
 | `-price-file` | `btc-price.json` | keeps the last price the feed gave, for a restart while the feed does not answer; `""` starts without a price |
 | `-low-days` | 7 | warn members whose balance lasts less than this at last week's use |
+| `-out-remind-every`, `-out-reminders` | 168h, 4 | after the warning that a balance ran out, remind the member this often, this many times; a payment ends it (0: no reminders) |
 | `-smtp-addr`, `-smtp-user`, `-smtp-password-file`, `-smtp-from` | | offer email notifications |
 | `-stranger-max`, `-strangers` | 20000, `auto` | how many non-members may read, `on`/`off` to force |
 | `-lane` | `lane.json` | stranger notes taken through the lane; `""` turns the lane off |
@@ -358,11 +359,17 @@ State lives in the working directory (paths are flags):
   message and logs which relays took it. A funding
   operation in progress also makes phoenixd refuse payments, for seconds;
   the relay cannot see that.
-- **Members are notified** the way they chose on the member page: NIP-17 or
-  NIP-04 DM (sent to their DM or inbox relays and stored on this relay too),
-  email, or not at all (the default). Nostr has no reliable DM, so the relay
-  asks instead of guessing. Messages: payment received, balance low, balance
-  ran out.
+- **Members are notified** the way they chose on the member page: NIP-17
+  DM (the default), NIP-04 DM (both sent to their DM or inbox relays and
+  stored on this relay too), email, or not at all. Messages: payment
+  received, balance low (`-low-days`), balance ran out, and then a reminder
+  every `-out-remind-every`, `-out-reminders` times, until a payment. The
+  balance messages point to the member page's list of what the member pays
+  for.
+- **Relay-list reminders** (`-remind-list-every`) and notes to sponsored
+  keys skip a key whose client uses the relay: its relay list names it, or,
+  failing that, its newest follow list does in its content (how clients
+  named relays before NIP-65) or its DM relays (kind 10050) do.
 - **Logs** worth watching: `billing:` per flush, `public reads:` hourly (connections, queries and events members paid for, and how often a budget, an address's share or the places ran out), `pay: credited`, `pay: no invoice for`, `capacity:`,
   `allotment`, the 5-second `strained=` line with stranger counts, and the
   hourly `lane:` line: stranger notes accepted, refused by reason, and swept.

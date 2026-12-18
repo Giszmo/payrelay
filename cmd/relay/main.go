@@ -196,6 +196,8 @@ func main() {
 	remindEvery := flag.Duration("remind-list-every", 7*24*time.Hour, "remind a member that has a balance and whose relay list does not name the relay to add it, the way it chose to be notified and as a NIP-17 DM from the relay's key when it never chose: once in this time per key at most, the first time this long after its last payment; never a member that answered a reminder in private, reported or muted the relay's key or chose not to be notified; needs -relay-url and -list-relays (0: nobody is reminded)")
 	remindMax := flag.Int("remind-list-max", 3, "how many reminders for -remind-list-every one member gets in all; a payment does not start the count again (0: no end)")
 	remindPerPass := flag.Int("remind-list-per-pass", 5, "how many members are reminded for -remind-list-every in one pass at most")
+	outEvery := flag.Duration("out-remind-every", 7*24*time.Hour, "remind a member whose balance ran out this long after the warning, and again as long after each reminder (0: never)")
+	outMost := flag.Int("out-reminders", 4, "how many reminders for -out-remind-every one member gets after its balance ran out; a payment starts the count again")
 	remindPass := flag.Duration("remind-list-pass", time.Hour, "how often a pass is made for -remind-list-every: the members that are due are looked up, at most four times as many as -remind-list-per-pass; the first pass comes two minutes after the start, or this long after it if that is less")
 	remindedPath := flag.String("reminded", "reminded.json", "which member was reminded for -remind-list-every, and when")
 	watchEvery := flag.Duration("watch-every", 15*time.Minute, "how often -watch-relays and this relay's own store are asked for what is sent to the relay's key: private messages, public replies, reports (kind 1984) and public mute lists that name it; what is new is logged (\"watch:\") and sent to the admin; needs -relay-key (0: nobody looks)")
@@ -512,6 +514,16 @@ func main() {
 				days, why := warnDays(ledger, a, time.Now(), priceDay)
 				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a, days, why, unpaidRule(*unpaidKeep)))
 			}
+			if *outEvery > 0 && *outMost > 0 {
+				go func() {
+					for range time.Tick(10 * time.Minute) {
+						for _, o := range ledger.DueOut(time.Now(), *outEvery, *outMost) {
+							log.Printf("notify %s: balance still empty, reminder %d of %d", o.Key.Hex(), o.N, *outMost)
+							nt.Send(o.Key, outSubject(*relayName), outText(*relayName, cfg.JoinURL, o.Key, o.Account, o.N, *outMost, *outEvery, *unpaidKeep, time.Now()))
+						}
+					}
+				}()
+			}
 
 			var backend pay.Backend
 			var fake *pay.Fake
@@ -651,7 +663,7 @@ func main() {
 							cancel()
 							// only when the lookup relays answered: if they are
 							// down, members that did add the relay are not told to
-							hint = f.Looked && !f.Listed
+							hint = f.Looked && !f.Uses()
 						}
 						if hint {
 							text += "\n\n" + addHint(finder.Relay, cfg.JoinURL)
