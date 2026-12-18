@@ -92,7 +92,7 @@ h1 { font-size: clamp(2.5rem, 6.6vw, 4.6rem); line-height: 1.02; color: var(--tu
   </nav>
   <div class="wrap hero-grid">
     <div>
-      <h1>The Nostr relay you pay for by use</h1>
+      <h1>The relay your sats pay for, so your data doesn't.</h1>
       <p class="lede">{{.Name}} is a paid Nostr relay without a subscription. Top up a balance over Lightning, and it is charged for what you store, download and query. Your balance does not expire.{{if .MedianUSD}} We estimate a typical member's use at about {{money .MedianUSD}} a month.{{end}}{{if .Sheet.Share}} Of every top-up, {{pct .Sheet.Share}} sponsors the people you follow, so they can publish here too.{{end}}</p>
       <div class="addr"><code id="relay">{{.RelayURL}}</code><button type="button" id="copy">Copy address</button></div>
       <p class="actions"><a class="btn" href="{{.MemberURL}}">Become a member</a> <span>From {{if .Sheet.MinUSD}}{{dollars .Sheet.MinUSD}}{{else}}{{num .Sheet.Min 0}} sats{{end}}. No subscription.</span></p>
