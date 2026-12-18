@@ -374,3 +374,35 @@ func TestLoadRefusesABrokenFile(t *testing.T) {
 		t.Fatal("Load where nothing can be written: no error")
 	}
 }
+
+func TestRemindersEndAfterMax(t *testing.T) {
+	e := newRemindEnv(t)
+	e.r.Max = 3
+	pk := e.member(0)
+	for i := range 3 {
+		if n := e.r.Pass(); n != 1 {
+			t.Fatalf("reminder %d: %d sent", i+1, n)
+		}
+		e.now = e.now.Add(week)
+	}
+	// a payment does not start the count again
+	e.members[0].LastPaid = e.now.Add(-2 * week)
+	for range 3 {
+		if n := e.r.Pass(); n != 0 {
+			t.Fatalf("%d more after the third", n)
+		}
+		e.now = e.now.Add(week)
+	}
+	if got := e.file()[pk.Hex()]; got.N != 3 || len(e.sent) != 3 {
+		t.Errorf("the file says %+v, %d sent", got, len(e.sent))
+	}
+	// a restart keeps the count
+	e.r = e.reminder()
+	e.r.Max = 3
+	if err := e.r.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.r.Pass(); n != 0 {
+		t.Errorf("%d after a restart", n)
+	}
+}

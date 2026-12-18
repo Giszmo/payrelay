@@ -378,15 +378,20 @@ func onceIn(d time.Duration) string {
 // remindText reminds a paying member whose relay list does not name the
 // relay of the step that is left: address is the relay as it goes into a
 // list, joinURL the member page, every the least time between two
-// reminders; stop says whether an answer "stop" is read.
-func remindText(relay, address, joinURL string, every time.Duration, stop bool) (subject, text string) {
+// reminders, max how many a key gets in all (0: no end); stop says
+// whether an answer "stop" is read.
+func remindText(relay, address, joinURL string, every time.Duration, max int, stop bool) (subject, text string) {
 	addr := strings.TrimSuffix(address, "/")
 	text = fmt.Sprintf("Your relay list does not name %s yet. Until it does, your client does not publish your notes here and other clients do not look for them here, so your top-up does little.", relay)
 	text += "\n\nTo use it, open the relay settings of your client and add " + addr + " as a relay you write to and read from."
 	if joinURL != "" {
 		text += "\nMore: " + joinURL + "#add"
 	}
-	text += fmt.Sprintf("\n\n%s reminds you of this at most %s, until the relay is in your list.", relay, onceIn(every))
+	if max > 0 {
+		text += fmt.Sprintf("\n\n%s reminds you of this at most %s and %d times in all, until the relay is in your list.", relay, onceIn(every), max)
+	} else {
+		text += fmt.Sprintf("\n\n%s reminds you of this at most %s, until the relay is in your list.", relay, onceIn(every))
+	}
 	// "stop" is read only where it is sent to the relay's key on Nostr: a
 	// member that is reminded by email is told the way that works for it
 	switch {

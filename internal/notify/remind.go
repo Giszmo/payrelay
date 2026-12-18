@@ -29,6 +29,10 @@ type Reminder struct {
 	// Every is the least time between two reminders to one key, and
 	// between a key's last payment and its first one (0: 7 days).
 	Every time.Duration
+	// Max is how many reminders one key gets in all (0: no end). A
+	// payment does not start the count again: anybody can pay into a
+	// stranger's key.
+	Max int
 	// PerPass is how many reminders one pass sends at most (0: 5), Looks
 	// how many keys it looks at, written to or not (0: 20): each look asks
 	// public relays for the key's relay list.
@@ -209,9 +213,9 @@ func (r *Reminder) change(f, undo func()) error {
 // due reports whether a key whose last payment was at paid and whose
 // record is rec is to be reminded at now: not within Every of its last
 // payment, which brought it the greeting, nor within Every of its last
-// reminder.
+// reminder, nor once it had Max of them.
 func (r *Reminder) due(rec *reminded, paid, now time.Time) bool {
-	if rec != nil && rec.Stop {
+	if rec != nil && (rec.Stop || (r.Max > 0 && rec.N >= r.Max)) {
 		return false
 	}
 	last := paid

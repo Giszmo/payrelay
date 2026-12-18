@@ -20,6 +20,8 @@ type listReminder struct {
 	// Stop: answers to the relay's key are read, so the reminder may say
 	// that "stop" ends it.
 	Stop bool
+	// Max is how many reminders a key gets in all, for the text (0: no end).
+	Max int
 	// Wait is how long the lookup of a relay list may take (0: 25 s).
 	Wait time.Duration
 	Find func(ctx context.Context, pk nostr.PubKey) relaylist.Found
@@ -68,7 +70,7 @@ func (s *listReminder) send(pk nostr.PubKey, commit func() error) notify.Outcome
 	case f.Listed:
 		return notify.NoNeed
 	}
-	subject, text := remindText(s.Relay, s.Address, s.JoinURL, s.Every, s.Stop)
+	subject, text := remindText(s.Relay, s.Address, s.JoinURL, s.Every, s.Max, s.Stop)
 	if err := commit(); err != nil {
 		log.Printf("remind %s: not sent: %v", pk.Hex(), err)
 		return notify.NotSent

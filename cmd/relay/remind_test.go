@@ -17,7 +17,7 @@ import (
 )
 
 func TestRemindTextNamesTheStepAndHowToStop(t *testing.T) {
-	subject, text := remindText("Mammut", "wss://mammut.example/", "https://mammut.example/member", 7*24*time.Hour, true)
+	subject, text := remindText("Mammut", "wss://mammut.example/", "https://mammut.example/member", 7*24*time.Hour, 0, true)
 	if subject != "Mammut: one step is left" {
 		t.Errorf("subject %q", subject)
 	}
@@ -33,12 +33,15 @@ func TestRemindTextNamesTheStepAndHowToStop(t *testing.T) {
 		}
 	}
 	// nobody reads answers: it must not say that stop works
-	_, text = remindText("Mammut", "wss://mammut.example/", "https://mammut.example/member", 36*time.Hour, false)
+	_, text = remindText("Mammut", "wss://mammut.example/", "https://mammut.example/member", 36*time.Hour, 0, false)
 	if strings.Contains(text, `"stop"`) || !strings.Contains(text, `choose "Don't notify me" on https://mammut.example/member`) || !strings.Contains(text, "at most once in 36 hours") {
 		t.Errorf("without a watcher:\n%s", text)
 	}
-	if _, text = remindText("Mammut", "wss://mammut.example/", "", 3*24*time.Hour, false); strings.Contains(text, "More:") || strings.Contains(text, "notify") || !strings.Contains(text, "once in 3 days") {
+	if _, text = remindText("Mammut", "wss://mammut.example/", "", 3*24*time.Hour, 0, false); strings.Contains(text, "More:") || strings.Contains(text, "notify") || !strings.Contains(text, "once in 3 days") {
 		t.Errorf("without a page:\n%s", text)
+	}
+	if _, text = remindText("Mammut", "wss://mammut.example/", "", 7*24*time.Hour, 3, true); !strings.Contains(text, "at most once a week and 3 times in all, until the relay is in your list.") {
+		t.Errorf("with an end:\n%s", text)
 	}
 }
 

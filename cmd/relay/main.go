@@ -194,6 +194,7 @@ func main() {
 	tellReminders := flag.Int("tell-sponsored-reminders", 3, "how many reminders in a row a sponsored key gets at most; a new sponsor or a sponsor's top-up starts the count again")
 	toldPath := flag.String("told", "told.json", "which sponsored key was told of which sponsor, and when")
 	remindEvery := flag.Duration("remind-list-every", 7*24*time.Hour, "remind a member that has a balance and whose relay list does not name the relay to add it, the way it chose to be notified and as a NIP-17 DM from the relay's key when it never chose: once in this time per key at most, the first time this long after its last payment; never a member that answered a reminder in private, reported or muted the relay's key or chose not to be notified; needs -relay-url and -list-relays (0: nobody is reminded)")
+	remindMax := flag.Int("remind-list-max", 3, "how many reminders for -remind-list-every one member gets in all; a payment does not start the count again (0: no end)")
 	remindPerPass := flag.Int("remind-list-per-pass", 5, "how many members are reminded for -remind-list-every in one pass at most")
 	remindPass := flag.Duration("remind-list-pass", time.Hour, "how often a pass is made for -remind-list-every: the members that are due are looked up, at most four times as many as -remind-list-per-pass; the first pass comes two minutes after the start, or this long after it if that is less")
 	remindedPath := flag.String("reminded", "reminded.json", "which member was reminded for -remind-list-every, and when")
@@ -615,8 +616,8 @@ func main() {
 					}
 					var err error
 					reminder, err = newReminder(*remindedPath, *remindEvery, *remindPerPass,
-						&listReminder{Relay: *relayName, Address: finder.Relay, JoinURL: cfg.JoinURL, Every: *remindEvery, Find: finder.Find, Greet: nt.Greet},
-						&notify.Reminder{Members: ledger.FundedKeys, Looks: 4 * *remindPerPass}, watcher,
+						&listReminder{Relay: *relayName, Address: finder.Relay, JoinURL: cfg.JoinURL, Every: *remindEvery, Max: *remindMax, Find: finder.Find, Greet: nt.Greet},
+						&notify.Reminder{Members: ledger.FundedKeys, Max: *remindMax, Looks: 4 * *remindPerPass}, watcher,
 						func(pk nostr.PubKey) bool { return nt.Refuses(pk) || listed.Banned(pk) }, hold)
 					if err != nil {
 						log.Fatalf("-reminded: %v", err)
