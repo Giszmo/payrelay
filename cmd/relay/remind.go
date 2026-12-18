@@ -70,7 +70,7 @@ func (s *listReminder) send(pk nostr.PubKey, commit func() error) notify.Outcome
 	case f.Uses():
 		return notify.NoNeed
 	}
-	subject, text := remindText(s.Relay, s.Address, s.JoinURL, s.Every, s.Max, s.Stop)
+	subject, text := remindText(s.Relay, s.Address, s.JoinURL, pk, s.Every, s.Max, s.Stop)
 	if err := commit(); err != nil {
 		log.Printf("remind %s: not sent: %v", pk.Hex(), err)
 		return notify.NotSent

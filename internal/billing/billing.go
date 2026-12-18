@@ -236,6 +236,10 @@ type Account struct {
 	// how many reminders of it followed (see DueOut). A payment clears both.
 	OutAt    int64 `json:"out_at,omitempty"`
 	OutNotes int   `json:"out_notes,omitempty"`
+	// Linked says the last balance warning pointed to the member page's
+	// tools for what the key pays for; one sent before they existed is
+	// sent once more (Unlinked). A payment clears it with Warned.
+	Linked bool `json:"linked,omitempty"`
 	// UnpaidSince is when nobody began to pay for what the key keeps
 	// stored, unix seconds: the first flush that charged it something
 	// neither its balance nor a sponsor's pool covered in full. The first
@@ -716,7 +720,7 @@ func (l *Ledger) creditLocked(pk nostr.PubKey, a *Account, amt int64) {
 	if amt > 0 {
 		debt := min(max(-a.Balance, 0), amt)
 		pool = int64(l.Share * float64(amt-debt))
-		a.Warned, a.OutAt, a.OutNotes = "", 0, 0
+		a.Warned, a.OutAt, a.OutNotes, a.Linked = "", 0, 0, false
 	}
 	now := l.Now()
 	a.Balance += amt - pool
@@ -878,7 +882,7 @@ func (l *Ledger) Flush() []Charge {
 			a.UnpaidSince = 0
 			c.Paid[pk] = amt
 			if st := l.warnStateLocked(a, now); st != "" && st != a.Warned {
-				a.Warned = st
+				a.Warned, a.Linked = st, true
 				if st == "out" {
 					a.OutAt = now.Unix()
 				}
@@ -1088,6 +1092,38 @@ func (l *Ledger) DueOut(now time.Time, every time.Duration, most int) []Out {
 		a.OutNotes = due
 		l.dirty = true
 		out = append(out, Out{Key: pk, N: a.OutNotes, Account: l.copyLocked(a)})
+	}
+	slices.SortFunc(out, func(x, y Out) int { return strings.Compare(x.Key.Hex(), y.Key.Hex()) })
+	return out
+}
+
+// Unlinked lists the keys whose last balance warning went out before the
+// warnings pointed to the member page's tools, so that they get it once
+// more, and marks them as warned with them: the caller sends each one
+// right away. A key whose "out" warning predates OutAt gets the day of its
+// last own use, the day it ran out, as OutAt, and the reminders it would
+// have had since then count as sent, so DueOut goes on with the next one.
+func (l *Ledger) Unlinked(every time.Duration, most int) []Out {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.Now()
+	var out []Out
+	for pk, a := range l.accounts {
+		if a.Warned == "" || a.Linked {
+			continue
+		}
+		a.Linked = true
+		l.dirty = true
+		if a.Warned == "out" && a.OutAt == 0 {
+			a.OutAt = now.Unix()
+			if len(a.Used) > 0 {
+				a.OutAt = min(slices.Max(slices.Collect(maps.Keys(a.Used)))*86400, a.OutAt)
+			}
+			if every > 0 && most > 0 {
+				a.OutNotes = min(int(now.Sub(time.Unix(a.OutAt, 0))/every), most)
+			}
+		}
+		out = append(out, Out{Key: pk, Account: l.copyLocked(a)})
 	}
 	slices.SortFunc(out, func(x, y Out) int { return strings.Compare(x.Key.Hex(), y.Key.Hex()) })
 	return out

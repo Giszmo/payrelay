@@ -514,6 +514,15 @@ func main() {
 				days, why := warnDays(ledger, a, time.Now(), priceDay)
 				nt.Send(pk, warnSubject(*relayName, state), warnText(*relayName, cfg.JoinURL, pk, state, a, days, why, unpaidRule(*unpaidKeep)))
 			}
+			// warnings sent before they pointed to the member page's tools
+			// go out once more, with them
+			go func() {
+				time.Sleep(time.Minute)
+				for _, o := range ledger.Unlinked(*outEvery, *outMost) {
+					log.Printf("notify %s: balance warning %q once more, with the member page", o.Key.Hex(), o.Account.Warned)
+					ledger.Warn(o.Key, o.Account.Warned, o.Account)
+				}
+			}()
 			if *outEvery > 0 && *outMost > 0 {
 				go func() {
 					for range time.Tick(10 * time.Minute) {
@@ -655,7 +664,7 @@ func main() {
 						firstPayments.Add(1)
 					}
 					go func() { // the lookup takes seconds, and whoever settled the invoice does not wait for it
-						subject, text := *relayName+": payment received", receiptText(*relayName, sats, value)
+						subject, text := *relayName+": payment received", receiptText(*relayName, sats, value)+storedLink(cfg.JoinURL, pk)
 						hint := false
 						if finder != nil {
 							ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

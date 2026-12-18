@@ -174,8 +174,16 @@ func memberLinks(joinURL string, pk nostr.PubKey) string {
 		return ""
 	}
 	page := joinURL + "?npub=" + nip19.EncodeNpub(pk)
-	return "\nWhat you pay for, and tools to remove big, old or other people's events or stop paying for them (sign in first): " + page + "#stored" +
-		"\nTop up: " + page
+	return storedLink(joinURL, pk) + "\nTop up: " + page
+}
+
+// storedLink is the line that points pk to what it pays for on the member
+// page, "" without one.
+func storedLink(joinURL string, pk nostr.PubKey) string {
+	if joinURL == "" {
+		return ""
+	}
+	return "\nWhat you pay for, and tools to remove big, old or other people's events or stop paying for them (sign in first): " + joinURL + "?npub=" + nip19.EncodeNpub(pk) + "#stored"
 }
 
 // outSubject and outText word the n-th of most reminders, every apart,
@@ -408,12 +416,12 @@ func onceIn(d time.Duration) string {
 // list, joinURL the member page, every the least time between two
 // reminders, max how many a key gets in all (0: no end); stop says
 // whether an answer "stop" is read.
-func remindText(relay, address, joinURL string, every time.Duration, max int, stop bool) (subject, text string) {
+func remindText(relay, address, joinURL string, pk nostr.PubKey, every time.Duration, max int, stop bool) (subject, text string) {
 	addr := strings.TrimSuffix(address, "/")
 	text = fmt.Sprintf("Your relay list does not name %s yet. Until it does, your client does not publish your notes here and other clients do not look for them here, so your top-up does little.", relay)
 	text += "\n\nTo use it, open the relay settings of your client and add " + addr + " as a relay you write to and read from."
 	if joinURL != "" {
-		text += "\nMore: " + joinURL + "#add"
+		text += "\nMore: " + joinURL + "#add" + storedLink(joinURL, pk)
 	}
 	if max > 0 {
 		text += fmt.Sprintf("\n\n%s reminds you of this at most %s and %d times in all, until the relay is in your list.", relay, onceIn(every), max)

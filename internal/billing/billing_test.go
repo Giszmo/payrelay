@@ -801,7 +801,62 @@ func TestOutWarningNotesItsTime(t *testing.T) {
 	l.Warn = func(_ nostr.PubKey, st string, _ Account) { states = append(states, st) }
 	l.Use(pk, Usage{Served: 1 << 30})
 	l.Flush()
-	if a, _ := l.Account(pk); a.Warned != "out" || a.OutAt != now.Unix() || len(states) != 1 {
+	if a, _ := l.Account(pk); a.Warned != "out" || a.OutAt != now.Unix() || !a.Linked || len(states) != 1 {
 		t.Fatalf("%+v %v", a, states)
+	}
+}
+
+// Warnings sent before they pointed to the member page go out once more:
+// an "out" key from before OutAt gets the day of its last use, with the
+// reminders since then counted, and a payment makes the next warning new.
+func TestUnlinked(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	l := NewLedger(DefaultPrices())
+	l.Now = func() time.Time { return now }
+	low, out, fresh := nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate()), nostr.GetPublicKey(nostr.Generate())
+	for _, pk := range []nostr.PubKey{low, out, fresh} {
+		l.Credit(pk, 1000)
+	}
+	week := 7 * 24 * time.Hour
+	ranOut := now.Add(-11 * 24 * time.Hour)
+	l.mu.Lock()
+	l.accounts[low].Warned = "low"
+	l.accounts[out].Balance, l.accounts[out].Warned = 0, "out"
+	l.accounts[out].Used.Add(ranOut.Add(-2*24*time.Hour), 5)
+	l.accounts[out].Used.Add(ranOut, 5)
+	l.accounts[fresh].Warned, l.accounts[fresh].Linked = "low", true
+	l.mu.Unlock()
+	got := l.Unlinked(week, 4)
+	if len(got) != 2 {
+		t.Fatalf("listed %+v", got)
+	}
+	for _, o := range got {
+		switch o.Key {
+		case low:
+			if o.Account.Warned != "low" || o.Account.OutAt != 0 {
+				t.Fatalf("low: %+v", o.Account)
+			}
+		case out:
+			if day := ranOut.Unix() / 86400 * 86400; o.Account.Warned != "out" || o.Account.OutAt != day || o.Account.OutNotes != 1 {
+				t.Fatalf("out: %+v, want OutAt %d and 1 note", o.Account, day)
+			}
+		default:
+			t.Fatalf("listed %s", o.Key.Hex())
+		}
+	}
+	if again := l.Unlinked(week, 4); len(again) != 0 {
+		t.Fatalf("twice: %+v", again)
+	}
+	// the next weekly one is the second, a week after the first was due
+	if d := l.DueOut(now, week, 4); len(d) != 0 {
+		t.Fatalf("right after: %+v", d)
+	}
+	a, _ := l.Account(out)
+	if d := l.DueOut(time.Unix(a.OutAt, 0).Add(2*week), week, 4); len(d) != 1 || d[0].N != 2 {
+		t.Fatalf("two weeks after: %+v", d)
+	}
+	l.Credit(low, 100)
+	if a, _ := l.Account(low); a.Linked || a.Warned != "" {
+		t.Fatalf("after a payment: %+v", a)
 	}
 }
