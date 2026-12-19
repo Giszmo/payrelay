@@ -756,7 +756,7 @@ func (s *Server) home(w http.ResponseWriter, r *http.Request) {
 	s.Funnel.saw(&s.Funnel.Home, s.addr(r))
 	v := s.view(r)
 	v.Canonical = v.HomeURL + "/"
-	v.Title = v.Name + ": a paid Nostr relay, billed by use"
+	v.Title = v.Name + ": the Nostr relay your sats pay for, so your data doesn't"
 	v.Desc = v.Name + " is a paid Nostr relay without a subscription. Top up over Lightning, and your balance is charged only for what you store, download and query. It does not expire."
 	if v.MedianUSD > 0 {
 		v.Desc += fmt.Sprintf(" We estimate a typical member's use at about %s a month.", money(v.MedianUSD))

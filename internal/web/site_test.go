@@ -49,7 +49,7 @@ func TestHomePageSaysAddressAndPrices(t *testing.T) {
 		`<link rel="canonical" href="https://relay.example/">`,
 		`<code id="relay">wss://relay.example</code>`,
 		`href="https://pay.example/member"`,
-		`<title>test: a paid Nostr relay`,
+		`<title>test: the Nostr relay your sats pay for`,
 		`up to 32 MB`, `up to 512 kB`, `up to 280 characters`, `after 7 days`, `older than 30 days`, `Everyone can read`,
 		// half of the suggested $1 is the member's, and the median month costs 3.6 cents
 		`A top-up of $1.00 puts $0.50 on your balance. That lasts about 14 months.`,
@@ -416,7 +416,7 @@ func TestQuestionsAnswerTheMember(t *testing.T) {
 		"<summary>Why pay for a Nostr relay?</summary><p>A free relay pays for its storage and traffic out of someone&#39;s pocket. Here you pay for your own use, without a fixed fee: we estimate a typical member&#39;s use at about 3.6 cents a month. As a member you can publish any kind of event up to 32 MB and ask for as many results as you want, and when the relay gets busy, members are served first. Everyone who writes here is a paying member, someone members sponsor by following them, or a visitor sending a short reply to a member, so spam has no cheap way in. The people you follow can publish here too, paid for by your sponsor pool.</p>",
 		"<summary>Does my balance expire?</summary><p>No. It stays until you have used it up. There is no fixed fee and no time limit: only use takes anything off the balance. Storing is use, so the events you keep here cost a little every month.</p>",
 		"<summary>How do the people I follow get access?</summary>", "<summary>How much of my sponsor pool can one person use?</summary>", "<summary>How long does my sponsor pool last?</summary>",
-		"<title>test: a paid Nostr relay, billed by use</title>",
+		"<title>test: the Nostr relay your sats pay for, so your data doesn&#39;t</title>",
 	} {
 		if !strings.Contains(home, want) {
 			t.Errorf("home page lacks %q", want)
