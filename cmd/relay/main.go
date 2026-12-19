@@ -997,6 +997,9 @@ func main() {
 				log.Printf("lane: accepted=%d refused kind=%d long=%d links=%d tags=%d no-member=%d mentions=%d dup=%d key-cap=%d member-cap=%d ip-cap=%d total-cap=%d strained=%d; swept deleted=%d kept=%d; claimed by members=%d",
 					l.Accepted.Load(), l.Kind.Load(), l.Long.Load(), l.Links.Load(), l.Tags.Load(), l.NoMember.Load(), l.Mentions.Load(), l.Dup.Load(),
 					l.KeyCap.Load(), l.MemberCap.Load(), l.IPCap.Load(), l.TotalCap.Load(), l.Strained.Load(), l.Deleted.Load(), l.Kept.Load(), l.Claimed.Load())
+				if k := l.KindsText(20); k != "" {
+					log.Printf("lane: refused by kind: %s", k)
+				}
 			}
 		}()
 
@@ -1040,7 +1043,7 @@ func main() {
 			relay.Info.Description = fmt.Sprintf("Paying members may send events up to %d MB after AUTH, the keys they sponsor up to %d kB.", cfg.T1MessageSize/1_000_000, relay.MaxMessageSize/1000)
 		}
 		if g.Lane != nil {
-			relay.Info.Description += fmt.Sprintf(" Non-members may post short replies to members: kind 1, at most %d characters, no links, mentioning a member; they are deleted after %s.", laneCfg.MaxChars, web.Span(laneCfg.Keep))
+			relay.Info.Description += fmt.Sprintf(" Non-members may post short replies to members: kind 1, or kind 1111 in a kind 1 thread, at most %d characters, no links, mentioning a member; they are deleted after %s.", laneCfg.MaxChars, web.Span(laneCfg.Keep))
 		}
 		if g.Signers != nil {
 			relay.Info.Description += " A member's remote signer (NIP-46) that authenticates is sent requests from connections that do not."

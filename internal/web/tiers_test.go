@@ -177,7 +177,7 @@ func TestTiersPage(t *testing.T) {
 	if !strings.Contains(c2, "long…") || len(long.Content) < 1000 {
 		t.Errorf("the long note is not cut")
 	}
-	for _, h := range []string{"1 contains a link", "1 not a text note (kind 1)", "Since the relay last started, 3 hours ago, it took 1 and refused 2: ", "deleted after 24 hours", `<meta name="robots" content="noindex">`} {
+	for _, h := range []string{"1 contained a link", "1 were not a text note or a comment on one (1 kind 7)", "Since the relay last started 3 hours ago, it took 1 event and refused 2: ", "deleted after 24 hours unless their author becomes a member or sponsored.", `<meta name="robots" content="noindex">`} {
 		if !strings.Contains(page, h) {
 			t.Errorf("the page lacks %q", h)
 		}

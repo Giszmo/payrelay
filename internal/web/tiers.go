@@ -267,19 +267,22 @@ func (t *Tiers) build(ctx context.Context, now time.Time) *board {
 		s := &t.Lane.Stats
 		b.Accepted, b.Deleted = s.Accepted.Load(), s.Deleted.Load()
 		for _, r := range []laneCount{
-			{"not a text note (kind 1)", s.Kind.Load()},
-			{"mentions no member", s.NoMember.Load()},
-			{"contains a link", s.Links.Load()},
-			{"too long", s.Long.Load()},
-			{"too many tags", s.Tags.Load()},
-			{"mentions too many people", s.Mentions.Load()},
-			{"this key's notes for the day used up", s.KeyCap.Load()},
-			{"this address's notes for the day used up", s.IPCap.Load()},
-			{"enough notes to that member for the day", s.MemberCap.Load()},
-			{"all notes for the day used up", s.TotalCap.Load()},
-			{"the relay was busy", s.Strained.Load()},
+			{"were not a text note or a comment on one", s.Kind.Load()},
+			{"mentioned no member", s.NoMember.Load()},
+			{"contained a link", s.Links.Load()},
+			{"were too long", s.Long.Load()},
+			{"had too many tags", s.Tags.Load()},
+			{"mentioned too many people", s.Mentions.Load()},
+			{"came from a key that used up its notes for the day", s.KeyCap.Load()},
+			{"came from an address that used up its notes for the day", s.IPCap.Load()},
+			{"were to a member who got enough notes for the day", s.MemberCap.Load()},
+			{"came when all notes for the day were used up", s.TotalCap.Load()},
+			{"came while the relay was busy", s.Strained.Load()},
 		} {
 			b.Refused += r.N
+			if r.N > 0 && r.Reason == "were not a text note or a comment on one" {
+				r.Reason += " (" + s.KindsText(5) + ")"
+			}
 			if r.N > 0 {
 				b.Reasons = append(b.Reasons, r)
 			}

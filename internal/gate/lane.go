@@ -3,10 +3,12 @@ package gate
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,8 +17,10 @@ import (
 	"fiatjaf.com/nostr"
 )
 
-// LaneConfig is the stranger write lane: a T3 key may post a short kind-1
-// note addressed to a member, so strangers can reply to members here. The
+// LaneConfig is the stranger write lane: a T3 key may post a short note
+// addressed to a member, so strangers can reply to members here. A note is a
+// kind 1 or a NIP-22 comment (kind 1111) in a kind 1 thread, which is how
+// Ditto, Snort and others reply to kind 1 now. The
 // relay pays for these notes and deletes them after Keep unless their
 // author has become a member by then. Keep is a day: a reply is read within
 // hours or not at all, and a note that got past the rules should not stay
@@ -56,6 +60,74 @@ const laneDay = 24 * time.Hour
 type LaneStats struct {
 	Strained                                                                                                               atomic.Int64 // refused before the checks: the relay was strained
 	Accepted, Kind, Long, Links, Tags, NoMember, Mentions, Dup, KeyCap, MemberCap, IPCap, TotalCap, Deleted, Kept, Claimed atomic.Int64
+
+	kindsMu sync.Mutex
+	kinds   map[nostr.Kind]int64 // what Kind counted, by kind
+}
+
+func (s *LaneStats) refusedKind(k nostr.Kind) {
+	s.kindsMu.Lock()
+	defer s.kindsMu.Unlock()
+	if s.kinds == nil {
+		s.kinds = map[nostr.Kind]int64{}
+	}
+	s.kinds[k]++
+}
+
+// Kinds is what Kind counted, by kind.
+func (s *LaneStats) Kinds() map[nostr.Kind]int64 {
+	s.kindsMu.Lock()
+	defer s.kindsMu.Unlock()
+	return maps.Clone(s.kinds)
+}
+
+// KindsText words Kinds most first, like "40 kind 7, 20 kind 6", naming at
+// most n kinds and the rest as "3 other".
+func (s *LaneStats) KindsText(n int) string {
+	type kc struct {
+		k nostr.Kind
+		n int64
+	}
+	var all []kc
+	for k, c := range s.Kinds() {
+		all = append(all, kc{k, c})
+	}
+	slices.SortFunc(all, func(a, b kc) int {
+		if a.n != b.n {
+			return int(b.n - a.n)
+		}
+		return int(a.k) - int(b.k)
+	})
+	var parts []string
+	var rest int64
+	for i, c := range all {
+		if i < n {
+			parts = append(parts, strconv.FormatInt(c.n, 10)+" kind "+strconv.Itoa(int(c.k)))
+		} else {
+			rest += c.n
+		}
+	}
+	if rest > 0 {
+		parts = append(parts, strconv.FormatInt(rest, 10)+" other")
+	}
+	return strings.Join(parts, ", ")
+}
+
+// KindComment is a NIP-22 comment.
+const KindComment nostr.Kind = 1111
+
+// inTextNoteThread reports whether e is a note the lane takes: a kind 1, or
+// a comment whose root (tag K) is a kind 1, whether it answers the note or
+// another comment under it.
+func inTextNoteThread(e nostr.Event) bool {
+	if e.Kind == nostr.KindTextNote {
+		return true
+	}
+	if e.Kind != KindComment {
+		return false
+	}
+	k := e.Tags.Find("K")
+	return k != nil && k[1] == "1"
 }
 
 // Lane checks stranger notes against LaneConfig and remembers the accepted
@@ -112,8 +184,9 @@ func (l *Lane) Take(e nostr.Event, ip string, tier func(nostr.PubKey) Tier, now 
 		c.Add(1)
 		return false, "restricted: " + why
 	}
-	if e.Kind != 1 {
-		return refuse(&l.Stats.Kind, "non-members may only post short replies to members (kind 1)")
+	if !inTextNoteThread(e) {
+		l.Stats.refusedKind(e.Kind)
+		return refuse(&l.Stats.Kind, "non-members may only post short replies to members (kind 1, or kind 1111 on a kind 1)")
 	}
 	if utf8.RuneCountInString(e.Content) > l.Cfg.MaxChars {
 		return refuse(&l.Stats.Long, "non-member notes are limited to "+strconv.Itoa(l.Cfg.MaxChars)+" characters")
@@ -127,7 +200,7 @@ func (l *Lane) Take(e nostr.Event, ip string, tier func(nostr.PubKey) Tier, now 
 	var mentions, members []nostr.PubKey
 	for _, t := range e.Tags {
 		for i, v := range t[min(1, len(t)):] {
-			if i == 1 && len(t) > 0 && (t[0] == "e" || t[0] == "p" || t[0] == "q" || t[0] == "a") {
+			if i == 1 && len(t) > 0 && strings.Contains("epqaEPA", t[0]) && len(t[0]) == 1 {
 				continue // a relay hint, which every reply carries
 			}
 			if links.MatchString(v) {

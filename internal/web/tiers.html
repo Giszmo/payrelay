@@ -48,7 +48,7 @@ h1 { font-size: clamp(2.1rem, 5.4vw, 3.4rem); line-height: 1.05; color: var(--tu
 {{with .Board}}
   {{if .Lane}}<section class="lane" aria-labelledby="lane">
     <h2 id="lane">Replies from non-members</h2>
-    <p>Since the relay last started, {{.Since}}, it took {{num .Accepted 0}} and refused {{num .Refused 0}}{{if .Reasons}}: {{range $i, $r := .Reasons}}{{if $i}}, {{end}}{{num $r.N 0}} {{$r.Reason}}{{end}}{{end}}.{{if $.LaneChars}} A reply is a text note of up to {{$.LaneChars}} characters without links that mentions a member. It is deleted after {{$.LaneFor}} unless its author becomes a member{{if .Deleted}}; {{num .Deleted 0}} were deleted so far{{end}}.{{end}}</p>
+    <p>Since the relay last started {{.Since}}, it took {{num .Accepted 0}} {{if eq .Accepted 1}}event{{else}}events{{end}} and refused {{num .Refused 0}}{{if .Reasons}}: {{range $i, $r := .Reasons}}{{if $i}}, {{end}}{{num $r.N 0}} {{$r.Reason}}{{end}}{{end}}.{{if $.LaneChars}} Replies we store are text notes, or comments on them (kind 1 or 1111), of up to {{$.LaneChars}} characters without links that mention a member. They are deleted after {{$.LaneFor}} unless their author becomes a member or sponsored.{{if .Deleted}} {{num .Deleted 0}} {{if eq .Deleted 1}}event was{{else}}events were{{end}} deleted since then.{{end}}{{end}}</p>
   </section>{{end}}
   <div class="cols">
   {{range .Columns}}<section class="tier" id="{{.ID}}" aria-labelledby="{{.ID}}h">

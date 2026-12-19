@@ -183,6 +183,61 @@ func TestLaneRefusals(t *testing.T) {
 	}
 }
 
+// Ditto, Snort and others reply to a kind 1 with a NIP-22 comment, kind
+// 1111, whose root kind (K) is 1: the lane takes those like a kind 1, also
+// with relay hints in the uppercase tags. A comment in another kind of
+// thread, and any other kind, is refused and counted by its kind. A
+// sponsored key (T2) is a member the reply may be addressed to.
+func TestLaneTakesCommentsOnTextNotes(t *testing.T) {
+	e, l := laneEnv(t)
+	sk := nostr.Generate()
+	sponsored := nostr.Generate()
+	e.gate.members.(StaticMembers)[nostr.GetPublicKey(sponsored)] = T2
+	root := strings.Repeat("a", 64)
+	comment := func(rootKind string, to nostr.SecretKey) nostr.Event {
+		pk := nostr.GetPublicKey(to).Hex()
+		ev := nostr.Event{Kind: 1111, CreatedAt: nostr.Now(), Content: "agreed", Tags: nostr.Tags{
+			{"E", root, "wss://relay.damus.io", pk}, {"K", rootKind}, {"P", pk, "wss://relay.damus.io"},
+			{"e", root, "wss://relay.damus.io", pk}, {"k", rootKind}, {"p", pk, "wss://relay.damus.io"},
+		}}
+		ev.Sign(sk)
+		return ev
+	}
+	cl := e.dial()
+	for name, ev := range map[string]nostr.Event{"to a member": comment("1", e.member), "to a sponsored key": comment("1", sponsored)} {
+		if ok, msg := cl.publishEvent(ev); !ok {
+			t.Errorf("comment on a kind 1 %s refused: %s", name, msg)
+		}
+	}
+	article := comment("30023", e.member)
+	reaction := reply(sk, "+", e.pTag())
+	reaction.Kind = 7
+	reaction.Sign(sk)
+	for name, ev := range map[string]nostr.Event{"comment on an article": article, "reaction": reaction} {
+		if ok, msg := cl.publishEvent(ev); ok || !strings.Contains(msg, "kind 1111 on a kind 1") {
+			t.Errorf("%s: ok=%v %q", name, ok, msg)
+		}
+	}
+	if n := len(l.Notes()); n != 2 {
+		t.Errorf("%d lane notes, want 2", n)
+	}
+	if k := l.Stats.KindsText(5); k != "1 kind 7, 1 kind 1111" {
+		t.Errorf("refused by kind: %q", k)
+	}
+}
+
+func TestLaneKindsText(t *testing.T) {
+	var s LaneStats
+	for k, n := range map[nostr.Kind]int{7: 40, 6: 20, 9735: 20, 1: 1, 3: 2, 1244: 3} {
+		for range n {
+			s.refusedKind(k)
+		}
+	}
+	if got, want := s.KindsText(3), "40 kind 7, 20 kind 6, 20 kind 9735, 6 other"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 // clients send an EVENT before AUTH and retry only after an accepted one, so
 // the lane needs no AUTH: the signature proves the author. Outbox clients
 // also deliver other people's replies this way. A member's note still hears
